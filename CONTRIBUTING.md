@@ -1,32 +1,29 @@
 # Contributing
 
-Keep changes focused and preserve encrypted storage, source authorization,
-and the behavior of existing libraries. Include the relevant unit test for
-a behavior change and describe what you checked.
+If you spot a bug, include the app version, Android version, source, and the
+steps that led to it. A synthetic image or video is enough when the file
+matters. Keep API keys, account identifiers, session files, and private media
+out of issues and pull requests.
 
-Start with the [build guide](docs/build.md). After preparing the Telegram
-engine, run:
+Start with the [build guide](docs/build.md). Once the Telegram engine is
+ready, run these checks from the repository root.
 
 ~~~powershell
 ./build.ps1 -Gradle gradle -TestsOnly
 python tools/check_publication.py
 ~~~
 
-For Android changes, run release Lint for both modules. For engine changes,
-run `go mod verify`, `go test ./...`, and `go build ./...` from
-`telegram/engine`. Use synthetic files and a clean test device or emulator
-for UI checks. Unit tests do not establish live account behavior.
+Run release Lint for the Android modules you touch. If you change the
+Telegram engine, run `go mod verify`, `go test ./...`, and `go build ./...`
+from `telegram/engine`. For viewer, storage, or authorization changes, also
+try the flow on an emulator or test phone. Say which checks you ran and
+whether you used fixtures or a real service.
 
-Do not submit credentials, API hashes, session data, private media, database
-files, signing keys, or build artifacts. Report problems with the app and
-Android versions, reproducible steps, and synthetic examples. Remove account
-identifiers and secrets from any diagnostic material.
+Keep changes small enough to review. If you add a dependency or asset, link to
+its source and license and keep the upstream notices. Tato changes in this
+repository belong on the Gallery side of the [local
+interface](connectors/tato/README.md). The public repository carries the
+interface documentation and Gallery client.
 
-Keep third-party license texts and notices unchanged. Add a source and license
-reference for new dependencies or assets. Tato contributions must stay within
-the [documented local interface](connectors/tato/README.md); do not add a client,
-extracted implementation, patch, repackager, or bypass instructions.
-
-The user interface is currently Spanish. Public project documentation is
-maintained in English. Preserve existing Git history and make new commits
-with their real dates.
+The app's labels are in Spanish. Write public documentation and pull
+request explanations in English.

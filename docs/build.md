@@ -1,25 +1,64 @@
 # Build from source
 
-## Toolchain
+## Tools
 
-The supplied scripts target Windows PowerShell. Use:
+The scripts run in Windows PowerShell. Install these tools and set
+`JAVA_HOME` and `ANDROID_HOME` before building.
 
-- JDK 21 with `JAVA_HOME` set.
-- Android SDK 36, Build Tools 36.0.0, and `ANDROID_HOME` set.
-- Gradle 9.1.0 on `PATH`, or pass the path to `gradle.bat`.
-- Android Gradle Plugin 9.0.1, declared by the project.
-- Android NDK 28.2.13676358 for the Telegram engine.
-- Go 1.27.4. The engine script downloads the pinned Windows SDK and verifies
-  its SHA-256, or uses `TATO_GO_HOME` when set to an existing installation.
-- Python 3 for optional model preparation and the publication-content check.
-  The model script uses `hashlib.file_digest`, which requires Python 3.11 or later.
+| Tool | Version |
+| --- | --- |
+| JDK | 21 |
+| Gradle | 9.1.0 |
+| Android SDK and Build Tools | SDK 36 and Build Tools 36.0.0 |
+| Android NDK | 28.2.13676358 for the Telegram engine |
+| Go | 1.27.4 for the Telegram engine |
+| Python | 3.11 or later for model preparation and the source check |
 
-The scripts resolve public build dependencies. They do not need a Telegram
-account, API credentials, a Tato session, or an Android phone.
+The project declares Android Gradle Plugin 9.0.1. The Telegram engine script
+downloads the pinned Go SDK and checks its SHA-256. Set `TATO_GO_HOME` if you've
+already installed that version. You can build with public dependencies and
+an emulator. Service accounts are only needed when connecting to a live source.
+
+## Build the gallery and connectors
+
+From the repository root, run the following with Gradle on your path. You can
+also pass the full path to `gradle.bat`.
+
+~~~powershell
+./build.ps1 -Gradle gradle
+~~~
+
+This builds the Go engine for ARM64 and x86_64, runs the Android unit tests
+and release Lint, and assembles debug and unsigned release APKs. Engine
+versions, checksums, and license notices live in `telegram/engine`. The
+binary build uses `-trimpath` and omits Go runtime module metadata containing
+local paths.
+
+The default APK ABI is `arm64-v8a`. For an x86_64 emulator, prepare the engine
+and set the ABI on both Gallery and Telegram.
+
+~~~powershell
+gradle :app:assembleDebug :telegram:assembleDebug -PuiQaAbi=x86_64
+~~~
+
+These builds require Android 12 or later (API 31). Use ARM64 or x86_64.
+The published Gallery 2.31 and Sources Connector 3.2 pair requires Android
+12L or later on ARM64.
+
+| Component | APK output directory |
+| --- | --- |
+| Gallery | `app/build/outputs/apk/` |
+| Telegram | `telegram/build/outputs/apk/` |
+| Standalone Web Connector | `webconnector/build/outputs/apk/` |
+
+The root script creates a disposable debug signer in `.qa`. Use it for local
+tests. Keep the gallery and its companion on the same signer in the same
+Android user. Install the test builds in an emulator so you can keep your
+production installation and its data separate.
 
 ## Optional visual models
 
-Prepare the models **before** assembling an APK if you want visual search:
+If you want visual search, prepare the models before assembling the gallery.
 
 ~~~powershell
 python tools/prepare_semantic.py
@@ -27,105 +66,61 @@ python -m pip install numpy onnxruntime tokenizers
 python tools/prepare_semantic.py --topics
 ~~~
 
-The script downloads pinned public weights and checks their hashes. It creates
-topic vectors from phrases in the script. Model weights, projections, and
-vectors stay out of Git. Android loads these assets locally; it does not
-download the models at runtime.
-
-A build without these files still has local browsing, playback, organization,
-and connectors. The model-based features need the complete asset set.
-Visual analysis is disabled for Telegram in this version.
-
-## Build and check both apps
-
-From the repository root:
-
-~~~powershell
-./build.ps1 -Gradle gradle
-~~~
-
-This builds the Telegram engine from Go source for ARM64 and x86_64, runs the
-Java unit tests and release Lint, and assembles debug and unsigned release APKs.
-The engine uses Go's `-trimpath` flag to omit local build paths from its binaries.
-It also omits runtime module metadata because gomobile records absolute local
-replacement paths there. Dependency versions, checksums, and licenses remain in
-`go.mod`, `go.sum`, and the packaged notices.
-
-The default APK ABI is `arm64-v8a`. For an x86_64 test emulator, after preparing
-the engine, run:
-
-~~~powershell
-gradle :app:assembleDebug :telegram:assembleDebug -PuiQaAbi=x86_64
-~~~
-
-Both modules need the same ABI setting. ARMv7 and 32-bit x86 are not supported
-by this configuration. The runtime minimum is Android 12 (API 31), even though
-the project compiles and targets API 36.
-
-Outputs:
-
-| Component | Debug APK | Unsigned release APK |
-| --- | --- | --- |
-| Gallery | `app/build/outputs/apk/debug/app-debug.apk` | `app/build/outputs/apk/release/app-release-unsigned.apk` |
-| Telegram | `telegram/build/outputs/apk/debug/telegram-debug.apk` | `telegram/build/outputs/apk/release/telegram-release-unsigned.apk` |
-
-The root script generates a disposable key under `.qa` for local debug builds.
-It is shared by both apps so their signature permissions work. These debug
-APKs do not update the public production-signed release or old lab installations.
+The script downloads the pinned weights, verifies the hashes, and generates
+topic vectors. The models are built into the APK and run on the phone.
+Browsing, playback, and organization also work in a build without these
+models. Visual search currently applies to the Tato library.
 
 ## Isolated sources
 
-Gallery 2.31 can use the project's isolated source worker for Telegram and Web.
-The worker handles network protocol traffic and Gallery keeps the encrypted
-session and settings. Existing sessions and web credentials remain in their
-original packages. Set up the same accounts from **Fuentes** when moving to
-this configuration.
+The isolated build puts Telegram and Web setup under **Fuentes** in Gallery.
+Gallery stores the sessions and site credentials in encrypted app storage.
+A worker processes requests through the companion's network service.
 
-Build the open source worker and Gallery for an ARM64 test device with a
-single signing identity:
+To build Gallery and the open-source worker for an ARM64 test device, run
+these commands and sign the two outputs with the same test identity.
 
 ~~~powershell
 ./telegram/build-engine.ps1 -IsolatedWorker
-gradle :telegram:assembleRelease -PisolatedWorker -PisolatedEngineAar=.qa/tg-tools/isolated-tgengine-arm64.aar
+$engine = (Resolve-Path .qa/tg-tools/isolated-tgengine-arm64.aar).Path
+gradle :telegram:assembleRelease -PisolatedWorker "-PisolatedEngineAar=$engine"
 gradle :app:assembleRelease -PisolatedClient -PqaIsolatedHost=local.ttlab.telegram
 ~~~
 
-The worker build uses the `local.ttlab.telegram` package. Use a dedicated test
-device or emulator so the worker cannot replace an existing standalone connector
-signed with the same key. The worker handles Telegram and Web. See the
-[Tato interface](../connectors/tato/README.md) for authorized implementations.
+The isolated worker uses the `local.ttlab.telegram` package. Use a test
+Android user to avoid replacing an existing standalone connector. Enter
+your accounts again when moving from a standalone build. Its sessions and
+keys belong to that installation. The [Tato
+interface](../connectors/tato/README.md) describes the separate authorized
+Tato provider.
 
 ## Release signing
 
-Release builds are unsigned by default. Sign both APKs with the same persistent
-project identity outside the repository. Keep the keystore and passwords out
-of Git, logs, command-line password arguments, and release assets.
-
-Use Android's `zipalign` before `apksigner sign`, then check both outputs:
+Gradle produces unsigned release APKs. Use a persistent signing identity
+for APKs you intend to distribute together. Keep the signing files and
+passwords private. Align each APK with Android's `zipalign` before signing,
+then check the certificate and record its SHA-256 checksum.
 
 ~~~powershell
-apksigner verify --verbose --print-certs MediaGallery-2.18-arm64-v8a.apk
-apksigner verify --verbose --print-certs TelegramConnector-1.1-arm64-v8a.apk
-Get-FileHash -Algorithm SHA256 MediaGallery-2.18-arm64-v8a.apk
-Get-FileHash -Algorithm SHA256 TelegramConnector-1.1-arm64-v8a.apk
+apksigner verify --verbose --print-certs MediaGallery.apk
+apksigner verify --verbose --print-certs SourcesConnector.apk
+Get-FileHash -Algorithm SHA256 MediaGallery.apk,SourcesConnector.apk
 ~~~
 
-The public release uses a dedicated production key. Its certificate differs
-from the old lab signer. Android requires the same signing identity for an
-in-place update; replacing an old installation requires a separate migration
-plan and a verified encrypted backup. The two public apps must always retain
-their matching production signer.
+Android updates require the same package and signer. The old lab builds
+used a different certificate. Make an encrypted backup and keep its
+passphrase before planning a move between signers.
 
 ## Checks
 
-After the Telegram engine has been prepared:
+After preparing the engine, run the unit tests and source check from the root.
 
 ~~~powershell
 ./build.ps1 -Gradle gradle -TestsOnly
 python tools/check_publication.py
 ~~~
 
-The Go checks can also run from `telegram/engine` with Go 1.27.4:
+Run these from `telegram/engine` to check the Go code on its own.
 
 ~~~powershell
 go mod verify
@@ -133,4 +128,5 @@ go test ./...
 go build ./...
 ~~~
 
-See [VALIDATION.md](../VALIDATION.md) for recorded results and remaining checks.
+[Validation](../VALIDATION.md) lists the Android, packaging, and emulator
+checks already run on specific versions.

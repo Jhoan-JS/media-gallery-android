@@ -1,53 +1,45 @@
-# Tato local provider interface
+# Tato connection
 
-The gallery consumes an Android content provider implemented by a compatible
-Tato connector. The consumer is in
-[Source.java](../../app/src/main/java/local/ttlab/gallery/Source.java).
+The [Sources Connector 3.2 release][release] includes the Tato runtime.
+Sign in there, then open **Fuentes → Tato → Configurar conexión → Autorizar
+conexión** in Gallery. Review the active account before granting access.
+Use both apps in the same Android user. Each user keeps their own account
+and authorization.
 
-The Git source tree documents this interface and includes the Gallery-side
-consumer. Sources Connector 3.2 is distributed separately as a release APK.
-Its bundled Tato runtime and notices retain their own terms. The client files,
-signing material, patches, and packaging tools stay outside the source tree.
+This repository includes [the Gallery client](../../app/src/main/java/local/ttlab/gallery/Source.java)
+and the interface it uses. The Tato runtime in the release keeps its own
+terms and notices.
 
-## Permissions and authorization
+## Provider contract
 
-The consumer uses the `local.ttlab.bridge` authority. The provider requires
-the signature permission `local.ttlab.permission.GALLERY` and validates the
-gallery package, the same Android user, and consent for the active account.
+Gallery reads from `content://local.ttlab.bridge`. The provider requires the
+signature permission `local.ttlab.permission.GALLERY`. It also checks the
+calling package, Android user, and active account grant. The authorization
+screen is `local.ttlab.tato.GalleryAuthorizeActivity`, opened with
+`startActivityForResult`. The connector keeps the grant in its own
+Keystore-protected app storage. Switching accounts or signing out stops
+reads under the previous grant.
 
-The gallery opens `local.ttlab.tato.GalleryAuthorizeActivity` using
-`startActivityForResult`. The user reviews the signed-in account and grants
-access in their active Android user. Each Android user's connector stores
-its own grant in app-private storage protected by Android Keystore.
-Changing the selected account or signing out stops reads for the previous grant.
-
-The `account` field is an opaque identity for the authorized account.
-Every operation must confirm it still matches the linked account. Media
-revisions prevent mixing chunks of a file that changed during a read.
-
-## Queries and media
-
-| Relative path | Expected result |
+| Path | Returns |
 | --- | --- |
-| `identity` | Cursor containing `account` |
+| `identity` | Cursor with the opaque `account` ID |
 | `capabilities` | `protocol`, `max_range`, and `rpc_block` |
 | `channels` | ID and title, with optional `peer_key` |
-| `media/{channel}?cursor={cursor}&limit=50` | Media page and `next`/`newest` extras |
-| `thumb/{channel}/{message}` | Available thumbnail |
+| `media/{channel}?cursor={cursor}&limit=50` | Media cursor with `next` and `newest` extras |
+| `thumb/{channel}/{message}` | Thumbnail when one is available |
 | `file/{channel}/{message}` | File range |
 | `stream/{channel}/{message}` | Bounded sequence of ranges |
 
-Operations other than `identity` include `account`. Media reads also include
-`revision`. Media cursor fields are `id`, `channel`, `name`, `mime`, `size`,
+Every request except `identity` carries the authorized `account`. Media
+reads also carry a `revision` so ranges from different versions of a file
+aren't combined. Media pages include `id`, `channel`, `name`, `mime`, `size`,
 `date`, `width`, `height`, `duration`, `revision`, and `content_key`.
-The next cursor is returned in cursor extras. A positive cursor must advance
-toward older history.
+A positive next cursor must move toward older history.
 
-Reads use `ParcelFileDescriptor` in `r` mode. The `file` and `stream` paths
-take `offset` and `length`. The consumer aligns offsets to 131,072 bytes,
-negotiates capabilities, and accepts up to 1,048,576 bytes per range in
-protocol 2. It validates lengths, file boundaries, cancellation, and source
-identity. Returned names, metadata, and thumbnails remain untrusted provider input.
+Gallery opens media with a read-only `ParcelFileDescriptor`. The file and
+stream paths take `offset` and `length`. Protocol 2 uses offsets aligned to
+131,072 bytes and ranges up to 1,048,576 bytes. Gallery checks boundaries,
+lengths, cancellation, and source identity and treats returned metadata and
+bytes as untrusted input. The provider shares catalog and media data only.
 
-The contract exposes reads. It does not provide message sending, editing,
-credential retrieval, or Tato session export.
+[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/tag/gallery-v2.31-sources-v3.2

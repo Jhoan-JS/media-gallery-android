@@ -1,78 +1,57 @@
-# Validation
+# Test notes
 
-## Telegram connector 1.2
+The checks here apply to the listed versions. Emulator tests use synthetic
+media and test accounts or no account, depending on the check. Live service
+behavior and performance on a phone need their own checks.
 
-The chat selector loads the main list and archive automatically. Regression
-tests cover private groups and channels, inaccessible entries in a response,
-protected chats, cursor progress, and a page of 100 dialogs.
+## Gallery 2.33 and strict mode
 
-Go module verification, tests, and host compilation passed. Android checks
-reported 93 gallery tests and 5 connector tests with no failures, and release
-Lint passed for both modules. The ARM64 release APK packaged the rebuilt engine
-with 16 KiB alignment and uses the same production certificate as connector 1.1
-and gallery 2.18. The chat-list cases were tested with synthetic Telegram
-responses.
+- The Android build and release Lint completed. All 100 Gallery unit tests passed.
+- The existing PIN and saved media worked after updating a test library to 2.33. Enabling strict mode required the phrase, and leaving Gallery locked the vault.
+- Biometric unlock started off in the emulator. A wrong phrase was rejected during setup. The right phrase and fingerprint enabled it, and the fingerprint opened the vault after restarting the app.
+- After a second fingerprint was added in Android, the old biometric key was rejected. Opening with the phrase and enabling fingerprint unlock again made the new fingerprint work.
+- The saved test MP4 and its catalog record survived. The copied ciphertext rejected an unrelated AES key.
 
-## Original 2.18 and 1.1 source and build checks
+The Gallery 2.32 checks also covered locking on screen-off, continuing an
+encrypted backup after using the system file picker, and returning to the
+original PIN when strict mode was turned off. These checks used an emulator.
 
-The checks in this section cover gallery 2.18 (`versionCode 20`) and Telegram
-connector 1.1 (`versionCode 2`).
+## Gallery 2.31 and Sources Connector 3.2
 
-Checks run on November 24, 2026 produced these results:
+Both production-signed APKs installed in a clean secondary Android user.
+Gallery reached the Tato account authorization screen and the provider
+denied reads before a grant. The Telegram and Web checks used synthetic
+data and an offline emulator. Live Tato sign-in in a secondary Android user
+was outside this release test.
 
-| Check | Result |
-| --- | --- |
-| Gallery unit tests | 93 tests in 25 suites; no failures, errors, or skips |
-| Telegram connector Java tests | 5 tests in one suite; no failures, errors, or skips |
-| Go engine | `go mod verify`, `go test ./...`, and `go build ./...` passed |
-| Android Telegram engine | Built from source for arm64-v8a and x86_64 |
-| Engine alignment | Both ABIs have ELF LOAD alignment of at least 16 KiB |
-| Android gallery | `assembleDebug` and `assembleRelease` passed |
-| Android connector | `assembleDebug` and `assembleRelease` passed |
-| Local debug signing | Both APKs verified with the same disposable test certificate |
-| Merged gallery manifest | No INTERNET permission; allowBackup=false; usesCleartextTraffic=false |
-| Model preparation helper | Synthetic test with mocked network preserved the ONNX Runtime license |
-| Gallery release Lint | 0 errors, 91 warnings |
-| Connector release Lint | 0 errors, 12 warnings |
+## Telegram Connector 1.2
 
-Most Lint warnings concern hard-coded text and unused resources. Others concern
-control accessibility, ABI support, data extraction configuration, and dependencies.
-They remain known issues; a successful build does not resolve those warnings.
+The chat selector was checked with synthetic lists of private groups,
+channels, and archived chats. The cases included inaccessible or protected
+entries, cursor progress, and a page of 100 dialogs. Go verification, tests,
+and the host build passed, as did 93 Gallery tests, five connector tests, and
+release Lint for both apps. The ARM64 connector used the production signer
+and had 16 KiB alignment.
 
-Tests use synthetic values, in-memory stores, and interface doubles.
-The source checks cover build outputs and source distribution, not a live account.
+## Gallery 2.18 and Telegram Connector 1.1
 
-## Original 2.18 and 1.1 public release checks
-
-The production release candidates were checked separately from the debug builds:
+These checks were recorded on November 24, 2026.
 
 | Check | Result |
 | --- | --- |
-| Production signer | Both APKs verified with apksigner; matching dedicated RSA-4096 certificate |
-| APK configuration | Release builds; not debuggable; original packages and component versions retained |
-| Native libraries | All packaged ELF LOAD segments aligned to at least 16 KiB |
-| Private build paths | Removed from both Go ABIs; no local user paths found in APK entries |
-| Runtime notices | 19 Android dependency declarations checked; full vendor, model, and Go notices retained |
-| Clean emulator install | Both signed ARM64 APKs installed on a new API 37 emulator with 16 KiB pages and ARM64 translation |
-| Gallery unlock | PIN created, retained across a same-signer update and cold start, and used to unlock again |
-| Local imports | One new synthetic PNG and one three-second synthetic MP4 imported without an account |
-| Viewer | Image opened; video reached its end; returning to the library kept both items available |
-| Telegram startup | Reached API ID/hash setup through the gallery; no credentials entered |
+| Java tests | 93 Gallery tests and five connector tests passed. |
+| Go | `go mod verify`, `go test ./...`, and `go build ./...` passed. |
+| Android builds | Debug and release builds passed. The engine built for ARM64 and x86_64 with 16 KiB ELF load alignment. |
+| Release Lint | Gallery had 91 warnings and the connector had 12. Both had zero errors. |
+| Release APKs | Both used the same production certificate and installed on a clean API 37 emulator with 16 KiB pages and ARM64 translation. |
+| Local library | The PIN still worked after a same-signer update and restart. A synthetic PNG and MP4 imported, opened, and stayed in the library. |
+| Source setup | Telegram reached the API credential screen. The emulator was offline and had no service account. |
 
-The emulator had no service account and its network was disabled during app
-checks. No personal phone profile or account was used. These checks establish
-basic release installation and local behavior, not live Telegram authentication
-or physical ARM64 playback performance.
+The merged Gallery manifest had no Internet permission and disabled app
+backup and cleartext traffic. The checks also covered bundled dependency
+notices, local path removal from the Go binaries, and a model preparation
+test with mocked downloads.
 
-The matching GitHub Release records the final source commit, APK hashes, and
-certificate fingerprint. An empty draft is not an installable release.
-
-## Remaining limits
-
-Live Telegram authentication, real library performance, and cross-signer
-migration from an old lab installation are not established by the unit tests.
-There is no redistributed Tato client. Model-based features require the full
-prepared asset set. The app interface remains Spanish.
-
-The public release signer differs from the older lab signer. Preserve an
-encrypted backup and its passphrase before planning a migration.
+See the [2.18 release notes](docs/releases/2.18.md) for package details.
+Physical ARM64 playback performance, large real libraries, live Telegram
+sign-in, and migration from the older lab signer were outside those checks.
