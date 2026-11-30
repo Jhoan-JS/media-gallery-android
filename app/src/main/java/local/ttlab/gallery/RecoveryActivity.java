@@ -58,10 +58,14 @@ public final class RecoveryActivity extends SecureActivity {
         if(busy||state.maintenance)return;
         if(importing&&!empty()){status.setText("tato".equals(state.key)?"La restauración de Tato solo está disponible antes de crear el PIN, en una biblioteca vacía. Tus datos actuales se conservan.":("Desbloquea el PIN común y deja vacía la fuente "+SourceId.label(state.key)+" para restaurar."));return;}
         if(!importing&&!state.unlocked){lock();return;}
+        int mode=importing?OPEN:CREATE;
+        Uri chosen=StrictVault.protectedMode()&&pendingMode==mode?pendingUri:null;
+        if(StrictVault.protectedMode()&&chosen==null){wipePending();pendingMode=mode;picker();return;}
         char[] phrase=chars(password),confirm=chars(confirmation);
         boolean valid=strong(phrase)&&Arrays.equals(phrase,confirm);Arrays.fill(confirm,'\0');
         if(!valid){Arrays.fill(phrase,'\0');status.setText("Repite la misma frase: al menos 12 caracteres, 6 distintos y dos tipos (letras, números, símbolos); o una frase de 20 caracteres o más.");return;}
-        wipePending();pendingPassword=phrase;pendingMode=importing?OPEN:CREATE;password.setText("");confirmation.setText("");
+        wipePending();pendingPassword=phrase;pendingMode=mode;password.setText("");confirmation.setText("");
+        if(chosen!=null){pendingUri=chosen;continuePending();return;}
         if(importing)new SecureDialogs.Builder(this).setTitle("tato".equals(state.key)?"Restaurar el PIN y la biblioteca originales":("Restaurar "+SourceId.label(state.key))).setMessage("Se verificará el respaldo de "+SourceId.label(state.key)+" antes de publicar sus datos. No se reemplazará una biblioteca existente. Al terminar deberás cerrar y volver a abrir la aplicación. "+("tato".equals(state.key)?"Introduce entonces el PIN original del respaldo.":"Se conserva tu PIN común.")).setNegativeButton("Cancelar",(d,w)->wipePending()).setPositiveButton("Elegir respaldo y restaurar",(d,w)->picker()).setOnCancelListener(d->wipePending()).show();
         else picker();
     }
@@ -70,18 +74,32 @@ public final class RecoveryActivity extends SecureActivity {
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
         Intent intent=new Intent(pendingMode==CREATE?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream").putExtra(Intent.EXTRA_LOCAL_ONLY,true);
         if(pendingMode==CREATE)intent.putExtra(Intent.EXTRA_TITLE,"tato-galeria-"+state.key+"-respaldo.ttbackup");
-        try{startActivityForResult(intent,pendingMode);}catch(Exception e){wipePending();status.setText("No hay un selector de archivos disponible.");}
+        try{if(StrictVault.protectedMode())StrictDocumentActivity.select(this,intent,pendingMode);else startActivityForResult(intent,pendingMode);}
+        catch(Exception e){wipePending();status.setText("No hay un selector de archivos disponible.");}
     }
 
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);if(request!=CREATE&&request!=OPEN)return;
         if(result!=RESULT_OK||data==null||data.getData()==null){wipePending();return;}
-        if(!localDocument(data.getData())){wipePending();status.setText("Elige Almacenamiento interno o Descargas. No se admiten proveedores de nube ni otros destinos.");return;}
+        if(!localDocument(data.getData())){wipePending();if(status!=null)status.setText("Elige Almacenamiento interno o Descargas. No se admiten proveedores de nube ni otros destinos.");return;}
         if(pendingPassword==null||pendingMode!=request){status.setText("Introduce otra vez la frase para continuar.");return;}
         pendingUri=data.getData();continuePending();
     }
 
-    @Override protected void onResume(){super.onResume();resumed=true;if(state!=null&&status!=null){buttons();if(!busy&&state.maintenance&&GalleryBackup.hasReady(this))restart();else continuePending();}}
+    private void acceptStrictDocument(Uri uri,int mode){
+        if((mode!=CREATE&&mode!=OPEN)||!localDocument(uri))return;
+        wipePending();
+        pendingUri=uri;pendingMode=mode;
+        status.setText("Documento elegido. Introduce la frase del respaldo y pulsa el mismo botón para continuar.");
+    }
+    @Override protected void onResume(){super.onResume();resumed=true;if(state!=null&&status!=null){
+        if(getIntent().hasExtra("strict-backup-uri")){
+            Uri uri=getIntent().getParcelableExtra("strict-backup-uri");int mode=getIntent().getIntExtra("strict-backup-mode",0);
+            getIntent().removeExtra("strict-backup-uri");getIntent().removeExtra("strict-backup-mode");
+            acceptStrictDocument(uri,mode);
+        }
+        buttons();if(!busy&&state.maintenance&&GalleryBackup.hasReady(this))restart();else continuePending();
+    }}
     @Override void onUnlocked(){buttons();continuePending();}
     @Override protected void onPause(){resumed=false;if(busy){cancelled=true;state.unlocked=false;}super.onPause();}
     @Override protected void onDestroy(){if(!busy)wipePending();super.onDestroy();}

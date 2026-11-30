@@ -6,10 +6,30 @@ The catalog uses SQLCipher. Media is stored in AES-GCM encrypted chunks,
 with device keys held by Android Keystore. Local grants are bound to the
 calling signature, package, Android user, and an opaque account identity.
 
-Automatic task recovery requires the process to access its device key after
-a restart. The PIN and optional biometrics guard the interface. The PIN is not
-used to derive the catalog encryption key. This design depends on a trusted
-Android OS and its screen lock.
+In the standard mode, automatic task recovery requires the process to access
+its device key after a restart. The PIN and optional biometrics guard the
+interface. This design depends on a trusted Android OS and its screen lock.
+
+Gallery 2.32 adds an optional strict mode under **Ajustes → Modo estricto**.
+It adds an authenticated encryption layer around media chunks, preferences,
+and the keys that open the catalogs. A random vault key is sealed with the
+gallery passphrase using PBKDF2-HMAC-SHA256 with 600,000 iterations and a
+random salt, then protected again with Android Keystore. The first unlock
+converts existing files in place. An interrupted conversion resumes at the
+next unlock.
+
+The strict passphrase opens the gallery while this mode is active. The app
+ends its process when the screen locks, the gallery is closed, or you lock the
+library from Settings. Background downloads wait until the gallery is opened.
+Disabling strict mode restores the PIN and background task behavior. Keep a
+separate encrypted backup. A forgotten strict passphrase cannot be recovered.
+
+Gallery 2.33 adds an opt-in biometric unlock for strict mode. Enrollment
+requires the current strict passphrase and Android strong biometrics. A
+separate Android Keystore key authorizes each biometric unlock and is
+invalidated when a new biometric is enrolled. The biometric record is tied to
+the current vault envelope. The strict passphrase stays available and is also
+required to return to the standard mode.
 
 Private screens use `FLAG_SECURE`, and Android app backups are disabled.
 Private storage, permissions, and screenshot restrictions reduce exposure to

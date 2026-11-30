@@ -16,12 +16,13 @@ abstract class SecureActivity extends Activity {
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);getWindow().setHideOverlayWindows(true);
         getWindow().getDecorView().setOnApplyWindowInsetsListener((view,insets)->{android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars());view.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;});
+        if(StrictVault.locked()){super.setContentView(StrictUnlock.screen(this));return;}
         try{String key=b!=null?b.getString("source",UiSource.key(this)):getIntent().getStringExtra("source");state=State.resolve(this,key==null?UiSource.key(this):key,getIntent().getStringExtra("web-live"));getIntent().putExtra("source",state.key);}catch(Exception error){if(getIntent().hasExtra("web-live")){finish();return;}TextView message=new TextView(this);message.setText("No se pudo abrir el almacén cifrado. Libera espacio y reinicia la aplicación. No borres sus datos si tienes descargas que quieras conservar.");super.setContentView(message);}
     }
     void content(View view){frame=new FrameLayout(this);frame.addView(view);super.setContentView(frame);}
     @Override protected void onResume(){super.onResume();resumed=true;if(state==null||frame==null)return;
         updateWorkspaceBack();
-        if(!Profiles.active(this)){state.unlocked=false;cover();new SecureDialogs.Builder(this).setTitle("Perfil no autorizado").setMessage("Abre la galería en el usuario Android que está activo.").setCancelable(false).setPositiveButton("Cerrar",(d,w)->finish()).show();return;}
+        if(!Profiles.active(this)){state.unlocked=false;cover();StrictVault.lock();new SecureDialogs.Builder(this).setTitle("Perfil no autorizado").setMessage("Abre la galería en el usuario Android que está activo.").setCancelable(false).setPositiveButton("Cerrar",(d,w)->finish()).show();return;}
         try{if(this instanceof RecoveryActivity&&state.securityVault.secret("pin")==null&&state.library.count(0,"",0,false)==0)return;}catch(Exception unavailable){cover();return;}
         if(!state.unlocked)lock();else uncover();
     }
@@ -31,6 +32,7 @@ abstract class SecureActivity extends Activity {
     private void uncover(){if(curtain!=null){frame.removeView(curtain);curtain=null;}if(frame!=null&&frame.getChildCount()>0)frame.getChildAt(0).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);}
     void lock(){
         if(state==null||frame==null)return;
+        if(StrictVault.protectedMode()){state.unlocked=false;cover();StrictVault.lock();return;}
         if(state.unlocked){pinEpoch++;biometricOffered=false;}state.unlocked=false;cover();if(pinDialog!=null&&pinDialog.isShowing())return;for(android.app.Dialog dialog:new java.util.ArrayList<>(ownedDialogs))if(dialog.isShowing())dialog.dismiss();ownedDialogs.clear();
         try{
             final byte[] stored=state.securityVault.secret("pin");boolean create=stored==null;
@@ -76,6 +78,10 @@ abstract class SecureActivity extends Activity {
         pinEpoch++;cancelBiometric();state.unlocked=true;state.paused=0;if(pinDialog!=null)pinDialog.dismiss();pinDialog=null;uncover();onUnlocked();
     }
     long unlockEpoch(){return pinEpoch;}
+    boolean strictChallengeCurrent(long epoch){
+        return state==null&&epoch==pinEpoch&&resumed&&!isFinishing()&&!isDestroyed()
+                &&Profiles.active(this)&&StrictUnlock.screenOn(this);
+    }
     boolean biometricCurrent(long epoch){
         try{return state!=null&&UnlockGate.accept(epoch,pinEpoch,resumed,Profiles.active(this),isFinishing()||isDestroyed(),state.maintenance);}catch(Exception unavailable){return false;}
     }

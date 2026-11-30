@@ -36,6 +36,7 @@
         <activity android:name=".DownloadsActivity" android:exported="false"/>
         <activity android:name=".StackActivity" android:exported="false"/>
         <activity android:name=".RecoveryActivity" android:exported="false"/>
+        <activity android:name=".StrictDocumentActivity" android:exported="false" android:process=":documents"/>
         <service android:name=".DownloadService" android:exported="false" android:foregroundServiceType="dataSync"/>
         <service android:name=".SyncService" android:exported="false" android:foregroundServiceType="dataSync"/>
     </application>

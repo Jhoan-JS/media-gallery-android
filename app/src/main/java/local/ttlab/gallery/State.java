@@ -42,6 +42,7 @@ final class State {
         liveGelbooru=next;return next;
     }
     static synchronized State resolve(Context context,String key,String live)throws Exception{
+        StrictVault.requireAccess();
         if(live==null)return get(context,key);
         if(liveGelbooru==null||!liveGelbooru.key.equals(key)||!liveGelbooru.liveId.equals(live)){
             throw new java.io.IOException("La sesión de Gelbooru terminó");
@@ -63,6 +64,7 @@ final class State {
     }
     static synchronized State get(Context c)throws Exception{return get(c,UiSource.key(c));}
     static synchronized State get(Context c,String key)throws Exception{
+        StrictVault.requireAccess();
         SourceId.require(key);if("tato".equals(key)){if(instance==null)instance=new State(c.getApplicationContext(),key);return instance;}
         if(SourceId.local(key)){if(local==null)local=new State(c.getApplicationContext(),key);return local;}
         if(WebSource.GELBOORU.equals(key)){if(gelbooru==null)gelbooru=new State(c.getApplicationContext(),key);return gelbooru;}

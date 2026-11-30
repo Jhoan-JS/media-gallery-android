@@ -30,14 +30,21 @@ final class GallerySettings {
         });
         preferences.accept(rows);
         GalleryWorkspace.sectionLabel(activity, rows, "Privacidad y recuperación");
-        GalleryWorkspace.link(activity, rows, "Huella y biometría", "Opcional, con PIN de respaldo", () -> {
+        if(!StrictVault.protectedMode())GalleryWorkspace.link(activity, rows, "Huella y biometría", "Opcional, con PIN de respaldo", () -> {
             dialog.dismiss();
             BiometricUnlock.showSettings(activity);
         });
+        else GalleryWorkspace.link(activity, rows, "Huella en modo estricto",
+                StrictBiometric.enabled(activity) ? "Activada · también puedes usar tu frase" : "Desactivada · opcional",
+                () -> { dialog.dismiss(); StrictBiometric.settings(activity); });
+        GalleryWorkspace.link(activity, rows, "Modo estricto",
+                StrictVault.protectedMode() ? "Bóveda protegida con frase propia" : "Cerrar la bóveda al salir o bloquear",
+                () -> { dialog.dismiss(); StrictUnlock.settings(activity); });
         GalleryWorkspace.link(activity, rows, "Respaldo cifrado", "Exportar o restaurar", () ->
                 activity.startActivity(activity.sourceIntent(RecoveryActivity.class)));
         GalleryWorkspace.link(activity, rows, "Protección local", "Cómo se protege la biblioteca", help);
-        GalleryWorkspace.link(activity, rows, "Bloquear biblioteca", "Pedir PIN o huella al volver", () -> {
+        GalleryWorkspace.link(activity, rows, "Bloquear biblioteca",
+                StrictVault.protectedMode() ? "Pedir la frase al volver" : "Pedir PIN o huella al volver", () -> {
             dialog.dismiss();
             activity.lock();
         });

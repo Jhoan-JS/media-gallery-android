@@ -15,39 +15,45 @@ import javax.crypto.SecretKey;
 
 final class Vault {
     private final File root,cache,offline;
+    private final String scope;
     private final SecretKey key;final int bootCount;
     private long cacheBytes;
     private long cacheLimit=256L*1024*1024;
     Vault(Context c)throws Exception{this(c,"vault");}
     Vault(Context c,String directory)throws Exception{
+        StrictVault.requireAccess();
         bootCount=android.provider.Settings.Global.getInt(c.getContentResolver(),android.provider.Settings.Global.BOOT_COUNT,0);
         if(!directory.matches("[a-z-]+(?:/[a-z-]+)*"))throw new IllegalArgumentException("Ruta interna inválida");
         root=new File(c.getNoBackupFilesDir(),directory);cache=new File(root,"cache");offline=new File(root,"offline");
+        scope=StrictVault.scope(directory);
         if(!cache.isDirectory()&&!cache.mkdirs())throw new java.io.IOException("No se pudo crear la caché");
         if(!offline.isDirectory()&&!offline.mkdirs())throw new java.io.IOException("No se pudo crear el almacén");
+        key=master(new File(root,"database.key").exists());
+        byte[] budget=secret("cache-limit");if(budget!=null){if(budget.length!=8)throw new SecurityException("Límite de caché inválido");cacheLimit=java.nio.ByteBuffer.wrap(budget).getLong();checkLimit(cacheLimit);}
+        cacheBytes=usage(false);
+    }
+    static SecretKey master(boolean existingRequired)throws Exception{
         KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);
         if(!store.containsAlias("tato-gallery-v1")){
-            if(new File(root,"database.key").exists())throw new SecurityException("La clave del dispositivo ya no está disponible");
+            if(existingRequired)throw new SecurityException("La clave del dispositivo ya no está disponible");
             KeyGenerator generator=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
             generator.init(new KeyGenParameterSpec.Builder("tato-gallery-v1",KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
                 .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setRandomizedEncryptionRequired(true).build());generator.generateKey();
         }
-        key=(SecretKey)store.getKey("tato-gallery-v1",null);
-        byte[] budget=secret("cache-limit");if(budget!=null){if(budget.length!=8)throw new SecurityException("Límite de caché inválido");cacheLimit=java.nio.ByteBuffer.wrap(budget).getLong();checkLimit(cacheLimit);}
-        cacheBytes=usage(false);
+        return (SecretKey)store.getKey("tato-gallery-v1",null);
     }
     synchronized byte[] databaseKey()throws Exception{
         File file=new File(root,"database.key");
-        if(file.exists())return ChunkCipher.decrypt(key,"database-key",Files.readAllBytes(file.toPath()));
-        byte[] value=new byte[32];new SecureRandom().nextBytes(value);atomic(file,ChunkCipher.encrypt(key,"database-key",value));return value;
+        if(file.exists())return read(file,"database-key");
+        byte[] value=new byte[32];new SecureRandom().nextBytes(value);write(file,"database-key",value);return value;
     }
     synchronized byte[] secret(String name)throws Exception{
         if(!name.matches("[a-z-]{1,24}"))throw new IllegalArgumentException();
-        File file=new File(root,name+".secret");return file.exists()?ChunkCipher.decrypt(key,"secret/"+name,Files.readAllBytes(file.toPath())):null;
+        File file=new File(root,name+".secret");return file.exists()?read(file,"secret/"+name):null;
     }
     synchronized void secret(String name,byte[] value)throws Exception{
-        if(!name.matches("[a-z-]{1,24}"))throw new IllegalArgumentException();atomic(new File(root,name+".secret"),ChunkCipher.encrypt(key,"secret/"+name,value));
+        if(!name.matches("[a-z-]{1,24}"))throw new IllegalArgumentException();write(new File(root,name+".secret"),"secret/"+name,value);
     }
     String hash(String id){
         try{byte[] bytes=MessageDigest.getInstance("SHA-256").digest(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));char[] hex="0123456789abcdef".toCharArray(),out=new char[64];for(int n=0;n<bytes.length;n++){out[n*2]=hex[(bytes[n]&255)>>>4];out[n*2+1]=hex[bytes[n]&15];}return new String(out)+".gcm";}
@@ -56,12 +62,12 @@ final class Vault {
     File file(String id){File pinned=new File(offline,hash(id));return pinned.exists()?pinned:new File(cache,hash(id));}
     synchronized byte[] get(String id)throws Exception{
         File file=file(id);if(!file.exists())return null;
-        if(file.length()>Source.CHUNK+28)throw new SecurityException("Archivo cifrado inválido");
-        byte[] value=ChunkCipher.decrypt(key,id,Files.readAllBytes(file.toPath()));file.setLastModified(System.currentTimeMillis());return value;
+        if(file.length()>Source.CHUNK+28+StrictCrypto.OVERHEAD)throw new SecurityException("Archivo cifrado inválido");
+        byte[] value=read(file,id);file.setLastModified(System.currentTimeMillis());return value;
     }
     synchronized void put(String id,byte[] bytes)throws Exception{
         if(bytes.length>Source.CHUNK)throw new IllegalArgumentException("Bloque demasiado grande");
-        File target=file(id);long previous=target.length();atomic(target,ChunkCipher.encrypt(key,id,bytes));
+        File target=file(id);long previous=target.length();write(target,id,bytes);
         if(target.getParentFile().equals(cache)){cacheBytes+=target.length()-previous;trim();}
     }
     synchronized void pin(String id)throws Exception{
@@ -70,7 +76,7 @@ final class Vault {
     }
     synchronized void keep(String id,byte[] bytes)throws Exception{
         if(bytes.length>Source.CHUNK)throw new IllegalArgumentException("Bloque demasiado grande");
-        atomic(new File(offline,hash(id)),ChunkCipher.encrypt(key,id,bytes));File cached=new File(cache,hash(id));long length=cached.length();if(Files.deleteIfExists(cached.toPath()))cacheBytes=Math.max(0,cacheBytes-length);
+        write(new File(offline,hash(id)),id,bytes);File cached=new File(cache,hash(id));long length=cached.length();if(Files.deleteIfExists(cached.toPath()))cacheBytes=Math.max(0,cacheBytes-length);
     }
     synchronized void remove(String id)throws Exception{File target=file(id);long length=target.length();if(Files.deleteIfExists(target.toPath())&&target.getParentFile().equals(cache))cacheBytes=Math.max(0,cacheBytes-length);}
     synchronized void removeImportBlock(String id)throws Exception{
@@ -84,7 +90,13 @@ final class Vault {
     }
     void syncImportedBlocks()throws Exception{GalleryBackup.syncDirectory(offline);}
     synchronized void unpin(String id)throws Exception{Files.deleteIfExists(new File(offline,hash(id)).toPath());}
-    private static void atomic(File file,byte[] bytes)throws Exception{
+    private byte[] read(File file,String id)throws Exception{
+        return ChunkCipher.decrypt(key,id,StrictVault.read(file,scope,key));
+    }
+    private void write(File file,String id,byte[] bytes)throws Exception{
+        StrictVault.write(file,scope,key,ChunkCipher.encrypt(key,id,bytes));
+    }
+    static void atomic(File file,byte[] bytes)throws Exception{
         File part=new File(file.getParentFile(),file.getName()+".part");
         try{
             try(FileOutputStream stream=new FileOutputStream(part)){stream.write(bytes);stream.getFD().sync();}

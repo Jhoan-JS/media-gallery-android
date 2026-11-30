@@ -12,6 +12,7 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -113,26 +114,29 @@ final class BiometricUnlock {
             fallback.accept("La huella necesita activarse de nuevo. Introduce tu PIN.");
         }
     }
-    private interface Authorized {void run(Cipher cipher)throws Exception;}
+    interface Authorized {void run(Cipher cipher)throws Exception;}
     private static void prompt(SecureActivity activity,long epoch,Cipher cipher,String title,String cancel,Authorized authorized,Consumer<String> fallback){
-        if(!activity.biometricCurrent(epoch)){trace("prompt_rejected_gate");return;}
-        if(availability(activity)!=BiometricManager.BIOMETRIC_SUCCESS){trace("prompt_unavailable");fallback.accept("La huella no está disponible ahora. Puedes usar tu PIN.");return;}
+        prompt(activity,()->activity.biometricCurrent(epoch),cipher,title,cancel,"tu PIN",authorized,fallback);
+    }
+    static void prompt(SecureActivity activity,BooleanSupplier current,Cipher cipher,String title,String cancel,String credential,Authorized authorized,Consumer<String> fallback){
+        if(!current.getAsBoolean()){trace("prompt_rejected_gate");return;}
+        if(availability(activity)!=BiometricManager.BIOMETRIC_SUCCESS){trace("prompt_unavailable");fallback.accept("La huella no está disponible ahora. Puedes usar "+credential+".");return;}
         CancellationSignal signal=new CancellationSignal();activity.trackBiometric(signal);boolean[] completed={false};
         try{
             new BiometricPrompt.Builder(activity).setTitle(title).setSubtitle("Tato Galería")
                 .setAllowedAuthenticators(STRONG).setConfirmationRequired(true)
-                .setNegativeButton(cancel,activity.getMainExecutor(),(d,w)->{trace("prompt_negative");if(!completed[0]){completed[0]=true;fallback.accept("Usar PIN".equals(cancel)?"Introduce tu PIN.":"La huella no se ha activado.");}}).build()
+                .setNegativeButton(cancel,activity.getMainExecutor(),(d,w)->{trace("prompt_negative");if(!completed[0]){completed[0]=true;fallback.accept("Puedes usar "+credential+".");}}).build()
                 .authenticate(new BiometricPrompt.CryptoObject(cipher),signal,activity.getMainExecutor(),new BiometricPrompt.AuthenticationCallback(){
                     @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result){
-                        trace("auth_success_received");if(completed[0]){trace("auth_rejected_completed");return;}if(signal.isCanceled()){trace("auth_rejected_cancelled");return;}if(!activity.biometricCurrent(epoch)){trace("auth_rejected_gate");return;}completed[0]=true;
+                        trace("auth_success_received");if(completed[0]){trace("auth_rejected_completed");return;}if(signal.isCanceled()){trace("auth_rejected_cancelled");return;}if(!current.getAsBoolean()){trace("auth_rejected_gate");return;}completed[0]=true;
                         try{trace("auth_type_"+result.getAuthenticationType());if(result.getAuthenticationType()!=BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC||result.getCryptoObject()==null||result.getCryptoObject().getCipher()!=cipher)throw new java.security.GeneralSecurityException("Unexpected biometric result");authorized.run(cipher);trace("auth_operation_finished");}
-                        catch(Exception invalid){trace("auth_operation_error_"+invalid.getClass().getSimpleName());Throwable cause=invalid.getCause();if(cause!=null)trace("auth_operation_cause_"+cause.getClass().getSimpleName());traceFailure(invalid);fallback.accept("No se pudo verificar la huella. Introduce tu PIN.");}
+                        catch(Exception invalid){trace("auth_operation_error_"+invalid.getClass().getSimpleName());Throwable cause=invalid.getCause();if(cause!=null)trace("auth_operation_cause_"+cause.getClass().getSimpleName());traceFailure(invalid);fallback.accept("No se pudo verificar la huella. Introduce "+credential+".");}
                     }
-                    @Override public void onAuthenticationError(int code,CharSequence text){trace("auth_error_"+code);if(completed[0])return;completed[0]=true;if(!signal.isCanceled()&&activity.biometricCurrent(epoch))fallback.accept("La huella no está disponible. Puedes usar tu PIN.");}
-                    @Override public void onAuthenticationFailed(){trace("auth_failed_match");if(!completed[0]&&activity.biometricCurrent(epoch))fallback.accept("Huella no reconocida. Reintenta o usa tu PIN.");}
+                    @Override public void onAuthenticationError(int code,CharSequence text){trace("auth_error_"+code);if(completed[0])return;completed[0]=true;if(!signal.isCanceled()&&current.getAsBoolean())fallback.accept("La huella no está disponible. Puedes usar "+credential+".");}
+                    @Override public void onAuthenticationFailed(){trace("auth_failed_match");if(!completed[0]&&current.getAsBoolean())fallback.accept("Huella no reconocida. Reintenta o usa "+credential+".");}
                 });
             trace("prompt_presented");
-        }catch(Exception unavailable){trace("prompt_error_"+unavailable.getClass().getSimpleName());signal.cancel();fallback.accept("No se pudo abrir la huella. Puedes usar tu PIN.");}
+        }catch(Exception unavailable){trace("prompt_error_"+unavailable.getClass().getSimpleName());signal.cancel();fallback.accept("No se pudo abrir la huella. Puedes usar "+credential+".");}
     }
     private static void bind(Cipher cipher,State state)throws Exception{
         // Keystore caches a pre-authentication updateAAD failure until doFinal.
@@ -142,10 +146,11 @@ final class BiometricUnlock {
         if(pin==null||pin.length!=48)throw new java.security.GeneralSecurityException("PIN required");
         cipher.updateAAD(AAD);cipher.updateAAD(MessageDigest.getInstance("SHA-256").digest(pin));
     }
-    private static KeyStore store()throws Exception{KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);return store;}
-    static SecretKey createKey()throws Exception{
+    static KeyStore store()throws Exception{KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);return store;}
+    static SecretKey createKey()throws Exception{return createKey(ALIAS);}
+    static SecretKey createKey(String alias)throws Exception{
         KeyGenerator generator=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
-        generator.init(new KeyGenParameterSpec.Builder(ALIAS,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
+        generator.init(new KeyGenParameterSpec.Builder(alias,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setRandomizedEncryptionRequired(true).setUserAuthenticationRequired(true)
             .setUserAuthenticationParameters(0,KeyProperties.AUTH_BIOMETRIC_STRONG).setInvalidatedByBiometricEnrollment(true).build());

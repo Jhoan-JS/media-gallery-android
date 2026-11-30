@@ -42,7 +42,8 @@ public final class LocalImportActivity extends SecureActivity {
     @Override protected void onCreate(Bundle saved){
         setTheme(R.style.GalleryLibraryTheme);
         super.onCreate(saved);
-        if(state==null||!SourceId.local(state.key)){finish();return;}
+        if(state==null)return;
+        if(!SourceId.local(state.key)){finish();return;}
         LinearLayout page=new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(getColor(R.color.gallery_surface));
@@ -75,7 +76,7 @@ public final class LocalImportActivity extends SecureActivity {
     private void pick(){
         if(operation!=null||!canImport())return;
         status.setText("");
-        try{startActivityForResult(pickerIntent(),PICK);}
+        try{if(StrictVault.protectedMode())StrictDocumentActivity.select(this,pickerIntent(),PICK);else startActivityForResult(pickerIntent(),PICK);}
         catch(android.content.ActivityNotFoundException unavailable){status.setText("El selector de archivos de Android no está disponible.");}
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
@@ -102,6 +103,11 @@ public final class LocalImportActivity extends SecureActivity {
     }
     @Override protected void onResume(){
         super.onResume();
+        if(status!=null&&getIntent().hasExtra("strict-picked-files")){
+            Intent picked=getIntent().getParcelableExtra("strict-picked-files");
+            getIntent().removeExtra("strict-picked-files");
+            onActivityResult(PICK,RESULT_OK,picked);
+        }
         if(status!=null)begin();
     }
     @Override void onUnlocked(){begin();}

@@ -49,13 +49,14 @@ public final class DownloadService extends Service {
         return new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("Tato Galería · "+SourceId.label(source)).setContentText(progress<0?"Preparando descargas cifradas…":"Descarga cifrada en curso").setVisibility(Notification.VISIBILITY_SECRET).setOngoing(true).setContentIntent(open(source)).setProgress(100,progress,progress<0).addAction(new Notification.Action.Builder(null,"Pausar",pause).build()).build();
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
+        if(StrictVault.protectedMode()&&!State.unlocked){stopSelf(startId);return START_NOT_STICKY;}
         Intent command=intent==null?new Intent():new Intent(intent);final String key;
         try{key=SourceId.require(command.getStringExtra("source")==null?"tato":command.getStringExtra("source"));command.putExtra("source",key);}catch(IllegalArgumentException invalid){stopSelf(startId);return START_NOT_STICKY;}
         Transfer current=transfer;String shown=current==null?key:current.source;
         if(!ForegroundWork.promote(this,1,notification(shown,"Preparando descargas cifradas…",-1))){changed(key);stopSelf(startId);return START_NOT_STICKY;}
-        queue.post(()->command(command,startId));return START_REDELIVER_INTENT;
+        queue.post(()->command(command,startId));return StrictVault.protectedMode()?START_NOT_STICKY:START_REDELIVER_INTENT;
     }
-    private void guard(State selected){if(!Profiles.active(this)||selected.maintenance)throw new SecurityException("Perfil no autorizado o respaldo en curso");}
+    private void guard(State selected){if(!Profiles.active(this)||selected.maintenance||StrictVault.protectedMode()&&!State.unlocked)throw new SecurityException("Perfil no autorizado o bóveda bloqueada");}
     private State resources(String source)throws Exception{
         State selected=states.get(source);
         if(selected==null){selected=State.get(this,source);guard(selected);selected.library.db.execSQL("UPDATE downloads SET status='queued' WHERE status='running'");states.put(source,selected);}
