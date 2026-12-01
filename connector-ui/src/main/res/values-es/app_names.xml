@@ -1,0 +1,5 @@
+<resources>
+    <string name="connector_app_name">Conector de fuentes</string>
+    <string name="connector_lab_name">Conector de fuentes · Verificación</string>
+    <string name="web_connector_app_name">Conector Web</string>
+</resources>

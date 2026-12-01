@@ -1,4 +1,5 @@
 package local.ttlab.gallery;
+import android.content.Context;
 import android.database.Cursor;
 final class Item {
     final int id,channel,width,height,duration;final String name,mime;final long size,date;
@@ -18,6 +19,10 @@ final class Item {
         return opened;
     }
     boolean video(){return mime.startsWith("video/");}
-    String label(){return name.isEmpty()?(video()?"Video sin nombre":"Imagen sin nombre"):name;}
+    String label(Context context) {
+        return name.isEmpty()
+                ? context.getString(video() ? R.string.untitled_video : R.string.untitled_image)
+                : name;
+    }
     int chunks(){return (int)((size+Source.CHUNK-1)/Source.CHUNK);}
 }

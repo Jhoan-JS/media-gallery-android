@@ -63,30 +63,30 @@ public final class MainActivity extends SecureActivity {
         mediaQuery=preferences.getString("query","");
         expanded=GalleryWorkspace.usesRail(getResources().getConfiguration());
         LinearLayout page = GalleryWorkspace.page(this);
-        LinearLayout top = GalleryWorkspace.toolbar(this, "Biblioteca", this::sourceChanged, this::showSettings);
+        LinearLayout top = GalleryWorkspace.toolbar(this, getString(R.string.lib_library), this::sourceChanged, this::showSettings);
         title = top.findViewWithTag(GalleryWorkspace.TITLE);
         page.addView(top);
         LinearLayout searchRow=row();searchRow.setPadding(dp(16),0,dp(16),dp(10));
         LinearLayout searchBox=row();searchBox.setBackground(GalleryUi.background(color(R.color.gallery_surface_container),dp(12)));
         ImageView searchIcon=new ImageView(this);searchIcon.setImageResource(R.drawable.ic_gallery_search);searchIcon.setImageTintList(android.content.res.ColorStateList.valueOf(MUTED));searchIcon.setPadding(dp(14),dp(14),dp(8),dp(14));searchIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);searchBox.addView(searchIcon,new LinearLayout.LayoutParams(dp(44),dp(52)));
-        search=new EditText(this);search.setSingleLine(true);search.setTextSize(16);search.setTextColor(FG);search.setHintTextColor(MUTED);search.setBackgroundColor(android.graphics.Color.TRANSPARENT);search.setPadding(0,0,0,0);search.setHint("Buscar por nombre");search.setContentDescription("Buscar por nombre");search.setInputType(android.text.InputType.TYPE_CLASS_TEXT);search.setImeOptions(EditorInfo.IME_ACTION_SEARCH|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);search.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);search.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});search.setSaveEnabled(false);search.setText(channelsMode?"":mediaQuery);searchBox.addView(search,new LinearLayout.LayoutParams(0,dp(52),1));
-        searchBoth=GalleryUi.button(this,"Ambas",false);searchBoth.setTag("search-both");
-        searchBoth.setContentDescription("Buscar en ambas fuentes");searchBoth.setPadding(dp(10),0,dp(10),0);
+        search=new EditText(this);search.setSingleLine(true);search.setTextSize(16);search.setTextColor(FG);search.setHintTextColor(MUTED);search.setBackgroundColor(android.graphics.Color.TRANSPARENT);search.setPadding(0,0,0,0);search.setHint(getString(R.string.lib_search_name));search.setContentDescription(getString(R.string.lib_search_name));search.setInputType(android.text.InputType.TYPE_CLASS_TEXT);search.setImeOptions(EditorInfo.IME_ACTION_SEARCH|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);search.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);search.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});search.setSaveEnabled(false);search.setText(channelsMode?"":mediaQuery);searchBox.addView(search,new LinearLayout.LayoutParams(0,dp(52),1));
+        searchBoth=GalleryUi.button(this,getString(R.string.lib_search_both),false);searchBoth.setTag("search-both");
+        searchBoth.setContentDescription(getString(R.string.lib_search_both_sources));searchBoth.setPadding(dp(10),0,dp(10),0);
         searchBoth.setOnClickListener(v->{if(state.unlocked&&biometricCurrent(unlockEpoch()))startActivity(sourceIntent(CombinedSearchActivity.class));});
         searchBox.addView(searchBoth,new LinearLayout.LayoutParams(-2,dp(48)));
-        ImageButton clear=GalleryUi.icon(this,R.drawable.ic_gallery_close,"Borrar búsqueda");clear.setOnClickListener(v->search.setText(""));searchBox.addView(clear);searchRow.addView(searchBox,new LinearLayout.LayoutParams(0,dp(52),1));
-        filters = GalleryUi.icon(this, R.drawable.ic_gallery_filter, "Filtros");
+        ImageButton clear=GalleryUi.icon(this,R.drawable.ic_gallery_close,getString(R.string.lib_clear_search));clear.setOnClickListener(v->search.setText(""));searchBox.addView(clear);searchRow.addView(searchBox,new LinearLayout.LayoutParams(0,dp(52),1));
+        filters = GalleryUi.icon(this, R.drawable.ic_gallery_filter, getString(R.string.lib_filters));
         filters.setOnClickListener(view -> showFilters());
         searchRow.addView(filters);
         page.addView(searchRow);
         LinearLayout tools=row();tools.setPadding(dp(16),0,dp(20),dp(4));
-        channelControl=button((UiSource.isTato(this)?"Todos los canales":"Todos los chats"));channelControl.setBackgroundColor(android.graphics.Color.TRANSPARENT);channelControl.setPadding(dp(4),0,dp(8),0);channelControl.setTextSize(14);channelControl.setSingleLine(true);channelControl.setEllipsize(TextUtils.TruncateAt.END);channelControl.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,icon(R.drawable.ic_gallery_chevron_down),null);channelControl.setCompoundDrawablePadding(dp(4));tools.addView(channelControl,new LinearLayout.LayoutParams(0,dp(48),1));channelControl.setOnClickListener(v -> {
+        channelControl=button((UiSource.isTato(this)?getString(R.string.lib_all_channels):getString(R.string.lib_all_chats)));channelControl.setBackgroundColor(android.graphics.Color.TRANSPARENT);channelControl.setPadding(dp(4),0,dp(8),0);channelControl.setTextSize(14);channelControl.setSingleLine(true);channelControl.setEllipsize(TextUtils.TruncateAt.END);channelControl.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,icon(R.drawable.ic_gallery_chevron_down),null);channelControl.setCompoundDrawablePadding(dp(4));tools.addView(channelControl,new LinearLayout.LayoutParams(0,dp(48),1));channelControl.setOnClickListener(v -> {
             if (UiSource.isLocal(this)) navigate("import");
             else if (channelsMode) showChatFolders();
             else showChannels();
         });
         status=text("",12,MUTED);status.setSingleLine(true);status.setMaxWidth(dp(150));status.setEllipsize(TextUtils.TruncateAt.END);status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);tools.addView(status,new LinearLayout.LayoutParams(-2,-2));
-        overflow = GalleryUi.icon(this, R.drawable.ic_gallery_more, "Opciones de biblioteca");
+        overflow = GalleryUi.icon(this, R.drawable.ic_gallery_more, getString(R.string.lib_library_options));
         overflow.setOnClickListener(view -> showOverflow());
         tools.addView(overflow);
         page.addView(tools);
@@ -100,7 +100,7 @@ public final class MainActivity extends SecureActivity {
         empty = text("", 16, MUTED);
         empty.setGravity(Gravity.CENTER);
         emptyPanel.addView(empty, new LinearLayout.LayoutParams(-1, -2));
-        emptyAction = GalleryUi.button(this, "Configurar conexión", true);
+        emptyAction = GalleryUi.button(this, getString(R.string.lib_set_up_connection), true);
         LinearLayout.LayoutParams actionSize = new LinearLayout.LayoutParams(-2, -2);
         actionSize.topMargin = dp(18);
         emptyPanel.addView(emptyAction, actionSize);
@@ -114,7 +114,7 @@ public final class MainActivity extends SecureActivity {
         updateChrome();
         search.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){finishSelection();clear.setVisibility(s.length()==0?View.GONE:View.VISIBLE);updateSearchScope();handler.removeCallbacks(updateSearch);handler.postDelayed(updateSearch,250);}public void afterTextChanged(Editable e){}});
         search.setOnEditorActionListener((v,action,event)->{if(action==EditorInfo.IME_ACTION_SEARCH){handler.removeCallbacks(updateSearch);refresh();getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(search.getWindowToken(),0);return true;}return false;});
-        if(saved==null&&getIntent().hasExtra("initial-filter"))try{applyCollection(MediaFilter.from(getIntent().getBundleExtra("initial-filter")));}catch(IllegalArgumentException invalid){Toast.makeText(this,"No se pudieron aplicar los filtros",Toast.LENGTH_SHORT).show();}
+        if(saved==null&&getIntent().hasExtra("initial-filter"))try{applyCollection(MediaFilter.from(getIntent().getBundleExtra("initial-filter")));}catch(IllegalArgumentException invalid){Toast.makeText(this,getString(R.string.lib_filter_apply_error),Toast.LENGTH_SHORT).show();}
         clear.setVisibility(search.length()==0?View.GONE:View.VISIBLE);
         grid.setOnScrollListener(new AbsListView.OnScrollListener(){public void onScrollStateChanged(AbsListView view,int scroll){gridIdle=scroll==SCROLL_STATE_IDLE;if(adapter!=null)adapter.viewport(grid.getFirstVisiblePosition(),grid.getChildCount(),gridIdle);}public void onScroll(AbsListView view,int first,int visible,int total){if(adapter!=null)adapter.viewport(first,visible,gridIdle);}});
         grid.setOnItemClickListener((parent,v,position,id)->{Item item=adapter==null?null:adapter.item(position);if(item!=null&&UiSource.available(this)){if(selectionMode!=null)toggleSelection(item);else open(item);}});
@@ -122,8 +122,8 @@ public final class MainActivity extends SecureActivity {
     }
     private void updateChrome(){
         updateCollections();
-        View source=getWindow().getDecorView().findViewWithTag("source-selector");if(source instanceof Button){((Button)source).setText(UiSource.label(this));source.setContentDescription("Fuente: "+UiSource.label(this)+". Cambiar fuente");}
-        String hint = channelsMode ? (UiSource.isTato(this) ? "Buscar canales" : "Buscar chats") : "Buscar por nombre";
+        View source=getWindow().getDecorView().findViewWithTag("source-selector");if(source instanceof Button){((Button)source).setText(UiSource.label(this));source.setContentDescription(getString(R.string.lib_source_description, UiSource.label(this)));}
+        String hint = channelsMode ? (UiSource.isTato(this) ? getString(R.string.lib_search_channels) : getString(R.string.lib_search_chats)) : getString(R.string.lib_search_name);
         search.setHint(hint);
         search.setContentDescription(hint);
         boolean enabled=UiSource.available(this);overflow.setEnabled(enabled);search.setEnabled(enabled);channelControl.setEnabled(enabled);filters.setEnabled(enabled&&!channelsMode);
@@ -145,8 +145,8 @@ public final class MainActivity extends SecureActivity {
                 return;
             case GalleryWorkspace.DOWNLOADS:
                 if (UiSource.isLocal(this)) {
-                    workspace.show(destination, GalleryWorkspace.directory(this, "Descargas", "Archivos propios", rows ->
-                            GalleryWorkspace.link(this, rows, "Abrir archivos", "Las copias importadas están disponibles sin conexión",
+                    workspace.show(destination, GalleryWorkspace.directory(this, getString(R.string.lib_downloads), getString(R.string.lib_on_device), rows ->
+                            GalleryWorkspace.link(this, rows, getString(R.string.lib_open_files), getString(R.string.lib_imported_offline),
                                     () -> navigate(GalleryWorkspace.LIBRARY)), this::showSettings));
                 } else {
                     startActivityForResult(sourceIntent(DownloadsActivity.class)
@@ -189,9 +189,9 @@ public final class MainActivity extends SecureActivity {
     }
 
     private void showSavedDirectory() {
-        workspace.show(GalleryWorkspace.SAVED, GalleryWorkspace.directory(this, "Guardado", UiSource.label(this), rows -> {
-            String[] names = {"Favoritos", "Ver después", "Continuar", "Archivados", "Historial",
-                    "Álbumes y etiquetas", "Filtros guardados"};
+        workspace.show(GalleryWorkspace.SAVED, GalleryWorkspace.directory(this, getString(R.string.lib_saved), UiSource.label(this), rows -> {
+            String[] names = {getString(R.string.lib_favorites), getString(R.string.lib_watch_later), getString(R.string.lib_continue_watching), getString(R.string.lib_archived), getString(R.string.lib_history),
+                    getString(R.string.lib_albums_and_tags), getString(R.string.lib_saved_filters)};
             for (int index = 0; index < names.length; index++) {
                 int choice = index + 1;
                 GalleryWorkspace.link(this, rows, names[index], "", () -> activateSaved(choice));
@@ -208,7 +208,7 @@ public final class MainActivity extends SecureActivity {
             return;
         }
         if (choice == 6) {
-            GalleryUi.menu(this, "Álbumes y etiquetas", new String[]{"Álbumes", "Etiquetas"}, this::choosePersonalGroup);
+            GalleryUi.menu(this, getString(R.string.lib_albums_and_tags), new String[]{getString(R.string.lib_albums), getString(R.string.lib_tags)}, this::choosePersonalGroup);
             return;
         }
         prepareSavedGrid();
@@ -270,35 +270,35 @@ public final class MainActivity extends SecureActivity {
         returnFromSaved = null;
         workspace.show(GalleryWorkspace.LIBRARY, null);revision++;handler.removeCallbacks(updateSearch);handler.removeCallbacks(updateCatalogue);
         if(adapter!=null){adapter.close();adapter=null;}grid.setAdapter(null);channelList=new ArrayList<>();chatFolders=new ChatFolders.Snapshot();chatStatus=new HashMap<>();filterKey="";viewportKey="";restoreViewport=false;selectionViewport=null;refreshInFlight=refreshAgain=false;advanced=new MediaFilter();
-        try{state=State.get(this,UiSource.key(this));getIntent().putExtra("source",state.key);}catch(Exception unavailable){status.setText("No se pudo abrir esta fuente. Vuelve a intentarlo.");return;}
+        try{state=State.get(this,UiSource.key(this));getIntent().putExtra("source",state.key);}catch(Exception unavailable){status.setText(getString(R.string.lib_source_open_error));return;}
         channelsMode=downloads=false;
         loadPreferences();grid.setNumColumns(columns);mediaQuery=preferences.getString("query","");search.setText(mediaQuery);updateChrome();loadChannels();refresh();
     }
     private void updateChannelLabel(){
         if (UiSource.isLocal(this)) {
-            channelControl.setText("Importar archivos");
-            channelControl.setContentDescription("Importar archivos");
+            channelControl.setText(getString(R.string.lib_import_files));
+            channelControl.setContentDescription(getString(R.string.lib_import_files));
             return;
         }
-        String name=(UiSource.isTato(this)?"Todos los canales":"Todos los chats");
+        String name=(UiSource.isTato(this)?getString(R.string.lib_all_channels):getString(R.string.lib_all_chats));
         if(channelsMode){
             ChatFolders.Folder folder=chatFolders.folders.get(chatFolderId);
             if(folder!=null)name=folder.name;
             channelControl.setText(name);
-            channelControl.setContentDescription("Carpetas de chats. "+name);
+            channelControl.setContentDescription(getString(R.string.lib_chat_folders_description, name));
             return;
         }
         for(Source.Channel c:channelList)if(c.id==channelId){name=c.title;break;}
-        channelControl.setText(name);channelControl.setContentDescription("Elegir canal. "+name);
+        channelControl.setText(name);channelControl.setContentDescription(getString(R.string.lib_choose_channel_description, name));
     }
     private void updateCollections(){
-        if(title==null)return;final int generation=++collectionTitleRevision;String[] names={"Biblioteca","Favoritos","Ver después","Continuar"};
-        String label=channelsMode?(UiSource.isTato(this)?"Canales":"Chats"):advanced.recent?"Historial":advanced.albumId>0?"Álbum":advanced.tagId>0?"Etiqueta":advanced.archive==1?"Archivados":advanced.collection>0?names[advanced.collection]:downloads?"Guardados":"Biblioteca";
+        if(title==null)return;final int generation=++collectionTitleRevision;String[] names={getString(R.string.lib_library),getString(R.string.lib_favorites),getString(R.string.lib_watch_later),getString(R.string.lib_continue_watching)};
+        String label=channelsMode?(UiSource.isTato(this)?getString(R.string.lib_channels):getString(R.string.lib_chats)):advanced.recent?getString(R.string.lib_history):advanced.albumId>0?getString(R.string.lib_album):advanced.tagId>0?getString(R.string.lib_tag):advanced.archive==1?getString(R.string.lib_archived):advanced.collection>0?names[advanced.collection]:downloads?getString(R.string.lib_saved_files):getString(R.string.lib_library);
         title.setText(label);
         title.setContentDescription(label);
         if(!channelsMode&&!advanced.recent&&(advanced.albumId>0||advanced.tagId>0)){
             final State origin=state;final long expected=unlockEpoch();final int kind=advanced.albumId>0?0:1;final long id=kind==0?advanced.albumId:advanced.tagId;
-            origin.database.execute(()->{try{PersonalLibrary.Group group=origin.library.personal.group(kind,id);runOnUiThread(()->{if(state!=origin||generation!=collectionTitleRevision||isDestroyed()||!state.unlocked||!biometricCurrent(expected))return;String name=group==null?(kind==0?"Álbum eliminado":"Etiqueta eliminada"):group.name;title.setText(name);title.setContentDescription(name);});}catch(Exception ignored){}});
+            origin.database.execute(()->{try{PersonalLibrary.Group group=origin.library.personal.group(kind,id);runOnUiThread(()->{if(state!=origin||generation!=collectionTitleRevision||isDestroyed()||!state.unlocked||!biometricCurrent(expected))return;String name=group==null?(kind==0?getString(R.string.lib_deleted_album):getString(R.string.lib_deleted_tag)):group.name;title.setText(name);title.setContentDescription(name);});}catch(Exception ignored){}});
         }
     }
     private void selectCollection(int n) {
@@ -356,32 +356,32 @@ public final class MainActivity extends SecureActivity {
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
         if (!UiSource.isLocal(this)) {
-            labels.add(SyncService.running(state.key) ? "Pausar actualización" : "Actualizar");
+            labels.add(SyncService.running(state.key) ? getString(R.string.lib_pause_sync) : getString(R.string.lib_update));
             actions.add(() -> toggleSync(channelsMode ? 0 : selectedChannel()));
-            labels.add(UiSource.isTato(this) ? "Explorar canales" : "Explorar chats");
+            labels.add(UiSource.isTato(this) ? getString(R.string.lib_browse_channels) : getString(R.string.lib_browse_chats));
             actions.add(() -> navigate("channels"));
-            labels.add("Estado de actualización");
+            labels.add(getString(R.string.lib_update_status));
             actions.add(() -> {
                 if (channelId == 0) { navigate("channels"); loadChannels(); }
                 else showSyncDetail(channelId);
             });
-            labels.add("Análisis visual");
+            labels.add(getString(R.string.lib_visual_analysis));
             actions.add(() -> navigate("visual"));
         }
         if (!channelsMode) {
             if (advanced.collection > 0 || advanced.recent || advanced.archive == 1 || advanced.albumId > 0 || advanced.tagId > 0) {
-                labels.add("Ver toda la biblioteca");
+                labels.add(getString(R.string.lib_view_full_library));
                 actions.add(() -> {
                     navigate(GalleryWorkspace.LIBRARY);
                     selectCollection(0);
                 });
             }
-            labels.add("Cuadrícula");
+            labels.add(getString(R.string.lib_grid));
             actions.add(this::chooseLayout);
-            labels.add("Seleccionar archivos");
+            labels.add(getString(R.string.lib_select_files));
             actions.add(this::beginSelection);
             if (!UiSource.isLocal(this)) {
-                labels.add(stackResends ? "Mostrar reenvíos separados" : "Apilar reenvíos");
+                labels.add(stackResends ? getString(R.string.lib_show_forwards_separately) : getString(R.string.lib_stack_forwards));
                 actions.add(() -> {
                     finishSelection();
                     rememberViewport();
@@ -391,11 +391,11 @@ public final class MainActivity extends SecureActivity {
                 });
             }
             if (advanced.recent) {
-                labels.add("Opciones del historial");
+                labels.add(getString(R.string.lib_history_options));
                 actions.add(() -> PersonalUi.historySettings(this, state, this::refresh));
             }
         }
-        GalleryUi.menu(this, "Opciones de biblioteca", labels.toArray(new String[0]), n -> actions.get(n).run());
+        GalleryUi.menu(this, getString(R.string.lib_library_options), labels.toArray(new String[0]), n -> actions.get(n).run());
     }
     private void toggleSync(int channel){
         if(SyncService.running(state.key))SyncService.pause(this,state.key);else SyncService.start(this,state.key,channel);
@@ -404,7 +404,7 @@ public final class MainActivity extends SecureActivity {
     private void beginSelection(){beginSelection(grid.getFirstVisiblePosition());}
     private void beginSelection(int position){
         if(selectionMode!=null)return;selectionMode=startActionMode(new ActionMode.Callback(){
-            public boolean onCreateActionMode(ActionMode mode,Menu menu){ImageButton actions=GalleryUi.icon(MainActivity.this,R.drawable.ic_gallery_more,"Acciones de selección");actions.setOnClickListener(v->selectionActions());menu.add("Acciones").setActionView(actions).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);return true;}
+            public boolean onCreateActionMode(ActionMode mode,Menu menu){ImageButton actions=GalleryUi.icon(MainActivity.this,R.drawable.ic_gallery_more,getString(R.string.lib_selection_actions));actions.setOnClickListener(v->selectionActions());menu.add(getString(R.string.lib_actions)).setActionView(actions).setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);return true;}
             public boolean onPrepareActionMode(ActionMode mode,Menu menu){return false;}
             public boolean onActionItemClicked(ActionMode mode,MenuItem item){return false;}
             public void onDestroyActionMode(ActionMode mode){
@@ -414,7 +414,7 @@ public final class MainActivity extends SecureActivity {
                 if(stackResends&&!isFinishing())refresh();
             }
         });if(selectionMode!=null){
-            selectionMode.setTitle("Seleccionar archivos");
+            selectionMode.setTitle(getString(R.string.lib_select_files));
             if(stackResends){keepSelectionViewport(position);refresh();}
         }
     }
@@ -430,27 +430,81 @@ public final class MainActivity extends SecureActivity {
         if(tile!=null)selectionViewport=new SelectionViewport(key,adapter.item(position),position,tile.getTop());
     }
     private void toggleSelection(Item item){
-        if(selectionBusy)return;beginSelection();if(selectionMode==null)return;if(selected.containsKey(item.key()))selected.remove(item.key());else if(selected.size()<1000)selected.put(item.key(),item);else Toast.makeText(this,"Hasta 1.000 archivos por grupo",Toast.LENGTH_SHORT).show();selectionMode.setTitle(selected.size()+" seleccionados");adapter.selection(selected);
+        if(selectionBusy)return;beginSelection();if(selectionMode==null)return;if(selected.containsKey(item.key()))selected.remove(item.key());else if(selected.size()<1000)selected.put(item.key(),item);else Toast.makeText(this,getString(R.string.lib_selection_limit),Toast.LENGTH_SHORT).show();selectionMode.setTitle(getResources().getQuantityString(R.plurals.lib_selected_count, selected.size(), selected.size()));adapter.selection(selected);
     }
     private void finishSelection(){if(selectionMode!=null)selectionMode.finish();}
     private void selectionActions(){
-        if(selected.isEmpty()){Toast.makeText(this,"Toca los archivos que quieras seleccionar",Toast.LENGTH_SHORT).show();return;}if(selectionBusy)return;
+        if(selected.isEmpty()){Toast.makeText(this,getString(R.string.lib_selection_tap_files),Toast.LENGTH_SHORT).show();return;}if(selectionBusy)return;
         boolean archived=advanced.archive==1,local=UiSource.isLocal(this);
-        String[] labels={"Descargar","Añadir a Favoritos","Ver después","Marcar como visto",archived?"Mostrar en Biblioteca":"Archivar","Quitar marcas",selected.size()==1?(local?"Abrir archivo":"Opciones del archivo"):"Cancelar selección","Álbumes","Etiquetas"};
+        String[] labels={getString(R.string.lib_download),getString(R.string.lib_add_favorites),getString(R.string.lib_watch_later),getString(R.string.lib_mark_watched),archived?getString(R.string.lib_show_in_library):getString(R.string.lib_archive),getString(R.string.lib_clear_marks),selected.size()==1?(local?getString(R.string.lib_open_file):getString(R.string.lib_file_options)):getString(R.string.lib_cancel_selection),getString(R.string.lib_albums),getString(R.string.lib_tags)};
         String[] actions={"download","favorite","later","viewed",archived?"unarchive":"archive"};
-        GalleryUi.menu(this,selected.size()+" seleccionados",local?Arrays.copyOfRange(labels,1,labels.length):labels,choice->{int n=choice+(local?1:0);if(n<5)applySelected(actions[n]);else if(n==5)GalleryUi.menu(this,"Quitar marcas",new String[]{"Quitar de Favoritos","Quitar de Ver después","Marcar como no visto","Mostrar en Biblioteca"},k->applySelected(new String[]{"unfavorite","unlater","unviewed","unarchive"}[k]));else if(n==7||n==8){final State origin=state;PersonalUi.memberships(this,origin,new ArrayList<>(selected.values()),n==7?0:1,()->{if(state==origin){finishSelection();refresh();}});}else if(selected.size()==1){Item item=selected.values().iterator().next();finishSelection();if(local)open(item);else actions(item);}else finishSelection();});
+        GalleryUi.menu(this,getResources().getQuantityString(R.plurals.lib_selected_count, selected.size(), selected.size()),local?Arrays.copyOfRange(labels,1,labels.length):labels,choice->{int n=choice+(local?1:0);if(n<5)applySelected(actions[n]);else if(n==5)GalleryUi.menu(this,getString(R.string.lib_clear_marks),new String[]{getString(R.string.lib_remove_favorites),getString(R.string.lib_remove_watch_later),getString(R.string.lib_mark_unwatched),getString(R.string.lib_show_in_library)},k->applySelected(new String[]{"unfavorite","unlater","unviewed","unarchive"}[k]));else if(n==7||n==8){final State origin=state;PersonalUi.memberships(this,origin,new ArrayList<>(selected.values()),n==7?0:1,()->{if(state==origin){finishSelection();refresh();}});}else if(selected.size()==1){Item item=selected.values().iterator().next();finishSelection();if(local)open(item);else actions(item);}else finishSelection();});
     }
     private void applySelected(String action){
         if(selected.isEmpty()||selectionBusy)return;final State origin=state;final List<Item> batch=new ArrayList<>(selected.values());final long expected=unlockEpoch();final int context=personalContext;selectionBusy=true;
         origin.database.execute(()->{try{if(!origin.unlocked||origin.maintenance||!Profiles.active(this))throw new SecurityException();PersonalLibrary.Change change=action.equals("download")?null:origin.library.personal.change(batch,action);int applied=change==null?origin.library.enqueueSelection(batch):change.applied;
-            runOnUiThread(()->{if(!personalCurrent(origin,expected,context))return;selectionBusy=false;finishSelection();boolean launched=!action.equals("download")||applied==0||DownloadService.wake(this,origin.key);if(change==null)Toast.makeText(this,launched?applied+" archivos añadidos a Descargas":"Cola guardada. Abre Descargas para continuar",Toast.LENGTH_SHORT).show();else undo.show(origin,change,"Aplicado a "+applied+" archivos",expanded?16:72,this::refresh);refresh();});
-        }catch(Exception error){runOnUiThread(()->{if(!personalCurrent(origin,expected,context))return;selectionBusy=false;Toast.makeText(this,error instanceof IllegalStateException?error.getMessage():"No se pudo aplicar. Tu selección se conserva para reintentar.",Toast.LENGTH_LONG).show();});}});
+            runOnUiThread(()->{if(!personalCurrent(origin,expected,context))return;selectionBusy=false;finishSelection();boolean launched=!action.equals("download")||applied==0||DownloadService.wake(this,origin.key);if(change==null)Toast.makeText(this,launched?getResources().getQuantityString(R.plurals.lib_queued_files, applied, applied):getString(R.string.lib_queue_saved),Toast.LENGTH_SHORT).show();else undo.show(origin,change,getResources().getQuantityString(R.plurals.lib_applied_files, applied, applied),expanded?16:72,this::refresh);refresh();});
+        }catch(Exception error){runOnUiThread(()->{
+            if(!personalCurrent(origin,expected,context))return;
+            selectionBusy=false;
+            Toast.makeText(this,OrganizationError.message(this,error,R.string.lib_selection_error),Toast.LENGTH_LONG).show();
+        });}});
     }
     private String syncLabel(Library.ChatStatus value){
-        if(value==null)return "Pendiente de actualizar";if(value.state==1)return SyncService.currentChannel(state.key)==value.channel&&SyncService.running(state.key)?value.complete?"Buscando novedades":"Buscando historial antiguo":value.cursor>0?"Interrumpida · punto guardado":"Interrumpida";if(value.state==2)return value.cursor>0?"Pausada · punto guardado":"Pausada";if(value.state==3)return "Interrumpida por error";return value.scanning?"Novedades pendientes":value.complete?"Historial indexado":"Historial pendiente";
+        if (value == null) return getString(R.string.lib_sync_pending);
+        if (value.state == 1) {
+            if (SyncService.currentChannel(state.key) == value.channel && SyncService.running(state.key)) {
+                return getString(value.complete ? R.string.lib_sync_checking_new : R.string.lib_sync_checking_history);
+            }
+            return getString(value.cursor > 0 ? R.string.lib_sync_interrupted_saved : R.string.lib_sync_interrupted);
+        }
+        if (value.state == 2) return getString(value.cursor > 0 ? R.string.lib_sync_paused_saved : R.string.lib_sync_paused);
+        if (value.state == 3) return getString(R.string.lib_sync_interrupted_error);
+        return getString(value.scanning ? R.string.lib_sync_new_pending
+                : value.complete ? R.string.lib_sync_history_indexed : R.string.lib_sync_history_pending);
     }
-    private void showSyncDetail(int channel){
-        final State origin=state;origin.database.execute(()->{try{Library.ChatStatus value=origin.library.chatStatuses().get(channel);runOnUiThread(()->{if(state!=origin||isDestroyed()||!origin.unlocked||!biometricCurrent(unlockEpoch()))return;String name="Estado del chat";for(Source.Channel row:channelList)if(row.id==channel)name=row.title;String detail=value==null?"Todavía no hay una página confirmada.":java.text.NumberFormat.getIntegerInstance().format(value.count)+" elementos indexados\n"+syncLabel(value)+(value.oldest>0?"\nFecha más antigua indexada: "+date(value.oldest):"")+(value.boundary>0?"\nÚltimo lote confirmado, medios del "+date(value.boundary):"")+(value.updated>0?"\nÚltima actividad: "+java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,java.text.DateFormat.SHORT).format(new Date(value.updated)):"")+(value.cursor>0||value.scanning?"\n\nSe continuará desde el punto guardado.":"\n\nActualizar consultará los elementos disponibles.")+" No hay un total remoto confirmado para calcular un porcentaje.";String sourceMessage=SyncService.message(origin.key);if(sourceMessage!=null&&!sourceMessage.startsWith("Catálogo"))detail+="\n\n"+sourceMessage;AlertDialog dialog=new SecureDialogs.Builder(this).setTitle(name).setMessage(detail).setNegativeButton("Cerrar",null).setPositiveButton(SyncService.running(origin.key)?"Pausar actualización":"Actualizar este chat",(d,w)->{if(SyncService.running(origin.key))SyncService.pause(this,origin.key);else SyncService.start(this,origin.key,channel);}).create();trackPrivateDialog(dialog);dialog.show();});}catch(Exception error){runOnUiThread(()->Toast.makeText(this,"No se pudo consultar el estado. Reintenta.",Toast.LENGTH_SHORT).show());}});
+    private void showSyncDetail(int channel) {
+        final State origin = state;
+        origin.database.execute(() -> {
+            try {
+                Library.ChatStatus value = origin.library.chatStatuses().get(channel);
+                runOnUiThread(() -> {
+                    if (state != origin || isDestroyed() || !origin.unlocked || !biometricCurrent(unlockEpoch())) return;
+                    String name = getString(R.string.lib_chat_status);
+                    for (Source.Channel row : channelList) if (row.id == channel) name = row.title;
+                    String detail = value == null ? getString(R.string.lib_sync_no_confirmed_page) : syncDetail(value);
+                    if (SyncService.showChatMessage(origin.key)) {
+                        detail += "\n\n" + SyncService.message(this, origin.key);
+                    }
+                    AlertDialog dialog = new SecureDialogs.Builder(this).setTitle(name).setMessage(detail)
+                            .setNegativeButton(getString(R.string.lib_close), null)
+                            .setPositiveButton(SyncService.running(origin.key) ? getString(R.string.lib_pause_sync) : getString(R.string.lib_update_chat), (d,w) -> {
+                                if (SyncService.running(origin.key)) SyncService.pause(this, origin.key);
+                                else SyncService.start(this, origin.key, channel);
+                            }).create();
+                    trackPrivateDialog(dialog);
+                    dialog.show();
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> Toast.makeText(this, getString(R.string.lib_read_status_error), Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private String syncDetail(Library.ChatStatus value) {
+        String indexed = getResources().getQuantityString(R.plurals.lib_indexed_items,
+                (int) Math.min(value.count, Integer.MAX_VALUE), value.count);
+        StringBuilder detail = new StringBuilder(indexed).append('\n').append(syncLabel(value));
+        if (value.oldest > 0) detail.append('\n').append(getString(R.string.lib_sync_oldest_date, date(value.oldest)));
+        if (value.boundary > 0) detail.append('\n').append(getString(R.string.lib_sync_confirmed_batch, date(value.boundary)));
+        if (value.updated > 0) {
+            String updated = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
+                    java.text.DateFormat.SHORT).format(new Date(value.updated));
+            detail.append('\n').append(getString(R.string.lib_sync_last_activity, updated));
+        }
+        return detail.append("\n\n").append(getString(value.cursor > 0 || value.scanning
+                ? R.string.lib_sync_resume : R.string.lib_sync_update_explained))
+                .append(' ').append(getString(R.string.lib_sync_unknown_total)).toString();
     }
     private static String date(long seconds){return java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(new Date(seconds*1000));}
     private void restoreViewerAnchor(int result,Intent data){
@@ -459,20 +513,20 @@ public final class MainActivity extends SecureActivity {
         refresh();
     }
     private int selectedChannel(){return channelId;}
-    private void savePreferences(){if(returnFromSaved!=null)return;try{preferences.edit().putLong("chat-folder-id",chatFolderId).putBoolean("stack-resends",stackResends).putLong("albumId",advanced.albumId).putLong("tagId",advanced.tagId).putBoolean("recent",advanced.recent).putInt("archive",advanced.archive).putInt("collection",advanced.collection).putString("query",channelsMode?mediaQuery:search==null?"":search.getText().toString()).putInt("channel",channelId).putInt("type",type).putInt("columns",columns).putBoolean("offline",offline).putBoolean("duplicates",duplicates).putLong("from",from).putLong("until",until).putInt("availability",advanced.availability).putInt("watched",advanced.watched).putInt("sort",advanced.sort).putInt("shape",advanced.shape).putInt("format",advanced.format).putLong("minBytes",advanced.minBytes).putLong("maxBytes",advanced.maxBytes).putLong("minSeconds",advanced.minSeconds).putLong("maxSeconds",advanced.maxSeconds).apply();}catch(RuntimeException failure){Toast.makeText(this,"No se pudieron guardar los filtros cifrados. Libera espacio y vuelve a intentarlo.",Toast.LENGTH_LONG).show();}}
-    private void setChannels(List<Source.Channel> list){channelList=new ArrayList<>();channelList.add(new Source.Channel(0,(UiSource.isTato(this)?"Todos los canales":"Todos los chats")));channelList.addAll(list);boolean found=channelId==0;for(Source.Channel c:list)if(c.id==channelId)found=true;if(!found)channelList.add(new Source.Channel(channelId,UiSource.isTato(this)?"Canal sin información":"Chat sin información"));updateChannelLabel();if(channelsMode)renderChannels();}
+    private void savePreferences(){if(returnFromSaved!=null)return;try{preferences.edit().putLong("chat-folder-id",chatFolderId).putBoolean("stack-resends",stackResends).putLong("albumId",advanced.albumId).putLong("tagId",advanced.tagId).putBoolean("recent",advanced.recent).putInt("archive",advanced.archive).putInt("collection",advanced.collection).putString("query",channelsMode?mediaQuery:search==null?"":search.getText().toString()).putInt("channel",channelId).putInt("type",type).putInt("columns",columns).putBoolean("offline",offline).putBoolean("duplicates",duplicates).putLong("from",from).putLong("until",until).putInt("availability",advanced.availability).putInt("watched",advanced.watched).putInt("sort",advanced.sort).putInt("shape",advanced.shape).putInt("format",advanced.format).putLong("minBytes",advanced.minBytes).putLong("maxBytes",advanced.maxBytes).putLong("minSeconds",advanced.minSeconds).putLong("maxSeconds",advanced.maxSeconds).apply();}catch(RuntimeException failure){Toast.makeText(this,getString(R.string.lib_save_filters_error),Toast.LENGTH_LONG).show();}}
+    private void setChannels(List<Source.Channel> list){channelList=new ArrayList<>();channelList.add(new Source.Channel(0,(UiSource.isTato(this)?getString(R.string.lib_all_channels):getString(R.string.lib_all_chats))));channelList.addAll(list);boolean found=channelId==0;for(Source.Channel c:list)if(c.id==channelId)found=true;if(!found)channelList.add(new Source.Channel(channelId,UiSource.isTato(this)?getString(R.string.lib_unknown_channel):getString(R.string.lib_unknown_chat)));updateChannelLabel();if(channelsMode)renderChannels();}
     private View channelRow(Source.Channel channel,View recycled){
         LinearLayout row=recycled instanceof LinearLayout?(LinearLayout)recycled:new LinearLayout(this);row.removeAllViews();row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(4),dp(12),dp(8),dp(12));
         ImageView image=new ImageView(this);image.setImageResource(R.drawable.ic_gallery_channels);image.setImageTintList(android.content.res.ColorStateList.valueOf(MUTED));image.setPadding(dp(10),dp(10),dp(10),dp(10));image.setBackground(GalleryUi.background(color(R.color.gallery_surface_container),dp(12)));row.addView(image,new LinearLayout.LayoutParams(dp(44),dp(44)));
-        LinearLayout copy=new LinearLayout(this);copy.setOrientation(LinearLayout.VERTICAL);copy.setPadding(dp(14),0,dp(8),0);TextView name=text(channel.title,16,FG);name.setMaxLines(2);name.setEllipsize(TextUtils.TruncateAt.END);copy.addView(name);Library.ChatStatus progress=chatStatus.get(channel.id);copy.addView(text(progress==null?UiSource.label(this):java.text.NumberFormat.getIntegerInstance().format(progress.count)+" indexados · "+syncLabel(progress),12,MUTED));if(progress!=null&&progress.oldest>0)copy.addView(text("Desde "+date(progress.oldest),12,MUTED));row.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
+        LinearLayout copy=new LinearLayout(this);copy.setOrientation(LinearLayout.VERTICAL);copy.setPadding(dp(14),0,dp(8),0);TextView name=text(channel.title,16,FG);name.setMaxLines(2);name.setEllipsize(TextUtils.TruncateAt.END);copy.addView(name);Library.ChatStatus progress=chatStatus.get(channel.id);copy.addView(text(progress==null?UiSource.label(this):getResources().getQuantityString(R.plurals.lib_indexed_status, (int) Math.min(progress.count, Integer.MAX_VALUE), progress.count, syncLabel(progress)),12,MUTED));if(progress!=null&&progress.oldest>0)copy.addView(text(getString(R.string.lib_indexed_from, date(progress.oldest)),12,MUTED));row.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
         if(channel.id==channelId){ImageView selected=new ImageView(this);selected.setImageResource(R.drawable.ic_gallery_check);selected.setImageTintList(android.content.res.ColorStateList.valueOf(ACCENT));row.addView(selected,new LinearLayout.LayoutParams(dp(24),dp(24)));}
         boolean pinned=chatFolders.pins.contains(channel.id);
         if(pinned){
-            TextView mark=text("Fijado",11,MUTED);
+            TextView mark=text(getString(R.string.lib_pinned),11,MUTED);
             mark.setPadding(0,0,dp(8),0);
             row.addView(mark);
         }
-        row.setContentDescription(channel.title+", "+UiSource.label(this)+(pinned?", fijado":""));return row;
+        row.setContentDescription(getString(pinned ? R.string.lib_pinned_description : R.string.lib_pair_description, channel.title, UiSource.label(this)));return row;
     }
     private List<Source.Channel> filteredChannels(String query,boolean includeAll){
         return chatFolders.filter(channelList,query,includeAll,includeAll?0:chatFolderId);
@@ -484,13 +538,17 @@ public final class MainActivity extends SecureActivity {
         channelView.setOnItemClickListener((p,v,position,id)->{channelId=rows.get(position).id;savePreferences();navigate("library");});
         grid.setVisibility(View.GONE);channelView.setVisibility(rows.isEmpty()?View.GONE:View.VISIBLE);emptyPanel.setVisibility(rows.isEmpty()?View.VISIBLE:View.GONE);
         emptyAction.setVisibility(rows.isEmpty()?View.VISIBLE:View.GONE);
-        emptyAction.setText("Actualizar biblioteca");
+        emptyAction.setText(getString(R.string.lib_update_library));
         emptyAction.setOnClickListener(view -> toggleSync(0));
         empty.setText(search.getText().toString().trim().isEmpty()
-            ?chatFolders.folders.containsKey(chatFolderId)?"Carpeta vacía. Elige Todos y mantén pulsado un chat para añadirlo."
-                :"Tus canales aparecerán aquí\n\nActualiza la biblioteca para encontrarlos."
-            :"No hay chats con ese nombre.\n\nPrueba otra búsqueda.");
-        String message=SyncService.message(state.key);status.setText(rows.size()+(UiSource.isTato(this)?" canales · ":" chats · ")+UiSource.label(this)+(message==null||message.isEmpty()?"":"\n"+message));
+            ?chatFolders.folders.containsKey(chatFolderId)?getString(R.string.lib_empty_chat_folder)
+                :getString(R.string.lib_channels_empty)
+            :getString(R.string.lib_no_matching_chats));
+        String message = SyncService.message(this, state.key);
+        int count = rows.size();
+        String summary = getResources().getQuantityString(UiSource.isTato(this) ? R.plurals.lib_channel_count
+                : R.plurals.lib_chat_count, count, count, UiSource.label(this));
+        status.setText(summary + (message == null || message.isEmpty() ? "" : "\n" + message));
     }
 
     private void showChatFolders(){
@@ -500,10 +558,10 @@ public final class MainActivity extends SecureActivity {
         List<ChatFolders.Folder> folders=new ArrayList<>(chatFolders.folders.values());
         ChatFolders.Folder currentFolder=chatFolders.folders.get(chatFolderId);
         List<String> labels=new ArrayList<>();
-        labels.add("Todos");
+        labels.add(getString(R.string.lib_all));
         for(ChatFolders.Folder folder:folders)labels.add(folder.name);
-        labels.add("Crear carpeta");
-        if(currentFolder!=null){labels.add("Renombrar carpeta");labels.add("Eliminar carpeta");}
+        labels.add(getString(R.string.lib_create_folder));
+        if(currentFolder!=null){labels.add(getString(R.string.lib_rename_folder));labels.add(getString(R.string.lib_delete_folder));}
         GalleryUi.menu(this,"Carpetas de chats",labels.toArray(new String[0]),choice->{
             if(!personalCurrent(origin,expected,context))return;
             if(choice<=folders.size()){
@@ -512,10 +570,10 @@ public final class MainActivity extends SecureActivity {
             }else if(choice==folders.size()+1)editChatFolder(null);
             else if(choice==folders.size()+2)editChatFolder(currentFolder);
             else {
-                AlertDialog dialog=new SecureDialogs.Builder(this).setTitle("Eliminar carpeta")
-                    .setMessage("Los chats y sus archivos quedan disponibles en Todos.")
-                    .setNegativeButton("Cancelar",null)
-                    .setPositiveButton("Eliminar",(d,w)->{
+                AlertDialog dialog=new SecureDialogs.Builder(this).setTitle(getString(R.string.lib_delete_folder))
+                    .setMessage(getString(R.string.lib_delete_folder_info))
+                    .setNegativeButton(getString(R.string.lib_cancel),null)
+                    .setPositiveButton(getString(R.string.lib_delete),(d,w)->{
                         if(personalCurrent(origin,expected,context))changeChatFolders(()->{origin.library.chatFolders.delete(currentFolder.id);return 0L;},true);
                     }).create();
                 trackPrivateDialog(dialog);dialog.show();
@@ -533,11 +591,11 @@ public final class MainActivity extends SecureActivity {
         name.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         name.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(60)});
-        name.setHint("Nombre de la carpeta");
+        name.setHint(getString(R.string.lib_folder_name));
         if(folder!=null)name.setText(folder.name);
         LinearLayout box=new LinearLayout(this);box.setPadding(dp(20),0,dp(20),0);box.addView(name,new LinearLayout.LayoutParams(-1,-2));
-        AlertDialog dialog=new SecureDialogs.Builder(this).setTitle(folder==null?"Crear carpeta":"Renombrar carpeta")
-            .setView(box).setNegativeButton("Cancelar",null).setPositiveButton("Guardar",(d,w)->{
+        AlertDialog dialog=new SecureDialogs.Builder(this).setTitle(folder==null?getString(R.string.lib_create_folder):getString(R.string.lib_rename_folder))
+            .setView(box).setNegativeButton(getString(R.string.lib_cancel),null).setPositiveButton(getString(R.string.lib_save),(d,w)->{
                 if(!personalCurrent(origin,expected,context))return;
                 String proposed=name.getText().toString();
                 changeChatFolders(()->origin.library.chatFolders.save(folder==null?0:folder.id,proposed),true);
@@ -550,7 +608,7 @@ public final class MainActivity extends SecureActivity {
         long expected=unlockEpoch();
         int context=personalContext;
         boolean pinned=chatFolders.pins.contains(channel.id);
-        GalleryUi.menu(this,channel.title,new String[]{pinned?"Desfijar":"Fijar","Carpetas","Estado de actualización"},choice->{
+        GalleryUi.menu(this,channel.title,new String[]{pinned?getString(R.string.lib_unpin):getString(R.string.lib_pin),getString(R.string.lib_folders),getString(R.string.lib_update_status)},choice->{
             if(!personalCurrent(origin,expected,context))return;
             if(choice==0)changeChatFolders(()->{origin.library.chatFolders.pin(channel.id,!pinned);return 0L;},false);
             else if(choice==2)showSyncDetail(channel.id);
@@ -560,9 +618,9 @@ public final class MainActivity extends SecureActivity {
                 String[] labels=new String[folders.size()];
                 for(int i=0;i<folders.size();i++){
                     ChatFolders.Folder folder=folders.get(i);
-                    labels[i]=(folder.channels.contains(channel.id)?"Quitar de ":"Añadir a ")+folder.name;
+                    labels[i]=getString(folder.channels.contains(channel.id) ? R.string.lib_remove_from_folder : R.string.lib_add_to_folder, folder.name);
                 }
-                GalleryUi.menu(this,"Carpetas",labels,index->{
+                GalleryUi.menu(this,getString(R.string.lib_folders),labels,index->{
                     if(!personalCurrent(origin,expected,context))return;
                     ChatFolders.Folder folder=folders.get(index);
                     changeChatFolders(()->{
@@ -590,35 +648,35 @@ public final class MainActivity extends SecureActivity {
                     updateChannelLabel();if(channelsMode)renderChannels();
                 });
             }catch(Exception error){
-                runOnUiThread(()->{if(personalCurrent(origin,expected,context))Toast.makeText(this,error instanceof IllegalArgumentException?error.getMessage():"No se pudo guardar la organización de chats",Toast.LENGTH_LONG).show();});
+                runOnUiThread(()->{if(personalCurrent(origin,expected,context))Toast.makeText(this,OrganizationError.message(this, error, R.string.org_chat_save_failed),Toast.LENGTH_LONG).show();});
             }
         });
     }
     private void showChannels(){
         Dialog dialog=new SecureDialogs.Dialog(this);dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(20),dp(20),dp(12));panel.setBackground(GalleryUi.background(color(R.color.gallery_surface_container),dp(24)));
-        panel.addView(text("Elegir canal",22,FG));EditText query=new EditText(this);query.setSingleLine(true);query.setTextSize(16);query.setHint("Buscar canal");query.setContentDescription("Buscar canal");panel.addView(query,new LinearLayout.LayoutParams(-1,dp(56)));
+        panel.addView(text(getString(R.string.lib_choose_channel),22,FG));EditText query=new EditText(this);query.setSingleLine(true);query.setTextSize(16);query.setHint(getString(R.string.lib_search_channel));query.setContentDescription(getString(R.string.lib_search_channel));panel.addView(query,new LinearLayout.LayoutParams(-1,dp(56)));
         ListView choices=new ListView(this);choices.setDividerHeight(0);panel.addView(choices,new LinearLayout.LayoutParams(-1,dp(340)));
         Runnable bind=()->{List<Source.Channel> rows=filteredChannels(query.getText().toString(),true);choices.setAdapter(new BaseAdapter(){public int getCount(){return rows.size();}public Object getItem(int p){return rows.get(p);}public long getItemId(int p){return rows.get(p).id;}public View getView(int p,View recycled,ViewGroup parent){return channelRow(rows.get(p),recycled);}});choices.setOnItemClickListener((p,v,position,id)->{finishSelection();channelId=rows.get(position).id;savePreferences();updateChannelLabel();dialog.dismiss();refresh();});};
         query.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int st,int count,int after){}public void onTextChanged(CharSequence s,int st,int before,int count){bind.run();}public void afterTextChanged(Editable e){}});bind.run();
-        Button browse = GalleryUi.button(this, UiSource.isTato(this) ? "Explorar canales" : "Explorar chats", false);
+        Button browse = GalleryUi.button(this, UiSource.isTato(this) ? getString(R.string.lib_browse_channels) : getString(R.string.lib_browse_chats), false);
         browse.setOnClickListener(view -> {
             dialog.dismiss();
             navigate("channels");
         });
         panel.addView(browse, new LinearLayout.LayoutParams(-1,dp(48)));
-        Button close=button("Cerrar");close.setOnClickListener(v->dialog.dismiss());panel.addView(close,new LinearLayout.LayoutParams(-1,dp(48)));dialog.setContentView(panel);dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setGravity(Gravity.BOTTOM);dialog.getWindow().setLayout(-1,-2);
+        Button close=button(getString(R.string.lib_close));close.setOnClickListener(v->dialog.dismiss());panel.addView(close,new LinearLayout.LayoutParams(-1,dp(48)));dialog.setContentView(panel);dialog.show();dialog.getWindow().setBackgroundDrawableResource(android.R.color.transparent);dialog.getWindow().setGravity(Gravity.BOTTOM);dialog.getWindow().setLayout(-1,-2);
     }
     private void showSettings() {
         GallerySettings.show(this, this::showSources, rows -> {
-            GalleryWorkspace.link(this, rows, "Cuadrícula", "Cambiar el tamaño de las miniaturas", this::chooseLayout);
-            GalleryWorkspace.link(this, rows, "Almacenamiento", "Caché y copias cifradas", this::storage);
+            GalleryWorkspace.link(this, rows, getString(R.string.lib_grid), getString(R.string.lib_resize_thumbnails), this::chooseLayout);
+            GalleryWorkspace.link(this, rows, getString(R.string.lib_storage), getString(R.string.lib_encrypted_cache_and_copies), this::storage);
         }, this::help);
     }
 
     private void showConnectionOptions() {
-        String[] actions = {"Abrir conector", "Autorizar conexión", "Actualizar biblioteca"};
-        GalleryUi.menu(this, SourceId.label(state.key), actions, selected -> {
+        String[] actions = {getString(R.string.lib_open_connector), getString(R.string.lib_authorize_connection), getString(R.string.lib_update_library)};
+        GalleryUi.menu(this, UiSource.label(this, state.key), actions, selected -> {
             if (selected == 0) openConnector();
             else if (selected == 1) authorizeConnector();
             else toggleSync(0);
@@ -626,8 +684,8 @@ public final class MainActivity extends SecureActivity {
     }
 
     private String authorizationSource;
-    private void openConnector(){try{String pkg=UiSource.isTato(this)?"org.im.ttalk.lab":TelegramSource.PACKAGE;Intent launch=BuildConfig.ISOLATED_CLIENT&&!UiSource.isTato(this)?new Intent().setComponent(new ComponentName(pkg,"local.ttlab.telegram.MainActivity")):getPackageManager().getLaunchIntentForPackage(pkg);if(launch==null||!Profiles.active(this))throw new android.content.ActivityNotFoundException();startActivity(launch);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){String connector=BuildConfig.ISOLATED_CLIENT?"Conector de fuentes":UiSource.isTato(this)?"Conector Tato":"Conector TG";Toast.makeText(this,"Comprueba que "+connector+" esté instalado en este perfil.",Toast.LENGTH_LONG).show();}}
-    private void authorizeConnector(){if(state==null||!state.unlocked||!Profiles.active(this))return;authorizationSource=state.key;try{boolean tato=UiSource.isTato(this);Intent intent=new Intent().setComponent(new ComponentName(tato?"org.im.ttalk.lab":TelegramSource.PACKAGE,tato?"local.ttlab.tato.GalleryAuthorizeActivity":"local.ttlab.telegram.AuthorizeActivity"));if(!tato)intent.setAction("local.ttlab.telegram.AUTHORIZE");startActivityForResult(intent,73);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){authorizationSource=null;Toast.makeText(this,"No se pudo abrir la autorización. Instala y abre el conector en este mismo perfil.",Toast.LENGTH_LONG).show();}}
+    private void openConnector(){try{String pkg=UiSource.isTato(this)?"org.im.ttalk.lab":TelegramSource.PACKAGE;Intent launch=BuildConfig.ISOLATED_CLIENT&&!UiSource.isTato(this)?new Intent().setComponent(new ComponentName(pkg,"local.ttlab.telegram.MainActivity")):getPackageManager().getLaunchIntentForPackage(pkg);if(launch==null||!Profiles.active(this))throw new android.content.ActivityNotFoundException();startActivity(launch);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){String connector=BuildConfig.ISOLATED_CLIENT?getString(R.string.lib_source_connector):UiSource.isTato(this)?getString(R.string.lib_tato_connector):getString(R.string.lib_telegram_connector);Toast.makeText(this,getString(R.string.lib_connector_required, connector),Toast.LENGTH_LONG).show();}}
+    private void authorizeConnector(){if(state==null||!state.unlocked||!Profiles.active(this))return;authorizationSource=state.key;try{boolean tato=UiSource.isTato(this);Intent intent=new Intent().setComponent(new ComponentName(tato?"org.im.ttalk.lab":TelegramSource.PACKAGE,tato?"local.ttlab.tato.GalleryAuthorizeActivity":"local.ttlab.telegram.AuthorizeActivity"));if(!tato)intent.setAction("local.ttlab.telegram.AUTHORIZE");startActivityForResult(intent,73);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){authorizationSource=null;Toast.makeText(this,getString(R.string.lib_authorization_open_error),Toast.LENGTH_LONG).show();}}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);
         if (request == GalleryWorkspace.DOWNLOAD_REQUEST) {
             if (result == RESULT_OK && data != null) pendingSection = GalleryWorkspace.destination(data);
@@ -635,7 +693,7 @@ public final class MainActivity extends SecureActivity {
         }
         if(request==74){restoreViewerAnchor(result,data);return;}if(request!=73)return;String source=authorizationSource;authorizationSource=null;if(result!=RESULT_OK||source==null||state==null||!source.equals(state.key))return;
         if(state.unlocked){SyncService.start(this,state.key,selectedChannel());updateSyncControl();}
-        else if(status!=null)status.setText("Conexión autorizada. Desbloquea la biblioteca y pulsa Actualizar.");
+        else if(status!=null)status.setText(getString(R.string.lib_connection_authorized));
     }
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -698,15 +756,16 @@ public final class MainActivity extends SecureActivity {
             }catch(RuntimeException unavailable){ /* Keep the existing chat list usable. */ }
         });
     }
-    private void loadChannels(){if(state==null||!state.unlocked)return;final State origin=state;origin.database.execute(()->{try{List<Source.Channel> cached=origin.library.channels();Map<Integer,Library.ChatStatus> progress=origin.library.chatStatuses();ChatFolders.Snapshot organization=origin.library.chatFolders.snapshot();runOnUiThread(()->{if(state==origin&&!isFinishing()&&!isDestroyed()){chatStatus=progress;chatFolders=organization;setChannels(cached);}});}catch(Exception error){runOnUiThread(()->{if(state==origin&&!isDestroyed())status.setText("No se pudieron leer los canales. Prueba Actualizar.");});}});}
-    private void updateSyncControl(){if(status!=null&&SyncService.running(state.key))status.setText("Actualizando…");}
+    private void loadChannels(){if(state==null||!state.unlocked)return;final State origin=state;origin.database.execute(()->{try{List<Source.Channel> cached=origin.library.channels();Map<Integer,Library.ChatStatus> progress=origin.library.chatStatuses();ChatFolders.Snapshot organization=origin.library.chatFolders.snapshot();runOnUiThread(()->{if(state==origin&&!isFinishing()&&!isDestroyed()){chatStatus=progress;chatFolders=organization;setChannels(cached);}});}catch(Exception error){runOnUiThread(()->{if(state==origin&&!isDestroyed())status.setText(getString(R.string.lib_read_channels_error));});}});}
+    private void updateSyncControl(){if(status!=null&&SyncService.running(state.key))status.setText(getString(R.string.lib_updating));}
     private void updateFilterLabel() {
         if (filters == null) return;
         int count = currentFilter().active();
-        filters.setContentDescription(count == 0 ? "Filtros" : "Filtros, " + count + (count == 1 ? " activo" : " activos"));
+        filters.setContentDescription(count == 0 ? getString(R.string.lib_filters)
+                : getResources().getQuantityString(R.plurals.lib_active_filters, count, count));
         filters.setImageTintList(android.content.res.ColorStateList.valueOf(count > 0 ? ACCENT : FG));
     }
-    private void chooseLayout(){new SecureDialogs.Builder(this).setTitle("Cuadrícula").setSingleChoiceItems(new String[]{"3 columnas · Cómoda","4 columnas · Equilibrada","6 columnas · Compacta"},columns==3?0:columns==4?1:2,(d,which)->{columns=new int[]{3,4,6}[which];grid.setNumColumns(columns);savePreferences();d.dismiss();}).setNegativeButton("Cerrar",null).show();}
+    private void chooseLayout(){new SecureDialogs.Builder(this).setTitle(getString(R.string.lib_grid)).setSingleChoiceItems(new String[]{getString(R.string.lib_grid_comfortable),getString(R.string.lib_grid_balanced),getString(R.string.lib_grid_compact)},columns==3?0:columns==4?1:2,(d,which)->{columns=new int[]{3,4,6}[which];grid.setNumColumns(columns);savePreferences();d.dismiss();}).setNegativeButton(getString(R.string.lib_close),null).show();}
     private MediaFilter currentFilter(){MediaFilter f=advanced.copy();f.channel=selectedChannel();f.query=search==null?"":search.getText().toString();f.type=type;f.availability=downloads||offline?1:advanced.availability;f.from=from;f.until=until;f.duplicates=duplicates;f.stacked=stackResends&&selectionMode==null;return f;}
     private void showFilters(){finishSelection();MediaFilterDialog.show(this,currentFilter(),downloads,f->{type=f.type;offline=f.availability==1;duplicates=f.duplicates;from=f.from;until=f.until;advanced=f.copy();savePreferences();updateFilterLabel();updateCollections();refresh();},f->SavedCollectionsUi.name(this,state,0,"",f));}
     private void rememberViewport(){
@@ -753,37 +812,45 @@ public final class MainActivity extends SecureActivity {
                 // Keep an explicit return anchor until layout applies it; a faster refresh otherwise captures the old row.
                 if(remembered&&count>0){final Item expected=viewportAnchor;final int expectedPosition=viewportPosition;grid.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener(){public boolean onPreDraw(){if(viewportAnchor==expected&&viewportPosition==expectedPosition&&viewportKey.equals(key)&&grid.getCount()>expectedPosition&&(grid.getFirstVisiblePosition()>expectedPosition||grid.getLastVisiblePosition()<expectedPosition))return true;if(grid.getViewTreeObserver().isAlive())grid.getViewTreeObserver().removeOnPreDrawListener(this);if(viewportAnchor==expected&&viewportPosition==expectedPosition&&viewportKey.equals(key))restoreViewport=false;return true;}});}else restoreViewport=false;
                 boolean restricted=!f.query.trim().isEmpty()||f.active()>(downloads?1:0);
-                empty.setText(count == 0 ? (restricted ? "No hay archivos con estos filtros."
-                        : f.availability == 1 ? "Todavía no hay descargas aquí."
-                        : UiSource.isLocal(this) ? "Todavía no has importado archivos." : "Esta biblioteca aún no tiene elementos.") : "");
+                empty.setText(count == 0 ? (restricted ? getString(R.string.lib_empty_filtered)
+                        : f.availability == 1 ? getString(R.string.lib_empty_downloads)
+                        : UiSource.isLocal(this) ? getString(R.string.lib_empty_imported) : getString(R.string.lib_empty_library)) : "");
                 emptyAction.setVisibility(count == 0 ? View.VISIBLE : View.GONE);
                 if (restricted) {
-                    emptyAction.setText("Revisar filtros");
+                    emptyAction.setText(getString(R.string.lib_review_filters));
                     emptyAction.setOnClickListener(view -> showFilters());
                 } else if (f.availability == 1) {
-                    emptyAction.setText("Ver descargas");
+                    emptyAction.setText(getString(R.string.lib_view_downloads));
                     emptyAction.setOnClickListener(view -> navigate(GalleryWorkspace.DOWNLOADS));
                 } else if (UiSource.isLocal(this)) {
-                    emptyAction.setText("Importar archivos");
+                    emptyAction.setText(getString(R.string.lib_import_files));
                     emptyAction.setOnClickListener(view -> navigate("import"));
                 } else {
-                    emptyAction.setText("Abrir fuentes");
+                    emptyAction.setText(getString(R.string.lib_open_sources));
                     emptyAction.setOnClickListener(view -> navigate(GalleryWorkspace.SOURCES));
                 }
-                updateSyncControl();if(!SyncService.running(state.key)){String message=SyncService.message(state.key);boolean normal=message==null||message.equals("Catálogo local · originales bajo demanda")||message.startsWith("Catálogo actualizado");String summary=normal?java.text.NumberFormat.getIntegerInstance().format(count)+" archivos"+(f.availability==1?" · guardados":""):message;status.setText(summary);status.setContentDescription(summary);}
+                updateSyncControl();
+                if (!SyncService.running(state.key)) {
+                    String summary = SyncService.stopped(state.key)
+                            ? getResources().getQuantityString(f.availability == 1 ? R.plurals.lib_saved_file_count
+                                    : R.plurals.lib_file_count, count, count)
+                            : SyncService.message(this, state.key);
+                    status.setText(summary);
+                    status.setContentDescription(summary);
+                }
             });
-        }catch(Exception error){runOnUiThread(()->{if(state!=origin||current!=revision)return;finishRefresh();if(!channelsMode&&!isDestroyed()&&key.equals(currentFilter().key()))status.setText("No se pudo buscar. Cambia los filtros o vuelve a intentarlo.");});}});
+        }catch(Exception error){runOnUiThread(()->{if(state!=origin||current!=revision)return;finishRefresh();if(!channelsMode&&!isDestroyed()&&key.equals(currentFilter().key()))status.setText(getString(R.string.lib_search_error));});}});
     }
     private void open(Item item){rememberViewport();if(adapter!=null)adapter.suspend();MediaFilter visible=adapter==null?currentFilter():adapter.snapshot();startActivityForResult(sourceIntent(visible.stacked&&item.stackCount>1?StackActivity.class:ViewerActivity.class).putExtra("channel",item.channel).putExtra("id",item.id).putExtra("revision",item.revision).putExtra("viewer-filter",visible.bundle()),74);}
     private boolean personalCurrent(State origin,long expected,int context){return state==origin&&context==personalContext&&state.unlocked&&!isFinishing()&&!isDestroyed()&&biometricCurrent(expected);}
     private void actions(Item item){
-        final State origin=state;final long expected=unlockEpoch();final int context=personalContext;origin.database.execute(()->{boolean saved=origin.library.offline(item);Library.Flags marks=origin.library.flags(item);runOnUiThread(()->{if(!personalCurrent(origin,expected,context))return;new SecureDialogs.Builder(this).setTitle(item.label()).setItems(new String[]{"Abrir",saved?"Quitar descarga":"Guardar sin conexión",UiSource.isTato(this)?"Buscar similares":"Información de Visual","Activar filtro de duplicados",marks.favorite?"Quitar de Favoritos":"Añadir a Favoritos",marks.later?"Quitar de Ver después":"Ver después","Álbumes","Etiquetas"},(dialog,choice)->{
-            if(choice==6||choice==7){PersonalUi.memberships(this,origin,Collections.singletonList(item),choice==6?0:1,this::refresh);}else if(choice==4||choice==5){origin.database.execute(()->{try{PersonalLibrary.Change change=origin.library.personal.change(Collections.singletonList(item),choice==4?(marks.favorite?"unfavorite":"favorite"):(marks.later?"unlater":"later"));runOnUiThread(()->{if(personalCurrent(origin,expected,context)){undo.show(origin,change,"Marca guardada",expanded?16:72,this::refresh);refresh();}});}catch(Exception failed){runOnUiThread(()->Toast.makeText(this,"No se pudo guardar la marca",Toast.LENGTH_SHORT).show());}});}else if(choice==0)open(item);else if(choice==2)startActivity(sourceIntent(VisualActivity.class).putExtra("channel",item.channel).putExtra("id",item.id));else if(choice==3){duplicates=true;savePreferences();updateFilterLabel();refresh();}else if(saved){new SecureDialogs.Builder(this).setTitle("¿Quitar descarga?").setMessage("Se eliminará la copia sin conexión de este archivo.").setNegativeButton("Conservar",null).setPositiveButton("Quitar",(d,w)->origin.database.execute(()->{try{origin.media.removeDownload(item);origin.library.offline(item,false);runOnUiThread(this::refresh);}catch(Exception error){runOnUiThread(()->Toast.makeText(this,"No se pudo quitar la descarga",Toast.LENGTH_SHORT).show());}})).show();}else DownloadService.start(this,origin.key,item);
+        final State origin=state;final long expected=unlockEpoch();final int context=personalContext;origin.database.execute(()->{boolean saved=origin.library.offline(item);Library.Flags marks=origin.library.flags(item);runOnUiThread(()->{if(!personalCurrent(origin,expected,context))return;new SecureDialogs.Builder(this).setTitle(item.label(this)).setItems(new String[]{getString(R.string.lib_open),saved?getString(R.string.lib_remove_download):getString(R.string.lib_save_offline),UiSource.isTato(this)?getString(R.string.lib_find_similar):getString(R.string.lib_visual_info),getString(R.string.lib_enable_duplicate_filter),marks.favorite?getString(R.string.lib_remove_favorites):getString(R.string.lib_add_favorites),marks.later?getString(R.string.lib_remove_watch_later):getString(R.string.lib_watch_later),getString(R.string.lib_albums),getString(R.string.lib_tags)},(dialog,choice)->{
+            if(choice==6||choice==7){PersonalUi.memberships(this,origin,Collections.singletonList(item),choice==6?0:1,this::refresh);}else if(choice==4||choice==5){origin.database.execute(()->{try{PersonalLibrary.Change change=origin.library.personal.change(Collections.singletonList(item),choice==4?(marks.favorite?"unfavorite":"favorite"):(marks.later?"unlater":"later"));runOnUiThread(()->{if(personalCurrent(origin,expected,context)){undo.show(origin,change,getString(R.string.lib_mark_saved),expanded?16:72,this::refresh);refresh();}});}catch(Exception failed){runOnUiThread(()->Toast.makeText(this,getString(R.string.lib_save_mark_error),Toast.LENGTH_SHORT).show());}});}else if(choice==0)open(item);else if(choice==2)startActivity(sourceIntent(VisualActivity.class).putExtra("channel",item.channel).putExtra("id",item.id));else if(choice==3){duplicates=true;savePreferences();updateFilterLabel();refresh();}else if(saved){new SecureDialogs.Builder(this).setTitle(getString(R.string.lib_remove_download_question)).setMessage(getString(R.string.lib_remove_download_info)).setNegativeButton(getString(R.string.lib_keep),null).setPositiveButton(getString(R.string.lib_remove),(d,w)->origin.database.execute(()->{try{origin.media.removeDownload(item);origin.library.offline(item,false);runOnUiThread(this::refresh);}catch(Exception error){runOnUiThread(()->Toast.makeText(this,getString(R.string.lib_remove_download_error),Toast.LENGTH_SHORT).show());}})).show();}else DownloadService.start(this,origin.key,item);
         }).show();});});
     }
     private void storage(){startActivity(sourceIntent(StorageActivity.class));}
-    private void help(){String connection=UiSource.isLocal(this)?"La galería copia los archivos que eliges al almacenamiento cifrado. Los archivos originales se conservan en su ubicación.":!UiSource.isTato(this)?"Telegram mantiene una sesión propia. Desde Fuentes puedes iniciar sesión y autorizar únicamente los chats elegidos. Abrir un archivo intencionadamente informa su lectura o vista a Telegram. El análisis visual no se ejecuta sobre esta fuente.":"El conector mantiene la sesión de Tato. En Fuentes, abre el conector, inicia sesión y vuelve para Autorizar conexión.";
-        new SecureDialogs.Builder(this).setTitle("Solo en tus dispositivos").setMessage(connection+" La galería no tiene permiso de Internet.\n\nEl catálogo, las miniaturas y las descargas están cifrados. El análisis visual se hace en el dispositivo, a partir de miniaturas disponibles. No usa analítica ni servicios en la nube. Bloquea la interfaz al salir o apagar la pantalla. Las tareas en segundo plano conservan acceso al almacén cifrado.\n\nBusca palabras del nombre o filtra por tipo y fecha. Toca para abrir; mantén pulsado para seleccionar varios. Guarda tus consultas desde Filtrar y ordenar. Encuéntralas en Filtros guardados, en el selector de Biblioteca. Las similitudes son aproximadas; los duplicados exactos usan la identidad del contenido del catálogo.\n\nConserva un respaldo cifrado si necesitas recuperar tu biblioteca. No hay recuperación del PIN en la nube.\n\nComponentes abiertos: AOSP (Apache 2.0), SQLCipher (licencia BSD). Esta app no está afiliada a Tato ni a Ente.").setPositiveButton("Entendido",null).show();}
+    private void help(){String connection=UiSource.isLocal(this)?getString(R.string.lib_privacy_local):!UiSource.isTato(this)?getString(R.string.lib_privacy_telegram):getString(R.string.lib_privacy_tato);
+        new SecureDialogs.Builder(this).setTitle(getString(R.string.lib_privacy_title)).setMessage(getString(R.string.lib_privacy_info, connection)).setPositiveButton(getString(R.string.lib_got_it),null).show();}
     @Override protected void onSaveInstanceState(Bundle out) {
         rememberViewport();
         super.onSaveInstanceState(out);

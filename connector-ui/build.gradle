@@ -1,0 +1,9 @@
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'local.ttlab.connectorui'
+    compileSdk 36
+    defaultConfig { minSdk 31 }
+}
+
+configurations.configureEach { exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib' }

@@ -1,6 +1,7 @@
 package local.ttlab.gallery;
 
 import org.junit.Test;
+import java.util.Locale;
 import static org.junit.Assert.*;
 
 public final class DownloadProgressTest {
@@ -20,10 +21,14 @@ public final class DownloadProgressTest {
         assertEquals(-1,DownloadProgress.remainingSeconds(500000,1000000,0,0));
     }
     @Test public void safeSizeLabelsAndLongEta(){
-        assertEquals("0 B",DownloadProgress.bytes(-8));
-        assertEquals("1.0 MiB",DownloadProgress.bytes(1048576));
-        assertEquals("Calculando tiempo restante",DownloadProgress.remainingLabel(-1));
-        assertEquals("Menos de 1 min restante",DownloadProgress.remainingLabel(59));
-        assertEquals("2 h 1 min restantes",DownloadProgress.remainingLabel(7260));
+        assertEquals("0 B",DownloadProgress.bytes(-8,Locale.ENGLISH));
+        assertEquals("1.0 MiB",DownloadProgress.bytes(1048576,Locale.ENGLISH));
+        assertEquals("1,0 MiB",DownloadProgress.bytes(1048576,Locale.forLanguageTag("es")));
+        assertEquals(R.string.view_eta_calculating,DownloadProgress.remainingLabelId(-1));
+        assertEquals(R.string.view_eta_under_minute,DownloadProgress.remainingLabelId(59));
+        assertEquals(R.string.view_eta_minutes,DownloadProgress.remainingLabelId(61));
+        assertEquals(2,DownloadProgress.etaMinutes(61));
+        assertEquals(R.string.view_eta_hours,DownloadProgress.remainingLabelId(7260));
+        assertEquals(1,DownloadProgress.etaMinutes(7260));
     }
 }

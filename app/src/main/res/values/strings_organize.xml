@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="org_cancel">Cancel</string>
+    <string name="org_keep">Keep</string>
+    <string name="org_close">Close</string>
+    <string name="org_delete">Delete</string>
+    <string name="org_remove">Remove</string>
+    <string name="org_save">Save</string>
+    <string name="org_rename">Rename</string>
+    <string name="org_delete_failed">Could not delete. Try again.</string>
+    <string name="org_save_failed">Could not save. Try again.</string>
+    <string name="org_pair">%1$s · %2$s</string>
+    <string name="org_albums">Albums</string>
+    <string name="org_tags">Tags</string>
+    <string name="org_create_album">Create album</string>
+    <string name="org_create_tag">Create tag</string>
+    <string name="org_use_album">Open album</string>
+    <string name="org_use_tag">Open tag</string>
+    <string name="org_rename_album">Rename album</string>
+    <string name="org_rename_tag">Rename tag</string>
+    <string name="org_delete_album">Delete album</string>
+    <string name="org_delete_tag">Delete tag</string>
+    <string name="org_confirm_delete_album">Delete this album?</string>
+    <string name="org_confirm_delete_tag">Delete this tag?</string>
+    <string name="org_delete_group_explanation">This removes the grouping. Your files, downloads and marks stay as they are.</string>
+    <string name="org_read_albums_failed">Could not load albums. Try again.</string>
+    <string name="org_read_tags_failed">Could not load tags. Try again.</string>
+    <string name="org_select_files">Select between 1 and %1$,d files.</string>
+    <string name="org_group_count">%1$s · %2$,d</string>
+    <string name="org_group_partial">%1$s · some (%2$,d/%3$,d)</string>
+    <string name="org_albums_empty">No albums yet. In Library, tap the title and choose Albums and tags → Albums → Create album.</string>
+    <string name="org_tags_empty">No tags yet. In Library, tap the title and choose Albums and tags → Tags → Create tag.</string>
+    <string name="org_save_groups_failed">Could not save the groups. Try again.</string>
+    <string name="org_read_groups_failed">Could not load the groups. Try again.</string>
+    <string name="org_album_name">Album name</string>
+    <string name="org_tag_name">Tag name</string>
+    <string name="org_group_duplicate">A group with that name already exists.</string>
+    <string name="org_group_limit">You can save up to %1$,d groups of each type.</string>
+    <string name="org_group_missing">This group no longer exists.</string>
+    <string name="org_member_limit">Each file can have up to %1$,d albums and tags in total.</string>
+    <string name="org_history_running">History · On</string>
+    <string name="org_history_paused">History · Paused</string>
+    <string name="org_pause_history">Pause history</string>
+    <string name="org_enable_history">Turn on history</string>
+    <string name="org_clear_history">Clear history</string>
+    <string name="org_change_history_failed">Could not change history settings. Try again.</string>
+    <string name="org_confirm_clear_history">Clear history?</string>
+    <string name="org_clear_history_explanation">This clears recently opened items for %1$s. Your files and other marks stay as they are.</string>
+    <string name="org_clear">Clear</string>
+    <string name="org_clear_history_failed">Could not clear history. Try again.</string>
+    <string name="org_read_history_failed">Could not load history. Try again.</string>
+    <string name="org_bookmarks">Bookmarks</string>
+    <string name="org_save_moment">Bookmark current position</string>
+    <string name="org_bookmarks_empty">No bookmarks yet. Wait for the video to load before adding one.</string>
+    <string name="org_jump_to_moment">Jump to bookmark</string>
+    <string name="org_delete_bookmark">Delete bookmark</string>
+    <string name="org_open_moment_failed">Could not open this bookmark. Try again.</string>
+    <string name="org_confirm_delete_bookmark">Delete this bookmark?</string>
+    <string name="org_delete_bookmark_explanation">This removes the bookmark. The video and its playback progress stay as they are.</string>
+    <string name="org_bookmark_deleted">Bookmark deleted</string>
+    <string name="org_delete_bookmark_failed">Could not delete the bookmark. Try again.</string>
+    <string name="org_read_bookmarks_failed">Could not load bookmarks. Try again.</string>
+    <string name="org_rename_bookmark">Rename bookmark</string>
+    <string name="org_bookmark_name">Bookmark name</string>
+    <string name="org_bookmark_saved">Bookmark saved</string>
+    <string name="org_bookmark_invalid_position">This video position is invalid.</string>
+    <string name="org_bookmark_video_required">Bookmarks are available for videos only.</string>
+    <string name="org_bookmark_limit">You can save up to %1$,d bookmarks per video.</string>
+    <string name="org_file_changed">This file has changed.</string>
+    <string name="org_enter_name">Enter a name.</string>
+    <string name="org_check_name">Use a name between 1 and 60 characters long.</string>
+    <string name="org_saved_filters_title">Saved filters</string>
+    <string name="org_no_saved_filters">No saved filters yet. Open Filter and sort, then tap Save filter.</string>
+    <string name="org_manage_filters">Manage filters</string>
+    <string name="org_apply_filter">Apply filter</string>
+    <string name="org_delete_filter">Delete filter</string>
+    <string name="org_confirm_delete_filter">Delete this saved filter?</string>
+    <string name="org_delete_filter_explanation">This removes the saved filter. Your files and marks stay as they are.</string>
+    <string name="org_delete_filter_failed">Could not delete the filter. Try again.</string>
+    <string name="org_read_filters_failed">Could not load saved filters. Try again.</string>
+    <string name="org_filter_name">Filter name</string>
+    <string name="org_save_filter">Save filter</string>
+    <string name="org_rename_filter">Rename filter</string>
+    <string name="org_filter_saved">Filter saved</string>
+    <string name="org_save_from_library">Save filters from the Library.</string>
+    <string name="org_query_too_long">The search is too long.</string>
+    <string name="org_filters_invalid">These filters are invalid.</string>
+    <string name="org_filter_duplicate">A filter with that name already exists.</string>
+    <string name="org_filter_limit">You can save up to %1$,d filters per source.</string>
+    <string name="org_filter_id_limit">The filter could not be saved because no IDs are available.</string>
+    <string name="org_filter_missing">This filter no longer exists.</string>
+    <string name="org_undo">Undo</string>
+    <string name="org_undo_action">Undo last action</string>
+    <string name="org_action_undone">Action undone</string>
+    <string name="org_mark_already_changed">The mark has already changed. Its current state was kept.</string>
+    <string name="org_undo_failed">Could not undo the action. Your current marks were kept.</string>
+    <string name="org_chat_save_failed">Could not save chat organization.</string>
+    <string name="org_folder_name_invalid">Invalid folder name.</string>
+    <string name="org_folder_name_reserved">Choose another folder name.</string>
+    <string name="org_folder_duplicate">A folder with that name already exists.</string>
+    <string name="org_folder_limit">You can save up to %1$,d folders.</string>
+    <string name="org_folder_missing">This folder no longer exists.</string>
+    <string name="org_folder_members_limit">The folder assignment limit has been reached.</string>
+    <string name="org_chat_pins_limit">You can pin up to %1$,d chats.</string>
+    <string name="org_file_type">File type</string>
+    <string name="org_sort_order">Sort order</string>
+    <string name="org_archive">Archive</string>
+    <string name="org_watch_status">Watch status</string>
+    <string name="org_availability">Availability</string>
+    <string name="org_duplicates_only">Exact duplicates only</string>
+    <string name="org_date">Date</string>
+    <string name="org_date_from">From</string>
+    <string name="org_date_until">To</string>
+    <string name="org_any_date">Any date</string>
+    <string name="org_date_boundary">%1$s: %2$s</string>
+    <string name="org_orientation">Known orientation</string>
+    <string name="org_format">Format</string>
+    <string name="org_size_mib">Size in MiB</string>
+    <string name="org_duration">Video duration in seconds</string>
+    <string name="org_more_options">More options</string>
+    <string name="org_fewer_options">Fewer options</string>
+    <string name="org_filter_and_sort">Filter and sort</string>
+    <string name="org_reset">Reset</string>
+    <string name="org_apply">Apply</string>
+    <string name="org_date_ranges_invalid">Check the dates and ranges. The maximum must be at least the minimum.</string>
+    <string name="org_type_format_conflict">The selected file type and format cannot be combined. Check File type and Format.</string>
+    <string name="org_type_watched_conflict">Watch status applies to videos. Check File type, Format and Watch status.</string>
+    <string name="org_type_duration_conflict">Duration applies to videos. Check File type, Format and Video duration.</string>
+    <string name="org_minimum">Minimum</string>
+    <string name="org_maximum">Maximum</string>
+    <string name="org_minimum_for">Minimum %1$s</string>
+    <string name="org_maximum_for">Maximum %1$s</string>
+
+    <plurals name="org_file_count">
+        <item quantity="one">%1$,d file</item>
+        <item quantity="other">%1$,d files</item>
+    </plurals>
+
+    <string-array name="org_file_types">
+        <item>All files</item>
+        <item>Images</item>
+        <item>Videos</item>
+    </string-array>
+    <string-array name="org_sort_options">
+        <item>Newest first</item>
+        <item>Oldest first</item>
+        <item>Largest first</item>
+        <item>Smallest first</item>
+        <item>Longest videos first</item>
+        <item>Name · A–Z</item>
+        <item>Last opened</item>
+    </string-array>
+    <string-array name="org_archive_options">
+        <item>Library</item>
+        <item>Archived only</item>
+        <item>Include archived</item>
+    </string-array>
+    <string-array name="org_watch_options">
+        <item>All</item>
+        <item>Unwatched videos</item>
+        <item>Watched videos</item>
+    </string-array>
+    <string-array name="org_availability_options">
+        <item>All</item>
+        <item>Saved offline</item>
+        <item>Not saved</item>
+    </string-array>
+    <string-array name="org_date_options">
+        <item>@string/org_any_date</item>
+        <item>Last 7 days</item>
+        <item>Last 30 days</item>
+        <item>This year</item>
+        <item>Custom</item>
+    </string-array>
+    <string-array name="org_orientation_options">
+        <item>Any</item>
+        <item>Landscape</item>
+        <item>Portrait</item>
+        <item>Square</item>
+    </string-array>
+    <string-array name="org_format_options">
+        <item>Any</item>
+        <item>JPEG</item>
+        <item>PNG</item>
+        <item>WebP</item>
+        <item>GIF</item>
+        <item>MP4</item>
+        <item>WebM</item>
+        <item>MKV</item>
+    </string-array>
+</resources>

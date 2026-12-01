@@ -1,0 +1,55 @@
+<resources>
+    <string name="gallery_app_name">Tato Galería</string>
+    <string name="gallery_lab_name">Tato Lab · Verificación</string>
+    <string name="untitled_video">Video sin nombre</string>
+    <string name="untitled_image">Imagen sin nombre</string>
+    <string name="undated_item">Sin fecha</string>
+    <string name="open_ad">Abrir anuncio</string>
+    <string name="no_link_handler">No hay una aplicación para abrir este enlace.</string>
+    <string name="connection_local_copy">No se pudo abrir la copia cifrada de este archivo.</string>
+    <string name="connection_telegram_settings">Fuentes → Telegram → Configurar conexión</string>
+    <string name="connection_telegram_connector">Conector TG</string>
+    <string name="connection_tato_connector">Conector Tato</string>
+    <string name="connection_sources_connector">Conector de fuentes</string>
+    <string name="connection_login">Abre %1$s e inicia sesión en la cuenta vinculada a esta biblioteca.</string>
+    <string name="connection_telegram_setup">Abre %1$s para configurar tus credenciales de aplicación de Telegram.</string>
+    <string name="connection_telegram_consent">En Fuentes, abre Configurar conexión y pulsa Autorizar conexión. La autorización de Telegram queda guardada.</string>
+    <string name="connection_telegram_account">Esta biblioteca conserva su cuenta original de Telegram. Comprueba la cuenta en %1$s.</string>
+    <string name="connection_telegram_changed">El archivo cambió en Telegram. Actualiza ese chat para obtener la versión vigente.</string>
+    <string name="connection_telegram_unavailable">Telegram ya no permite leer este archivo desde el chat seleccionado.</string>
+    <string name="connection_telegram_install">Instala o actualiza %1$s en este perfil y vuelve a intentarlo.</string>
+    <string name="connection_telegram_unmapped">Este chat conserva sus copias locales. Selecciónalo de nuevo en %1$s para reconectar. Los respaldos antiguos sin identidad de chat solo se consultan sin conexión.</string>
+    <string name="connection_telegram_select">Elige los chats que quieres explorar en %1$s.</string>
+    <string name="connection_telegram_retry">No se pudo completar la lectura de Telegram. Pulsa Reintentar para restablecer la conexión. La autorización se conserva.</string>
+    <string name="connection_tato_select">Selecciona en %1$s la cuenta ya vinculada. La autorización sigue guardada.</string>
+    <string name="connection_tato_consent">En Fuentes, abre Configurar conexión y pulsa Autorizar conexión. La autorización queda guardada.</string>
+    <string name="connection_tato_account">Esta biblioteca conserva su cuenta original. Comprueba la cuenta del conector; tus datos y descargas se mantienen.</string>
+    <string name="connection_tato_install">Actualiza %1$s en este mismo usuario Android y vuelve a intentarlo.</string>
+    <string name="connection_tato_retry">No se pudo completar la lectura. Pulsa Reintentar para restablecer la conexión. Puedes continuar sin volver a vincular la cuenta.</string>
+    <string name="sync_idle">Catálogo local · originales bajo demanda</string>
+    <string name="sync_complete">Catálogo actualizado · originales bajo demanda</string>
+    <string name="sync_paused">Sincronización pausada. Actualizar la continúa.</string>
+    <string name="sync_pausing">Pausando actualización; se conserva el último lote confirmado…</string>
+    <string name="sync_queued">Actualización en cola…</string>
+    <string name="sync_fetch_chats">Descubriendo chats autorizados…</string>
+    <string name="sync_metadata">Chats disponibles. Leyendo solo metadatos…</string>
+    <string name="sync_recent">Buscando novedades del chat…</string>
+    <string name="sync_history">Buscando historial antiguo del chat…</string>
+    <string name="sync_start_denied">Android no permitió iniciar la actualización. Mantén la galería abierta y vuelve a pulsar Actualizar.</string>
+    <string name="sync_foreground_denied">Android no permitió mantener la actualización activa. Reintenta con la galería abierta.</string>
+    <string name="sync_locked">Abre y desbloquea la galería para actualizar.</string>
+    <string name="sync_no_tato_channels">Esta cuenta de Tato no tiene canales autorizados disponibles.</string>
+    <string name="sync_checkpoint">%1$s El avance está guardado.</string>
+    <string name="sync_notification_channel">Catálogo privado</string>
+    <string name="sync_notification_title">%1$s · %2$s · catálogo</string>
+    <string name="sync_notification_body">Actualizando catálogo cifrado…</string>
+    <string name="sync_notification_pause">Pausar</string>
+    <plurals name="connection_telegram_wait">
+        <item quantity="one">Telegram solicita esperar %1$d segundo. Inténtalo cuando termine la espera.</item>
+        <item quantity="other">Telegram solicita esperar %1$d segundos. Inténtalo cuando termine la espera.</item>
+    </plurals>
+    <plurals name="sync_progress">
+        <item quantity="one">Catálogo: %1$d elemento revisado · sin descargar originales</item>
+        <item quantity="other">Catálogo: %1$d elementos revisados · sin descargar originales</item>
+    </plurals>
+</resources>

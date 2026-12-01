@@ -36,7 +36,7 @@ final class SponsoredBanner extends LinearLayout {
         addView(GalleryUi.text(activity,text,14,activity.getColor(R.color.gallery_foreground)));
         for(String key:new String[]{"sponsor_info","additional_info"}){String note=ad.optString(key);if(!note.isEmpty()&&note.length()<=2048)addView(GalleryUi.text(activity,note,12,activity.getColor(R.color.gallery_muted)));}
         String url=SponsoredLink.browser(ad.optString("url"));
-        if(url!=null){Button open=GalleryUi.button(activity,"Abrir anuncio",false);addView(open,new LayoutParams(-1,dp(48)));open.setOnClickListener(v->{try{activity.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE));action("sponsored_click");}catch(android.content.ActivityNotFoundException unavailable){Toast.makeText(activity,"No hay una aplicación para abrir este enlace",Toast.LENGTH_SHORT).show();}});}
+        if(url!=null){Button open=GalleryUi.button(activity,activity.getString(R.string.open_ad),false);addView(open,new LayoutParams(-1,dp(48)));open.setOnClickListener(v->{try{activity.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE));action("sponsored_click");}catch(android.content.ActivityNotFoundException unavailable){Toast.makeText(activity,R.string.no_link_handler,Toast.LENGTH_SHORT).show();}});}
         setVisibility(VISIBLE);main.postDelayed(impression,1000);
     }
     private void action(String action){State state=origin;int selected=channel;String id=adId;if(state==null||id==null)return;state.thumbnails.execute(()->{try{state.source.sponsoredAction(action,selected,id);}catch(Exception ignored){}});}

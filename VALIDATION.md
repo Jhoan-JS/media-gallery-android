@@ -4,6 +4,16 @@ The checks here apply to the listed versions. Emulator tests use synthetic
 media and test accounts or no account, depending on the check. Live service
 behavior and performance on a phone need their own checks.
 
+## Gallery 2.34 localization
+
+The Gallery release build and Lint passed. The Gallery, Telegram, and Web
+unit test tasks passed. Resource checks covered English and Spanish
+strings, plurals, and format placeholders. On an offline Android emulator,
+switching the device language changed the Gallery interface while keeping
+the test library's PIN. The signed Gallery update installed in place.
+The Telegram and Web setup screens and the Tato authorization screen
+each showed English and Spanish when the device language changed.
+
 ## Gallery 2.33 and strict mode
 
 - The Android build and release Lint completed. All 100 Gallery unit tests passed.

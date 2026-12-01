@@ -10,6 +10,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import local.ttlab.connectorui.R;
 
 public final class SettingsActivity extends Activity {
     @Override protected void onCreate(Bundle saved) {
@@ -37,18 +38,14 @@ public final class SettingsActivity extends Activity {
         title.setAccessibilityHeading(true);
         layout.addView(title);
         TextView notice = new TextView(this);
-        String ratings = site == WebSite.GELBOORU
-                ? "Se muestran los resultados de Gelbooru durante la sesión. La galería solo guarda los ajustes. "
-                : "Solo aparecen publicaciones que el sitio clasifica como seguras. ";
-        notice.setText("Fuente opcional para mayores de edad. " + ratings
-                + "El sitio recibe tu IP, tus búsquedas y tus credenciales de API. La galería guarda su biblioteca web por separado.");
+        notice.setText(site == WebSite.GELBOORU ? R.string.connector_web_gelbooru_notice : R.string.connector_web_rule34_notice);
         layout.addView(notice);
         TextView status = new TextView(this);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         layout.addView(status);
         final WebSettings settings;
         try { settings = WebSettings.get(this, site); }
-        catch (Exception unavailable) { status.setText("No se pudo abrir el almacén cifrado."); return; }
+        catch (Exception unavailable) { status.setText(R.string.connector_web_error_open_storage); return; }
         WebSettings.Config current = settings.config();
         boolean authorized = false;
         try {
@@ -60,10 +57,10 @@ public final class SettingsActivity extends Activity {
         } catch (Exception invalid) { /* Launcher can revoke but cannot grant gallery access. */ }
         if (authorized) {
             String expectedAccount = getIntent().getStringExtra("expected-account");
-            EditText user = field(layout, "ID de usuario", InputType.TYPE_CLASS_NUMBER);
-            EditText key = field(layout, "Clave de API", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            EditText user = field(layout, R.string.connector_web_user_id, InputType.TYPE_CLASS_NUMBER);
+            EditText key = field(layout, R.string.connector_web_api_key, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
             if (current != null) user.setText(current.user);
-            Button enable = button(layout, "Habilitar y autorizar");
+            Button enable = button(layout, getString(R.string.connector_web_enable));
             enable.setOnClickListener(view -> {
                 try {
                     settings.enable(user.getText().toString().trim(), key.getText().toString().trim(), expectedAccount);
@@ -72,28 +69,28 @@ public final class SettingsActivity extends Activity {
                     finish();
                 } catch (IllegalArgumentException invalid) {
                     status.setText("E_WEB_ACCOUNT".equals(invalid.getMessage())
-                            ? "Usa el ID de la cuenta vinculada a esta biblioteca."
-                            : "Revisa el ID de usuario y la clave de API.");
-                } catch (Exception unavailable) { status.setText("No se pudo guardar la autorización."); }
+                            ? R.string.connector_web_error_account
+                            : R.string.connector_web_error_credentials);
+                } catch (Exception unavailable) { status.setText(R.string.connector_web_error_save_authorization); }
             });
             if (current != null && current.enabled && (expectedAccount == null || expectedAccount.equals(current.account))) {
-                Button keep = button(layout, "Usar autorización guardada");
+                Button keep = button(layout, getString(R.string.connector_web_keep_authorization));
                 keep.setOnClickListener(view -> { setResult(RESULT_OK); finish(); });
             }
         } else {
             status.setText(current != null && current.enabled
-                    ? "Autorizado. Usa el selector de fuentes de la galería para buscar."
-                    : "Fuente apagada. Selecciónala en la galería para configurarla.");
+                    ? R.string.connector_web_authorized
+                    : R.string.connector_web_disabled);
             WebSite other = site == WebSite.GELBOORU ? WebSite.RULE34 : WebSite.GELBOORU;
-            button(layout, "Configurar " + other.label).setOnClickListener(view -> {
+            button(layout, getString(R.string.connector_web_configure_site, other.label)).setOnClickListener(view -> {
                 startActivity(new android.content.Intent(this, SettingsActivity.class).putExtra("site", other.id));
                 finish();
             });
         }
-        Button disable = button(layout, "Revocar y apagar");
+        Button disable = button(layout, getString(R.string.connector_web_revoke));
         disable.setOnClickListener(view -> {
             try { settings.disable(); setResult(RESULT_FIRST_USER); finish(); }
-            catch (Exception unavailable) { status.setText("No se pudo guardar el cambio."); }
+            catch (Exception unavailable) { status.setText(R.string.connector_web_error_save_change); }
         });
     }
 
@@ -105,7 +102,7 @@ public final class SettingsActivity extends Activity {
         super.onStop();
     }
 
-    private EditText field(LinearLayout layout, String hint, int input) {
+    private EditText field(LinearLayout layout, int hint, int input) {
         EditText field = new EditText(this);
         field.setHint(hint);
         field.setSingleLine(true);

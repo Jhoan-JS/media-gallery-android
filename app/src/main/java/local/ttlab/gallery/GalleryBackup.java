@@ -19,7 +19,7 @@ final class GalleryBackup {
     private static final byte[] READY="TTLAB-RESTORE-READY-2".getBytes(StandardCharsets.US_ASCII);
     private static final long MAX_MEDIA=2000000,MAX_CHANNELS=100000,MAX_MEDIA_BYTES=Integer.MAX_VALUE;
 
-    static void export(State state,OutputStream output,char[] passphrase,Progress progress)throws IOException {
+    static void export(Context context,State state,OutputStream output,char[] passphrase,Progress progress)throws IOException {
         enter(state,false);
         try {
             byte[] pin=state.securityVault.secret("pin");if(pin==null||pin.length!=48)throw new IOException("La biblioteca necesita su PIN original");
@@ -38,7 +38,7 @@ final class GalleryBackup {
                     try{byte[] account=state.vault.secret("source-account");if(account!=null)writer.put("source",account);}catch(Exception e){throw new IOException("No se pudo conservar la cuenta de origen",e);}
                     for(SavedCollection collection:state.library.collections()){checkExport(state);writer.put("collection/"+collection.id,encode(d->{d.writeInt((int)collection.id);string(d,collection.name);string(d,SavedCollection.encode(collection.filter));d.writeLong(collection.updated);}));}
                     try(Cursor c=state.library.db.rawQuery("SELECT "+CHANNELS+",remote_key FROM channels ORDER BY id",(String[])null)) {
-                        while(c.moveToNext()) {checkExport(state);writer.put("channel/"+c.getInt(0),encode(d->{d.writeInt(c.getInt(0));string(d,c.getString(1));if("telegram".equals(state.key)){String remote=c.getString(9);if(!remote.isEmpty())Library.checkedPeerKey(remote);string(d,remote);}for(int j=2;j<9;j++)d.writeInt(c.getInt(j));}));progress.update("Exportando canales",c.getPosition()+1);}
+                        while(c.moveToNext()) {checkExport(state);writer.put("channel/"+c.getInt(0),encode(d->{d.writeInt(c.getInt(0));string(d,c.getString(1));if("telegram".equals(state.key)){String remote=c.getString(9);if(!remote.isEmpty())Library.checkedPeerKey(remote);string(d,remote);}for(int j=2;j<9;j++)d.writeInt(c.getInt(j));}));progress.update(context.getString(R.string.vault_backup_export_channels),c.getPosition()+1);}
                     }
                     try(Cursor c=state.library.db.rawQuery("SELECT "+Library.COLUMNS+",offline FROM media ORDER BY channel,id",(String[])null)) {
                         while(c.moveToNext()) {
@@ -55,14 +55,14 @@ final class GalleryBackup {
                                     if(bytes==null){complete=false;continue;}
                                     try {if(bytes.length!=expected(item,index))throw new IOException("Una descarga guardada tiene un bloque incompleto");writer.put("chunk/"+item.key()+"/"+index,bytes);chunks[0]++;}
                                     finally {Arrays.fill(bytes,(byte)0);}
-                                    progress.update("Exportando bloques guardados",chunks[0]);
+                                    progress.update(context.getString(R.string.vault_backup_export_saved_blocks),chunks[0]);
                                 }
                                 if(!complete){
                                     if(SourceId.local(state.key))throw new IOException("Faltan bloques de una copia importada.");
                                     incomplete[0]++;
                                 }
                             }
-                            progress.update("Exportando catálogo",c.getPosition()+1);
+                            progress.update(context.getString(R.string.vault_backup_export_catalog),c.getPosition()+1);
                         }
                     }
                     try(Cursor c=state.library.db.rawQuery("SELECT s.id,s.channel,s.revision,s.favorite,s.later,s.position_ms,s.duration_ms,s.completed,s.updated,m.mime,s.archived FROM media_state s JOIN media m ON m.channel=s.channel AND m.id=s.id AND m.revision=s.revision ORDER BY s.channel,s.id",(String[])null)) {
@@ -72,12 +72,15 @@ final class GalleryBackup {
                             checkState(id,channel,revision,favorite,later,archived,position,duration,completed,updated);
                             if(!c.getString(9).startsWith("video/")&&(position!=0||duration!=0||completed!=0))throw new IOException("Una imagen contiene progreso de video");
                             writer.put("state/"+channel+"/"+id,encode(d->{d.writeInt(id);d.writeInt(channel);string(d,revision);d.writeInt((int)favorite);d.writeInt((int)later);d.writeInt((int)archived);d.writeLong(position);d.writeLong(duration);d.writeInt((int)completed);d.writeLong(updated);}));
-                            progress.update("Exportando marcas y progreso local",c.getPosition()+1);
+                            progress.update(context.getString(R.string.vault_backup_export_progress),c.getPosition()+1);
                         }
                     }
-                    PersonalBackup.export(state,writer,progress);
-                    PresentationBackup.export(state,writer,progress);checkExport(state);
-                    progress.update("Catálogo de "+SourceId.label(state.key)+" conservado; "+chunks[0]+" bloques. Descargas incompletas: "+incomplete[0]+"; sin miniatura guardada: "+missingThumb[0]+". Caché temporal de originales no incluida."+("tato".equals(state.key)?" PIN original incluido.":" El PIN común no se exporta."),media);
+                    PersonalBackup.export(context,state,writer,progress);
+                    PresentationBackup.export(context,state,writer,progress);checkExport(state);
+                    String pinSummary = context.getString("tato".equals(state.key)
+                            ? R.string.vault_backup_export_includes_pin : R.string.vault_backup_export_omits_pin);
+                    progress.update(context.getString(R.string.vault_backup_export_summary,
+                            UiSource.label(context, state.key), chunks[0], incomplete[0], missingThumb[0], pinSummary),media);
                 });
             } finally {state.library.db.endTransaction();Arrays.fill(pin,(byte)0);}
         } catch(IOException e){throw e;}catch(Exception e){throw new IOException("No se pudo crear el respaldo cifrado",e);}
@@ -103,7 +106,7 @@ final class GalleryBackup {
                 BackupArchive.read(input,passphrase,(name,bytes)->{
                     try {
                         if(Thread.currentThread().isInterrupted())throw new IOException("Restauración cancelada");
-                        progress.update("Verificando y guardando registros cifrados",++seen[2]);
+                        progress.update(context.getString(R.string.vault_backup_verifying_records),++seen[2]);
                         imported.db.execSQL("INSERT INTO restore_entries(name) VALUES(?)",new Object[]{name});
                         if(name.equals("manifest")) {
                             if(seen[2]!=1)throw new IOException("El manifiesto debe ser el primer registro");
@@ -178,7 +181,10 @@ final class GalleryBackup {
                 long withoutThumb=scalar(imported,"SELECT count(*) FROM restore_media WHERE wanted=1 AND thumb<>1");
                 imported.db.execSQL("UPDATE media SET offline=CASE WHEN EXISTS(SELECT 1 FROM restore_media r WHERE r.channel=media.channel AND r.id=media.id AND r.wanted=1 AND r.received=r.expected) THEN 1 ELSE 0 END");
                 imported.db.execSQL("DROP TABLE restore_entries");imported.db.execSQL("DROP TABLE restore_media");
-                progress.update("Verificación completa de "+SourceId.label(state.key)+". Archivos incompletos: "+incomplete+"; sin miniatura: "+withoutThumb+". Los originales completos siguen sin conexión. "+("tato".equals(state.key)?"Se recuperará el PIN original.":"El PIN común actual se conserva."),seen[1]);
+                String pinSummary = context.getString("tato".equals(state.key)
+                        ? R.string.vault_backup_restore_retains_original : R.string.vault_backup_current_pin_kept);
+                progress.update(context.getString(R.string.vault_backup_restore_summary,
+                        UiSource.label(context, state.key), incomplete, withoutThumb, pinSummary),seen[1]);
                 imported.db.setTransactionSuccessful();
             } finally {imported.db.endTransaction();}
             checkpoint(imported);imported.db.close();library=null;

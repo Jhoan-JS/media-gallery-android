@@ -33,11 +33,14 @@ final class UiSource {
     static boolean available(Context context) { return true; }
     static boolean isTato(Context context) { return "tato".equals(screenKey(context)); }
     static boolean isLocal(Context context) { return SourceId.local(screenKey(context)); }
-    static String label(Context context) { return SourceId.label(screenKey(context)); }
+    static String label(Context context) { return label(context, screenKey(context)); }
+    static String label(Context context, String key) {
+        return SourceId.local(key) ? context.getString(R.string.lib_on_device) : SourceId.label(key);
+    }
 
     static Button selector(SecureActivity activity, Runnable changed) {
         Button button = GalleryUi.button(activity, label(activity), false);
-        button.setContentDescription("Fuente: " + label(activity) + ". Cambiar fuente");
+        button.setContentDescription(activity.getString(R.string.lib_source_description, label(activity)));
         button.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_gallery_chevron_down, 0);
         button.setCompoundDrawablePadding(activity.dp(6));
         button.setOnClickListener(view -> choose(activity, changed));
@@ -50,15 +53,15 @@ final class UiSource {
         LinearLayout panel = GalleryWorkspace.page(activity);
         panel.setPadding(activity.dp(16), activity.dp(8), activity.dp(16), activity.dp(12));
         panel.setBackground(GalleryUi.background(activity.getColor(R.color.gallery_surface_container), activity.dp(22)));
-        GalleryWorkspace.sectionLabel(activity, panel, "Cambiar fuente");
+        GalleryWorkspace.sectionLabel(activity, panel, activity.getString(R.string.lib_change_source));
         for (String key : SOURCES) {
-            String detail = key.equals(screenKey(activity)) ? "Biblioteca actual" : GalleryConnections.sourceDetail(key);
-            GalleryWorkspace.link(activity, panel, SourceId.label(key), detail, () -> {
+            String detail = key.equals(screenKey(activity)) ? activity.getString(R.string.lib_current_library) : GalleryConnections.sourceDetail(activity, key);
+            GalleryWorkspace.link(activity, panel, label(activity, key), detail, () -> {
                 dialog.dismiss();
                 select(activity, key, GalleryWorkspace.LIBRARY, changed);
             });
         }
-        Button close = GalleryUi.button(activity, "Cerrar", false);
+        Button close = GalleryUi.button(activity, activity.getString(R.string.lib_close), false);
         close.setOnClickListener(view -> dialog.dismiss());
         panel.addView(close, new LinearLayout.LayoutParams(-1, activity.dp(48)));
         ScrollView scroll = new ScrollView(activity);

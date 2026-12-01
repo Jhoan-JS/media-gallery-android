@@ -315,36 +315,37 @@ final class WebSource extends Source {
         return "";
     }
 
-    static String message(Throwable failure) {
+    static String message(Context context, Throwable failure) {
         String code = errorCode(failure);
-        if (code.equals("E_WEB_MEDIA_GATE")) return "Gelbooru no entregó el archivo para mostrarlo aquí. Código WEB-MEDIOS.";
-        if (code.equals("E_WEB_MEDIA_REDIRECT")) return "El servidor redirigió el archivo fuera de las rutas de medios admitidas.";
-        if (code.equals("E_WEB_API_REDIRECT")) return "El sitio redirigió la consulta del catálogo. Comprueba la conexión de la fuente.";
-        if (code.equals("E_WEB_CATALOGUE_FORMAT")) return "No se reconoció la respuesta del catálogo. Código WEB-FORMATO.";
-        if (code.equals("E_WEB_CATALOGUE_MEDIA")) return "El catálogo respondió, pero esta página no incluye enlaces de medios compatibles. Código WEB-ENLACES.";
-        if (code.equals("E_WEB_CATALOGUE")) return "El sitio rechazó la consulta del catálogo. Código WEB-CATÁLOGO.";
-        if (code.startsWith("E_WEB_HTTP_")) return "El sitio respondió con HTTP " + code.substring("E_WEB_HTTP_".length()) + ".";
-        if (code.equals("E_WEB_MISSING")) return "El sitio no encontró la publicación o el archivo.";
-        if (code.equals("E_WEB_MEDIA_TYPE")) return "El enlace del archivo no devolvió un formato multimedia compatible.";
-        if (code.equals("E_WEB_SIZE") || code.equals("E_WEB_IMAGE_SIZE")) return "El archivo supera el límite de lectura en memoria.";
-        if (code.equals("E_WEB_CHANGED") || code.equals("E_WEB_REOPEN")) return "El archivo cambió o la vista caducó. Regresa a la lista y ábrelo de nuevo.";
-        if (code.equals("E_WEB_NETWORK")) return "No se pudo conectar al sitio. Código WEB-RED.";
-        if (code.equals("E_WEB_RANGE")) return "El servidor no entregó el tramo solicitado del archivo. Código WEB-TRAMOS.";
-        if (code.contains("E_WEB_UPDATE")) return "Actualiza Conector Web a la versión 1.6 o posterior para usar Gelbooru.";
-        if (code.contains("E_WEB_NO_RANGES")) return "El servidor no permite adelantar este video.";
-        if (code.contains("E_WEB_LIMIT") || code.contains("E_WEB_BUSY")) return "El sitio limitó las solicitudes. Espera y reintenta.";
-        if (code.contains("E_WEB_LIVE_CLIENT")) return "Vuelve a abrir Gelbooru para renovar la sesión.";
-        if (code.contains("E_WEB_NO_STORE")) return "La respuesta del sitio no permite guardar estos datos en caché.";
-        if (code.equals("E_WEB_VIDEO_UNVERIFIED_SIZE")) return "Gelbooru no confirmó los tramos de este video y es demasiado grande para cargarlo completo en memoria.";
-        if (code.equals("E_WEB_MEDIA_VERSION")) return "El servidor no confirmó la versión del archivo.";
-        if (code.contains("E_WEB_ACCESS")) return "El sitio rechazó el acceso. Revisa la autorización.";
-        if (code.equals("E_WEB_CONNECTOR")) return "Instala Conector de fuentes con la misma firma en este perfil.";
+        if (code.equals("E_WEB_MEDIA_GATE")) return context.getString(R.string.browse_web_error_media_gate);
+        if (code.equals("E_WEB_MEDIA_REDIRECT")) return context.getString(R.string.browse_web_error_media_redirect);
+        if (code.equals("E_WEB_API_REDIRECT")) return context.getString(R.string.browse_web_error_api_redirect);
+        if (code.equals("E_WEB_CATALOGUE_FORMAT")) return context.getString(R.string.browse_web_error_catalogue_format);
+        if (code.equals("E_WEB_CATALOGUE_MEDIA")) return context.getString(R.string.browse_web_error_catalogue_media);
+        if (code.equals("E_WEB_CATALOGUE")) return context.getString(R.string.browse_web_error_catalogue);
+        if (code.startsWith("E_WEB_HTTP_")) return context.getString(R.string.browse_web_error_http,
+                code.substring("E_WEB_HTTP_".length()));
+        if (code.equals("E_WEB_MISSING")) return context.getString(R.string.browse_web_error_missing);
+        if (code.equals("E_WEB_MEDIA_TYPE")) return context.getString(R.string.browse_web_error_media_type);
+        if (code.equals("E_WEB_SIZE") || code.equals("E_WEB_IMAGE_SIZE")) return context.getString(R.string.browse_web_error_size);
+        if (code.equals("E_WEB_CHANGED") || code.equals("E_WEB_REOPEN")) return context.getString(R.string.browse_web_error_changed);
+        if (code.equals("E_WEB_NETWORK")) return context.getString(R.string.browse_web_error_network);
+        if (code.equals("E_WEB_RANGE")) return context.getString(R.string.browse_web_error_range);
+        if (code.contains("E_WEB_UPDATE")) return context.getString(R.string.browse_web_error_update);
+        if (code.contains("E_WEB_NO_RANGES")) return context.getString(R.string.browse_web_error_no_ranges);
+        if (code.contains("E_WEB_LIMIT") || code.contains("E_WEB_BUSY")) return context.getString(R.string.browse_web_error_rate);
+        if (code.contains("E_WEB_LIVE_CLIENT")) return context.getString(R.string.browse_web_error_live_client);
+        if (code.contains("E_WEB_NO_STORE")) return context.getString(R.string.browse_web_error_no_store);
+        if (code.equals("E_WEB_VIDEO_UNVERIFIED_SIZE")) return context.getString(R.string.browse_web_error_video_size);
+        if (code.equals("E_WEB_MEDIA_VERSION")) return context.getString(R.string.browse_web_error_media_version);
+        if (code.contains("E_WEB_ACCESS")) return context.getString(R.string.browse_web_error_access);
+        if (code.equals("E_WEB_CONNECTOR")) return context.getString(R.string.browse_web_error_connector);
         if (code.equals("E_WEB_DISABLED")) return BuildConfig.ISOLATED_CLIENT
-                ? "Habilita la fuente desde Configurar conexión."
-                : "Habilita la fuente en Conector de fuentes.";
-        if (code.contains("E_WEB_TAGS")) return "Usa de una a ocho etiquetas. Separa los términos con espacios.";
-        if (code.contains("E_WEB_ACCOUNT")) return "La fuente vinculada cambió. Revisa la configuración.";
-        return code.isEmpty() ? "No se pudo abrir el archivo web. Código WEB-LECTURA."
-                : "No se pudo leer la respuesta del sitio. Código " + code + ".";
+                ? context.getString(R.string.browse_web_error_disabled_isolated)
+                : context.getString(R.string.browse_web_error_disabled);
+        if (code.contains("E_WEB_TAGS")) return context.getString(R.string.browse_web_error_tags);
+        if (code.contains("E_WEB_ACCOUNT")) return context.getString(R.string.browse_web_error_account);
+        return code.isEmpty() ? context.getString(R.string.browse_web_error_read)
+                : context.getString(R.string.browse_web_error_response, code);
     }
 }

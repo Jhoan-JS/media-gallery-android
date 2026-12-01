@@ -1,0 +1,231 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="browse_tile_sizes">
+        <item>@string/browse_tile_large</item>
+        <item>@string/browse_tile_medium</item>
+        <item>@string/browse_tile_compact</item>
+    </string-array>
+
+    <string name="browse_tile_large">Large</string>
+    <string name="browse_tile_medium">Medium</string>
+    <string name="browse_tile_compact">Compact</string>
+    <string name="browse_library">Library</string>
+    <string name="browse_favorites">Favorites</string>
+    <string name="browse_watch_later">Watch later</string>
+    <string name="browse_continue">Continue watching</string>
+    <string name="browse_history">History</string>
+    <string name="browse_filters">Filters</string>
+    <string name="browse_search_tags_action">Search tags</string>
+    <string name="browse_search_tags">Search by tags</string>
+    <string name="browse_clear_search">Clear search</string>
+    <string name="browse_saved_searches">Saved searches</string>
+    <string name="browse_web_options">Library options</string>
+    <string name="browse_home">Home</string>
+    <string name="browse_retry">Retry</string>
+    <string name="browse_web_refresh_posts">Refresh posts</string>
+    <string name="browse_settings">Settings</string>
+    <string name="browse_thumbnail_size">Thumbnail size</string>
+    <string name="browse_thumbnail_sizes_description">Large, medium or compact</string>
+    <string name="browse_thumbnail_framing">Thumbnail framing</string>
+    <string name="browse_thumbnail_framing_description">Show the full image or fill the tile</string>
+    <string name="browse_web_home_tags">Home tags</string>
+    <string name="browse_web_home_tags_description">Customize recent posts</string>
+    <string name="browse_local_protection">Local protection</string>
+    <string name="browse_web_privacy_session">Search terms and media stay in memory for this session. Saved searches are encrypted on your device.</string>
+    <string name="browse_web_privacy_cached">The catalogue and thumbnails are encrypted on your device. Sources Connector sends requests to the site.</string>
+    <string name="browse_got_it">Got it</string>
+    <string name="browse_fill_tile">Fill tile</string>
+    <string name="browse_full_image">Show full image</string>
+    <string name="browse_close">Close</string>
+    <string name="browse_file_type">File type</string>
+    <string name="browse_images_and_videos">Images and videos</string>
+    <string name="browse_images_only">Images only</string>
+    <string name="browse_videos_only">Videos only</string>
+    <string name="browse_orientation">Orientation</string>
+    <string name="browse_any_orientation">Any</string>
+    <string name="browse_landscape">Landscape</string>
+    <string name="browse_portrait">Portrait</string>
+    <string name="browse_square">Square</string>
+    <string name="browse_watch_status">Watch status</string>
+    <string name="browse_any_watch_status">Any status</string>
+    <string name="browse_unwatched_videos">Unwatched videos</string>
+    <string name="browse_watched_videos">Watched videos</string>
+    <string name="browse_cancel">Cancel</string>
+    <string name="browse_reset">Reset</string>
+    <string name="browse_apply">Apply</string>
+    <string name="browse_filter_watch_status_requires_video">Choose Images and videos or Videos only to filter by watch status.</string>
+    <string name="browse_web_home_tags_help">Gelbooru loads recent posts that match all of these tags. You can leave this field blank.</string>
+    <string name="browse_web_tags_spaces">Tags separated by spaces</string>
+    <string name="browse_save">Save</string>
+    <string name="browse_web_up_to_eight_tags">Enter up to eight tags separated by spaces.</string>
+    <string name="browse_settings_save_failed">Could not save settings.</string>
+    <string name="browse_saved">Saved</string>
+    <string name="browse_web_saved_searches_description">Tag combinations for this source</string>
+    <string name="browse_web_session_only">Available during this session</string>
+    <string name="browse_downloads">Downloads</string>
+    <string name="browse_web_downloads_description">You can open web posts in the viewer. Each library manages its own offline downloads.</string>
+    <string name="browse_open_sources">Open sources</string>
+    <string name="browse_web_choose_download_library">Choose a library with downloads</string>
+    <string name="browse_web_opening_gelbooru">Opening Gelbooru…</string>
+    <string name="browse_configure_connection">Configure connection</string>
+    <string name="browse_web_search_tag_limit">Enter one to eight tags separated by spaces.</string>
+    <string name="browse_web_loading_recent">Loading recent posts…</string>
+    <string name="browse_web_searching_posts">Searching posts…</string>
+    <string name="browse_web_search_prompt">Search by tags to browse.</string>
+    <string name="browse_web_no_matches_in_pages">No matches in the pages checked so far.</string>
+    <string name="browse_web_empty_view">No posts in this view.</string>
+    <string name="browse_recent">Recent</string>
+    <string name="browse_results">Results</string>
+    <string name="browse_web_keep_searching">Keep searching</string>
+    <string name="browse_web_connect">Connect %1$s</string>
+    <string name="browse_web_connect_prompt">Connect %1$s to see its posts.</string>
+    <string name="browse_web_error_media_gate">Gelbooru did not provide the media file. Code WEB-MEDIOS.</string>
+    <string name="browse_web_error_media_redirect">The file redirected to an unsupported media path.</string>
+    <string name="browse_web_error_api_redirect">The site redirected the catalogue request. Check the source connection.</string>
+    <string name="browse_web_error_catalogue_format">The catalogue response format was not recognized. Code WEB-FORMATO.</string>
+    <string name="browse_web_error_catalogue_media">The catalogue page has no supported media links. Code WEB-ENLACES.</string>
+    <string name="browse_web_error_catalogue">The site rejected the catalogue request. Code WEB-CATÁLOGO.</string>
+    <string name="browse_web_error_http">The site returned HTTP %1$s.</string>
+    <string name="browse_web_error_missing">The site could not find the post or file.</string>
+    <string name="browse_web_error_media_type">The file link did not return a supported media format.</string>
+    <string name="browse_web_error_size">The file exceeds the in-memory size limit.</string>
+    <string name="browse_web_error_changed">The file changed or the view expired. Return to the list and open it again.</string>
+    <string name="browse_web_error_network">Could not connect to the site. Code WEB-RED.</string>
+    <string name="browse_web_error_range">The server did not return the requested file range. Code WEB-TRAMOS.</string>
+    <string name="browse_web_error_update">Update Web Connector to version 1.6 or later to use Gelbooru.</string>
+    <string name="browse_web_error_no_ranges">This server does not support seeking in this video.</string>
+    <string name="browse_web_error_rate">The site limited requests. Wait and try again.</string>
+    <string name="browse_web_error_live_client">Reopen Gelbooru to renew the session.</string>
+    <string name="browse_web_error_no_store">The site response does not allow caching this data.</string>
+    <string name="browse_web_error_video_size">Gelbooru could not confirm range support, and this video is too large to load into memory.</string>
+    <string name="browse_web_error_media_version">The server did not confirm the file version.</string>
+    <string name="browse_web_error_access">The site denied access. Check authorization.</string>
+    <string name="browse_web_error_connector">Install Sources Connector with the same signature in this Android profile.</string>
+    <string name="browse_web_error_disabled_isolated">Enable the source under Configure connection.</string>
+    <string name="browse_web_error_disabled">Enable the source in Sources Connector.</string>
+    <string name="browse_web_error_tags">Enter one to eight tags separated by spaces.</string>
+    <string name="browse_web_error_account">The linked source changed. Check your settings.</string>
+    <string name="browse_web_error_read">Could not open the web file. Code WEB-LECTURA.</string>
+    <string name="browse_web_error_response">Could not read the site response. Code %1$s.</string>
+    <string name="browse_back">Back</string>
+    <string name="browse_visual_refresh">Refresh visual results</string>
+    <string name="browse_visual_analyze">Analyze</string>
+    <string name="browse_visual_switch_tato">Switch to Tato</string>
+    <string name="browse_visual_search_hint">Describe what you are looking for…</string>
+    <string name="browse_visual_search_accessibility">Search images and video thumbnails using a description</string>
+    <string name="browse_visual_topics">Topics</string>
+    <string name="browse_visual_similar">Similar</string>
+    <string name="browse_visual_near_duplicates">Near duplicates</string>
+    <string name="browse_visual_loading_index">Reading the local index…</string>
+    <string name="browse_visual_empty_initial">Analyze the catalogue to find topics, similar images and possible duplicates.</string>
+    <string name="browse_visual_similar_title">Similar items</string>
+    <string name="browse_visual_topic_title">Topic</string>
+    <string name="browse_visual_title">Visual</string>
+    <string name="browse_visual_scan_scope">Gallery fetches missing thumbnails without downloading originals. Analysis runs on this device and uses only the thumbnail for each video.</string>
+    <string name="browse_visual_analyze_thumbnails">Analyze thumbnails</string>
+    <string name="browse_visual_analyze_catalogue">Analyze catalogue</string>
+    <string name="browse_visual_analyze_saved_only">Saved thumbnails only</string>
+    <string name="browse_visual_loading_results">Loading results…</string>
+    <string name="browse_visual_missing_item">This file is no longer in the catalogue. Refresh Library.</string>
+    <string name="browse_visual_missing_thumbnail">The thumbnail is missing. Choose Analyze catalogue and try again.</string>
+    <string name="browse_visual_empty_search">No matches for this description.\n\nTry different words or analyze more catalogue thumbnails.</string>
+    <string name="browse_visual_empty_similar">No similar items yet.\n\nAnalyze more catalogue thumbnails and try again.</string>
+    <string name="browse_visual_empty_topic">This topic has no analyzed items yet.</string>
+    <string name="browse_visual_empty_group">No items in this group are still available.</string>
+    <string name="browse_visual_empty_topics">No topics yet.\n\nTap Analyze and choose the catalogue or saved thumbnails.</string>
+    <string name="browse_visual_empty_similar_groups">No groups of similar items yet.\n\nAnalyze more thumbnails or use Find similar on a file.</string>
+    <string name="browse_visual_empty_duplicate_groups">No near duplicates in the analyzed items.\n\nThese are possible visual matches. Check the files to confirm any duplicates.</string>
+    <string name="browse_visual_result_error">Could not load the local analysis. Tap Refresh to try again.</string>
+    <string name="browse_visual_empty_error">Could not load results.\n\nTry again or return to Library.</string>
+    <string name="browse_visual_progress_error">Could not check progress. Tap Refresh.</string>
+    <string name="browse_visual_pause">Pause</string>
+    <string name="browse_visual_pause_analysis">Pause thumbnail analysis</string>
+    <string name="browse_visual_choose_analysis">Choose between catalogue analysis and saved thumbnail analysis</string>
+    <string name="browse_open">Open</string>
+    <string name="browse_visual_find_similar">Find similar</string>
+    <string name="browse_save_offline">Save offline</string>
+    <string name="browse_visual_source_error">Could not open this source. Try again.</string>
+    <string name="browse_visual_telegram_unavailable">Telegram · Visual unavailable</string>
+    <string name="browse_visual_telegram_reason">Visual analysis is available for Tato only.\n\nTelegram API terms restrict the use of its data for AI. You can still browse Telegram photos and videos in Library.</string>
+    <string name="browse_visual_video_caption">Video · %1$s</string>
+    <string name="browse_visual_open_group">%1$s, open group</string>
+    <string name="browse_visual_video_accessibility">%1$s, video: only the thumbnail is analyzed</string>
+    <string name="browse_visual_no_thumbnail_accessibility">%1$s, thumbnail unavailable, %2$s</string>
+    <string name="browse_visual_source_accessibility">Source: %1$s. Change source</string>
+    <string name="browse_visual_selected_accessibility">%1$s, selected</string>
+    <string name="browse_visual_progress">%1$d of %2$d items analyzed\n%3$s\nVideos: thumbnails only</string>
+    <string name="browse_visual_topic_caption">%1$s · %2$d</string>
+    <string name="browse_visual_index_thumbnail_failed">Could not analyze the local thumbnail</string>
+    <string name="browse_visual_scan_complete">Analysis complete</string>
+    <string name="browse_visual_scan_paused">Local analysis paused</string>
+    <string name="browse_visual_scan_connector_error">Unlock Gallery and check connector authorization.</string>
+    <string name="browse_visual_scan_not_completed">Analysis did not finish. You can resume from where it stopped.</string>
+    <string name="browse_visual_scan_saved_failed">Could not analyze saved thumbnails</string>
+    <string name="browse_visual_scan_saved_read_failed">Could not read some saved thumbnails</string>
+    <string name="browse_visual_topic_nature">Nature</string>
+    <string name="browse_visual_topic_people">People</string>
+    <string name="browse_visual_topic_animals">Animals</string>
+    <string name="browse_visual_topic_food">Food</string>
+    <string name="browse_visual_topic_spaces">Places</string>
+    <string name="browse_visual_topic_vehicles">Vehicles</string>
+    <string name="browse_visual_topic_documents">Text and screenshots</string>
+    <string name="browse_visual_topic_art">Art and drawings</string>
+    <string name="browse_visual_topic_objects">Objects</string>
+    <string name="browse_visual_topic_clothing">Clothing</string>
+    <string name="browse_visual_topic_sports">Sports</string>
+    <string name="browse_visual_topic_celebrations">Celebrations</string>
+    <string name="browse_visual_topic_group">Visual group %1$d</string>
+
+    <plurals name="browse_filter_count">
+        <item quantity="one">Filters, %1$d active</item>
+        <item quantity="other">Filters, %1$d active</item>
+    </plurals>
+    <plurals name="browse_visual_approximate_count">
+        <item quantity="one">%1$d approximate match · up to %2$d per view</item>
+        <item quantity="other">%1$d approximate matches · up to %2$d per view</item>
+    </plurals>
+    <plurals name="browse_visual_similar_count">
+        <item quantity="one">%1$d similar item · approximate match</item>
+        <item quantity="other">%1$d similar items · approximate matches</item>
+    </plurals>
+    <plurals name="browse_visual_topic_count">
+        <item quantity="one">%1$d item in this topic · up to %2$d per view</item>
+        <item quantity="other">%1$d items in this topic · up to %2$d per view</item>
+    </plurals>
+    <plurals name="browse_visual_duplicate_count">
+        <item quantity="one">%1$d possible duplicate · review before deciding</item>
+        <item quantity="other">%1$d possible duplicates · review before deciding</item>
+    </plurals>
+    <plurals name="browse_visual_similar_items_count">
+        <item quantity="one">%1$d similar item · up to %2$d per view</item>
+        <item quantity="other">%1$d similar items · up to %2$d per view</item>
+    </plurals>
+    <plurals name="browse_visual_topics_count">
+        <item quantity="one">%1$d suggested topic</item>
+        <item quantity="other">%1$d suggested topics</item>
+    </plurals>
+    <plurals name="browse_visual_similar_groups_count">
+        <item quantity="one">%1$d group of similar items</item>
+        <item quantity="other">%1$d groups of similar items</item>
+    </plurals>
+    <plurals name="browse_visual_duplicate_groups_count">
+        <item quantity="one">%1$d group of possible duplicates</item>
+        <item quantity="other">%1$d groups of possible duplicates</item>
+    </plurals>
+    <plurals name="browse_visual_similar_caption">
+        <item quantity="one">%1$d similar item</item>
+        <item quantity="other">%1$d similar items</item>
+    </plurals>
+    <plurals name="browse_visual_duplicate_caption">
+        <item quantity="one">%1$d near duplicate</item>
+        <item quantity="other">%1$d near duplicates</item>
+    </plurals>
+    <plurals name="browse_visual_scan_progress">
+        <item quantity="one">Analyzing thumbnails · %1$d checked</item>
+        <item quantity="other">Analyzing thumbnails · %1$d checked</item>
+    </plurals>
+    <plurals name="browse_visual_scan_missing">
+        <item quantity="one">%1$s · %2$d missing thumbnail</item>
+        <item quantity="other">%1$s · %2$d missing thumbnails</item>
+    </plurals>
+</resources>

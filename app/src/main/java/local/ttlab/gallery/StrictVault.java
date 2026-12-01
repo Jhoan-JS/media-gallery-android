@@ -85,7 +85,7 @@ final class StrictVault {
             if (wait > 0) {
                 if (!Arrays.equals(stored,throttle.bytes()))
                     Vault.atomic(file,ChunkCipher.encrypt(master,"vault-phrase-attempts-v1",throttle.bytes()));
-                throw new SecurityException("Espera " + ((wait+999)/1000) + " segundos para volver a intentar.");
+                throw new PinAttempts.Throttled(wait);
             }
             byte[] unlocked;
             try { unlocked = readKey(master, PROTECTED, phrase); }

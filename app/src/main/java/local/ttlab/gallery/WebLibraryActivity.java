@@ -30,8 +30,8 @@ import java.util.List;
 
 public final class WebLibraryActivity extends SecureActivity {
     private static final int SETUP = 601, VIEWER = 602;
-    private static final String[] TILE_SIZES = {"Grandes", "Medianas", "Compactas"};
-    private static final String[] COLLECTIONS = {"Biblioteca", "Favoritos", "Ver después", "Continuar", "Historial"};
+    private static final int[] COLLECTIONS = {R.string.browse_library, R.string.browse_favorites,
+            R.string.browse_watch_later, R.string.browse_continue, R.string.browse_history};
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable delayedSearch = () -> submit(false);
     private final Runnable loadFollowingPage = this::loadNearEnd;
@@ -69,14 +69,14 @@ public final class WebLibraryActivity extends SecureActivity {
         type = preference("web-filter-type", 2);
         shape = preference("web-filter-shape", 3);
         watched = preference("web-filter-watched", 2);
-        tileSize = preference("web-tile-size", TILE_SIZES.length - 1);
+        tileSize = preference("web-tile-size", getResources().getStringArray(R.array.browse_tile_sizes).length - 1);
         fitThumbnails = state.preferences.getBoolean("web-fit-thumbnails", false);
         UiSource.remember(this, state.key);
         pendingSection = saved == null ? GalleryWorkspace.destination(getIntent())
                 : saved.getString(GalleryWorkspace.SECTION, GalleryWorkspace.LIBRARY);
 
         LinearLayout page = GalleryWorkspace.page(this);
-        LinearLayout header = GalleryWorkspace.toolbar(this, "Biblioteca", () -> navigate(GalleryWorkspace.LIBRARY), this::showSettings);
+        LinearLayout header = GalleryWorkspace.toolbar(this, getString(R.string.browse_library), () -> navigate(GalleryWorkspace.LIBRARY), this::showSettings);
         heading = header.findViewWithTag(GalleryWorkspace.TITLE);
         page.addView(header);
 
@@ -89,16 +89,16 @@ public final class WebLibraryActivity extends SecureActivity {
         searchBar.setGravity(Gravity.CENTER_VERTICAL);
         searchBar.setBackground(GalleryUi.background(getColor(R.color.gallery_surface_container), dp(20)));
         tools.addView(searchBar, new LinearLayout.LayoutParams(0, -2, 1));
-        filters = GalleryUi.icon(this, R.drawable.ic_gallery_filter, "Filtros");
-        filters.setTooltipText("Filtros");
+        filters = GalleryUi.icon(this, R.drawable.ic_gallery_filter, getString(R.string.browse_filters));
+        filters.setTooltipText(getString(R.string.browse_filters));
         filters.setOnClickListener(view -> showFilters());
         LinearLayout.LayoutParams filterSize = (LinearLayout.LayoutParams) filters.getLayoutParams();
         filterSize.setMarginStart(dp(8));
         tools.addView(filters, filterSize);
-        search = GalleryUi.icon(this, R.drawable.ic_gallery_search, "Buscar etiquetas");
+        search = GalleryUi.icon(this, R.drawable.ic_gallery_search, getString(R.string.browse_search_tags_action));
         search.setOnClickListener(view -> submit(true));
         searchBar.addView(search);
-        terms = tagField("Buscar por etiquetas");
+        terms = tagField(getString(R.string.browse_search_tags));
         terms.setBackground(null);
         terms.setText(query);
         terms.setOnEditorActionListener((view, action, event) -> {
@@ -116,7 +116,7 @@ public final class WebLibraryActivity extends SecureActivity {
             @Override public void afterTextChanged(Editable s) {}
         });
         searchBar.addView(terms, new LinearLayout.LayoutParams(0, dp(52), 1));
-        clear = GalleryUi.icon(this, R.drawable.ic_gallery_close, "Borrar búsqueda");
+        clear = GalleryUi.icon(this, R.drawable.ic_gallery_close, getString(R.string.browse_clear_search));
         clear.setVisibility(terms.length() == 0 ? View.GONE : View.VISIBLE);
         clear.setOnClickListener(view -> {
             setTerms("");
@@ -126,14 +126,14 @@ public final class WebLibraryActivity extends SecureActivity {
 
         LinearLayout context = row(page);
         context.addView(new View(this), new LinearLayout.LayoutParams(0, dp(42), 1));
-        savedSearches = GalleryUi.icon(this, R.drawable.ic_gallery_star, "Búsquedas guardadas");
-        savedSearches.setTooltipText("Búsquedas guardadas");
+        savedSearches = GalleryUi.icon(this, R.drawable.ic_gallery_star, getString(R.string.browse_saved_searches));
+        savedSearches.setTooltipText(getString(R.string.browse_saved_searches));
         savedSearches.setOnClickListener(view -> showSavedSearches());
         context.addView(savedSearches);
-        ImageButton options = GalleryUi.icon(this, R.drawable.ic_gallery_more, "Opciones de biblioteca");
+        ImageButton options = GalleryUi.icon(this, R.drawable.ic_gallery_more, getString(R.string.browse_web_options));
         options.setOnClickListener(view -> options());
         context.addView(options);
-        home = GalleryUi.button(this, "Inicio", false);
+        home = GalleryUi.button(this, getString(R.string.browse_home), false);
         home.setOnClickListener(view -> {
             if (workspace.is(GalleryWorkspace.SAVED)) navigate(GalleryWorkspace.LIBRARY);
             else {
@@ -154,7 +154,7 @@ public final class WebLibraryActivity extends SecureActivity {
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setVisibility(View.GONE);
         page.addView(status);
-        connect = GalleryUi.button(this, "Conectar " + SourceId.label(state.key), true);
+        connect = GalleryUi.button(this, getString(R.string.browse_web_connect, UiSource.label(this, state.key)), true);
         connect.setOnClickListener(view -> setup());
         row(page).addView(connect, new LinearLayout.LayoutParams(-1, dp(48)));
 
@@ -179,7 +179,7 @@ public final class WebLibraryActivity extends SecureActivity {
         });
         LinearLayout footer = row(page);
         footer.setPadding(dp(16), dp(4), dp(16), dp(8));
-        retry = GalleryUi.button(this, "Reintentar", false);
+        retry = GalleryUi.button(this, getString(R.string.browse_retry), false);
         retry.setOnClickListener(view -> {
             sparsePages = 0;
             fetch(retryFirst);
@@ -242,24 +242,24 @@ public final class WebLibraryActivity extends SecureActivity {
     }
 
     private void options() {
-        GalleryUi.menu(this, "Opciones de biblioteca", new String[]{"Actualizar publicaciones", "Ajustes"},
+        GalleryUi.menu(this, getString(R.string.browse_web_options), new String[]{getString(R.string.browse_web_refresh_posts), getString(R.string.browse_settings)},
                 selected -> { if (selected == 0) submit(true); else showSettings(); });
     }
 
     private void showSettings() {
         GallerySettings.show(this, () -> navigate(GalleryWorkspace.SOURCES), rows -> {
-            GalleryWorkspace.link(this, rows, "Tamaño de miniaturas", "Grandes, medianas o compactas", this::chooseTileSize);
-            GalleryWorkspace.link(this, rows, "Encuadre de miniaturas", "Imagen completa o llenar la casilla", this::chooseThumbnailFit);
-            if (gelbooru) GalleryWorkspace.link(this, rows, "Etiquetas de inicio", "Personalizar la biblioteca reciente", this::showHomeTags);
-        }, () -> new SecureDialogs.Builder(this).setTitle("Protección local")
-                .setMessage(gelbooru ? "La búsqueda y los medios de esta sesión se quedan en memoria. Las búsquedas que guardas se cifran en el dispositivo."
-                        : "El catálogo y las miniaturas se guardan cifrados. El conector hace las peticiones a la fuente.")
-                .setPositiveButton("Entendido", null).show());
+            GalleryWorkspace.link(this, rows, getString(R.string.browse_thumbnail_size), getString(R.string.browse_thumbnail_sizes_description), this::chooseTileSize);
+            GalleryWorkspace.link(this, rows, getString(R.string.browse_thumbnail_framing), getString(R.string.browse_thumbnail_framing_description), this::chooseThumbnailFit);
+            if (gelbooru) GalleryWorkspace.link(this, rows, getString(R.string.browse_web_home_tags), getString(R.string.browse_web_home_tags_description), this::showHomeTags);
+        }, () -> new SecureDialogs.Builder(this).setTitle(getString(R.string.browse_local_protection))
+                .setMessage(gelbooru ? getString(R.string.browse_web_privacy_session)
+                        : getString(R.string.browse_web_privacy_cached))
+                .setPositiveButton(getString(R.string.browse_got_it), null).show());
     }
 
     private void chooseThumbnailFit() {
-        android.app.AlertDialog dialog = new SecureDialogs.Builder(this).setTitle("Encuadre de miniaturas")
-                .setSingleChoiceItems(new String[]{"Llenar la casilla", "Ver imagen completa"},
+        android.app.AlertDialog dialog = new SecureDialogs.Builder(this).setTitle(getString(R.string.browse_thumbnail_framing))
+                .setSingleChoiceItems(new String[]{getString(R.string.browse_fill_tile), getString(R.string.browse_full_image)},
                         fitThumbnails ? 1 : 0, (picker, selected) -> {
                             picker.dismiss();
                             if (!ready() || fitThumbnails == (selected == 1)) return;
@@ -270,20 +270,20 @@ public final class WebLibraryActivity extends SecureActivity {
                             int top = grid.getChildCount() == 0 ? 0 : grid.getChildAt(0).getTop();
                             adapter.setFitThumbnails(fitThumbnails);
                             if (grid.getChildCount() > 0) restoreGrid(first, top);
-                        }).setNegativeButton("Cerrar", null).create();
+                        }).setNegativeButton(getString(R.string.browse_close), null).create();
         trackPrivateDialog(dialog);
         dialog.show();
     }
 
     private void chooseTileSize() {
-        android.app.AlertDialog dialog = new SecureDialogs.Builder(this).setTitle("Tamaño de miniaturas")
-                .setSingleChoiceItems(TILE_SIZES, tileSize, (picker, selected) -> {
+        android.app.AlertDialog dialog = new SecureDialogs.Builder(this).setTitle(getString(R.string.browse_thumbnail_size))
+                .setSingleChoiceItems(R.array.browse_tile_sizes, tileSize, (picker, selected) -> {
                     picker.dismiss();
                     if (!ready() || selected == tileSize) return;
                     tileSize = selected;
                     persist();
                     resizeGrid();
-                }).setNegativeButton("Cerrar", null).create();
+                }).setNegativeButton(getString(R.string.browse_close), null).create();
         trackPrivateDialog(dialog);
         dialog.show();
     }
@@ -307,29 +307,29 @@ public final class WebLibraryActivity extends SecureActivity {
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
         fields.setPadding(dp(24), 0, dp(24), dp(12));
-        Spinner kind = MediaFilterDialog.choice(this, fields, "Tipo de archivo",
-                new String[]{"Imágenes y videos", "Solo imágenes", "Solo videos"}, type);
-        Spinner orientation = MediaFilterDialog.choice(this, fields, "Orientación",
-                new String[]{"Cualquiera", "Horizontal", "Vertical", "Cuadrada"}, shape);
-        Spinner seen = MediaFilterDialog.choice(this, fields, "Visualización",
-                new String[]{"Cualquier estado", "Videos sin ver", "Videos vistos"}, watched);
+        Spinner kind = MediaFilterDialog.choice(this, fields, getString(R.string.browse_file_type),
+                new String[]{getString(R.string.browse_images_and_videos), getString(R.string.browse_images_only), getString(R.string.browse_videos_only)}, type);
+        Spinner orientation = MediaFilterDialog.choice(this, fields, getString(R.string.browse_orientation),
+                new String[]{getString(R.string.browse_any_orientation), getString(R.string.browse_landscape), getString(R.string.browse_portrait), getString(R.string.browse_square)}, shape);
+        Spinner seen = MediaFilterDialog.choice(this, fields, getString(R.string.browse_watch_status),
+                new String[]{getString(R.string.browse_any_watch_status), getString(R.string.browse_unwatched_videos), getString(R.string.browse_watched_videos)}, watched);
         TextView error = text("", 14, getColor(R.color.gallery_error));
         error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         error.setVisibility(View.GONE);
         fields.addView(error);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(fields);
-        android.app.AlertDialog dialog = new SecureDialogs.Builder(this).setTitle("Filtros")
-                .setView(scroll).setNegativeButton("Cancelar", null)
-                .setNeutralButton("Restablecer", (d, which) -> applyFilters(0, 0, 0))
-                .setPositiveButton("Aplicar", null).create();
+        android.app.AlertDialog dialog = new SecureDialogs.Builder(this).setTitle(getString(R.string.browse_filters))
+                .setView(scroll).setNegativeButton(getString(R.string.browse_cancel), null)
+                .setNeutralButton(getString(R.string.browse_reset), (d, which) -> applyFilters(0, 0, 0))
+                .setPositiveButton(getString(R.string.browse_apply), null).create();
         trackPrivateDialog(dialog);
         dialog.show();
         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             int selected = kind.getSelectedItemPosition();
             int viewStatus = seen.getSelectedItemPosition();
             if (selected == 1 && viewStatus != 0) {
-                error.setText("Elige imágenes y videos o solo videos para filtrar por visualización.");
+                error.setText(getString(R.string.browse_filter_watch_status_requires_video));
                 error.setVisibility(View.VISIBLE);
                 scroll.fullScroll(View.FOCUS_DOWN);
                 return;
@@ -360,24 +360,24 @@ public final class WebLibraryActivity extends SecureActivity {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(24), dp(8), dp(24), 0);
-        TextView note = text("Gelbooru cargará publicaciones recientes que coincidan con todas estas etiquetas. Puedes dejar el campo vacío.", 15, getColor(R.color.gallery_muted));
+        TextView note = text(getString(R.string.browse_web_home_tags_help), 15, getColor(R.color.gallery_muted));
         body.addView(note);
-        EditText tags = tagField("Etiquetas separadas por espacios");
+        EditText tags = tagField(getString(R.string.browse_web_tags_spaces));
         tags.setText(homeTags);
         body.addView(tags, new LinearLayout.LayoutParams(-1, dp(52)));
         android.app.AlertDialog dialog = new SecureDialogs.Builder(this)
-                .setTitle("Etiquetas de inicio").setView(body).setNegativeButton("Cancelar", null)
-                .setPositiveButton("Guardar", null).create();
+                .setTitle(getString(R.string.browse_web_home_tags)).setView(body).setNegativeButton(getString(R.string.browse_cancel), null)
+                .setPositiveButton(getString(R.string.browse_save), null).create();
         trackPrivateDialog(dialog);
         dialog.show();
         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String value = WebTags.normalized(tags.getText().toString());
             if (!WebTags.valid(value)) {
-                tags.setError("Usa hasta ocho etiquetas separadas por espacios.");
+                tags.setError(getString(R.string.browse_web_up_to_eight_tags));
                 return;
             }
             try { state.preferences.edit().putString("web-home-tags", value).apply(); }
-            catch (RuntimeException unavailable) { tags.setError("No se pudieron guardar los ajustes."); return; }
+            catch (RuntimeException unavailable) { tags.setError(getString(R.string.browse_settings_save_failed)); return; }
             homeTags = value;
             dialog.dismiss();
             setTerms("");
@@ -395,11 +395,11 @@ public final class WebLibraryActivity extends SecureActivity {
                         () -> navigate(GalleryWorkspace.LIBRARY), this::setup, this::showSettings));
                 return;
             case GalleryWorkspace.SAVED:
-                workspace.show(destination, GalleryWorkspace.directory(this, "Guardado", SourceId.label(state.key), rows -> {
-                    GalleryWorkspace.link(this, rows, "Búsquedas guardadas", "Combinaciones de etiquetas de esta fuente", this::showSavedSearches);
+                workspace.show(destination, GalleryWorkspace.directory(this, getString(R.string.browse_saved), UiSource.label(this, state.key), rows -> {
+                    GalleryWorkspace.link(this, rows, getString(R.string.browse_saved_searches), getString(R.string.browse_web_saved_searches_description), this::showSavedSearches);
                     for (int i = 1; i < COLLECTIONS.length; i++) {
                         final int selection = i;
-                        GalleryWorkspace.link(this, rows, COLLECTIONS[i], gelbooru ? "Disponible en esta sesión" : "", () -> {
+                        GalleryWorkspace.link(this, rows, getString(COLLECTIONS[i]), gelbooru ? getString(R.string.browse_web_session_only) : "", () -> {
                             if (!enabled) return;
                             collection = selection;
                             workspace.show(GalleryWorkspace.SAVED, null);
@@ -409,12 +409,12 @@ public final class WebLibraryActivity extends SecureActivity {
                 }, this::showSettings));
                 return;
             case GalleryWorkspace.DOWNLOADS:
-                workspace.show(destination, GalleryWorkspace.directory(this, "Descargas", SourceId.label(state.key), rows -> {
-                    TextView info = text("La fuente web está disponible en el visor. Las descargas sin conexión se gestionan por biblioteca.", 16,
+                workspace.show(destination, GalleryWorkspace.directory(this, getString(R.string.browse_downloads), UiSource.label(this, state.key), rows -> {
+                    TextView info = text(getString(R.string.browse_web_downloads_description), 16,
                             getColor(R.color.gallery_muted));
                     info.setPadding(dp(12), dp(10), dp(12), dp(16));
                     rows.addView(info);
-                    GalleryWorkspace.link(this, rows, "Abrir fuentes", "Elegir una biblioteca con descargas",
+                    GalleryWorkspace.link(this, rows, getString(R.string.browse_open_sources), getString(R.string.browse_web_choose_download_library),
                             () -> navigate(GalleryWorkspace.SOURCES));
                 }, this::showSettings));
                 return;
@@ -506,10 +506,10 @@ public final class WebLibraryActivity extends SecureActivity {
         State existing = live;
         boolean recheck = refreshEndpoint;
         checking = true;
-        if (gelbooru && (existing == null || existing.database.isShutdown())) notice("Abriendo Gelbooru…");
+        if (gelbooru && (existing == null || existing.database.isShutdown())) notice(getString(R.string.browse_web_opening_gelbooru));
         paintControls();
         state.database.execute(() -> {
-            String setupMessage = "Conecta " + SourceId.label(state.key) + " para ver sus publicaciones.";
+            String setupMessage = getString(R.string.browse_web_connect_prompt, UiSource.label(this, state.key));
             boolean connected = false;
             State opened = existing != null && !existing.database.isShutdown() ? existing : null;
             try {
@@ -554,9 +554,9 @@ public final class WebLibraryActivity extends SecureActivity {
         });
     }
 
-    private static String connectorMessage(Exception unavailable) {
-        if (unavailable instanceof SecurityException) return "Instala Conector de fuentes con la misma firma en este perfil.";
-        return WebSource.message(unavailable);
+    private String connectorMessage(Exception unavailable) {
+        if (unavailable instanceof SecurityException) return getString(R.string.browse_web_error_connector);
+        return WebSource.message(this, unavailable);
     }
 
     private void setup() {
@@ -568,8 +568,8 @@ public final class WebLibraryActivity extends SecureActivity {
         } catch (Exception unavailable) {
             String message = connectorMessage(unavailable);
             if (workspace.showingOverlay()) {
-                new SecureDialogs.Builder(this).setTitle("Configurar conexión").setMessage(message)
-                        .setPositiveButton("Entendido", null).show();
+                new SecureDialogs.Builder(this).setTitle(getString(R.string.browse_configure_connection)).setMessage(message)
+                        .setPositiveButton(getString(R.string.browse_got_it), null).show();
             } else notice(message);
         }
     }
@@ -584,7 +584,7 @@ public final class WebLibraryActivity extends SecureActivity {
         if (!ready() || !enabled) return;
         String value = WebTags.normalized(terms.getText().toString());
         if (!WebTags.valid(value)) {
-            notice("Usa de una a ocho etiquetas separadas por espacios.");
+            notice(getString(R.string.browse_web_search_tag_limit));
             return;
         }
         if (!committed && value.equals(query) && collection == 0) return;
@@ -645,7 +645,7 @@ public final class WebLibraryActivity extends SecureActivity {
         request = signal;
         String key = queryKey();
         int page = first ? 0 : nextPage;
-        if (adapter == null || adapter.getCount() == 0) notice(query.isEmpty() && first ? "Cargando recientes…" : "Buscando publicaciones…");
+        if (adapter == null || adapter.getCount() == 0) notice(query.isEmpty() && first ? getString(R.string.browse_web_loading_recent) : getString(R.string.browse_web_searching_posts));
         else notice("");
         paintControls();
         origin.database.execute(() -> {
@@ -653,7 +653,7 @@ public final class WebLibraryActivity extends SecureActivity {
             try {
                 WebCatalogue.fetchPage(origin, key, page, signal);
             } catch (Exception failure) {
-                problem = WebSource.message(failure);
+                problem = WebSource.message(this, failure);
             }
             String message = problem;
             runOnUiThread(() -> {
@@ -718,10 +718,10 @@ public final class WebLibraryActivity extends SecureActivity {
                     rendering = false;
                     if (filter.webQuery != null && !pageError.isEmpty()) notice(pageError);
                     else if (count > 0) notice("");
-                    else if (!gelbooru && query.isEmpty() && collection == 0) notice("Busca por etiquetas para explorar.");
-                    else if (next >= 0 && sparsePages < WebCatalogue.PAGE_SCAN_LIMIT) notice("Buscando publicaciones…");
-                    else if (next > 0) notice("Aún no hay coincidencias en las páginas revisadas.");
-                    else notice("No hay publicaciones en esta vista.");
+                    else if (!gelbooru && query.isEmpty() && collection == 0) notice(getString(R.string.browse_web_search_prompt));
+                    else if (next >= 0 && sparsePages < WebCatalogue.PAGE_SCAN_LIMIT) notice(getString(R.string.browse_web_searching_posts));
+                    else if (next > 0) notice(getString(R.string.browse_web_no_matches_in_pages));
+                    else notice(getString(R.string.browse_web_empty_view));
                     paintControls();
                     queueNearbyLoad();
                 });
@@ -729,7 +729,7 @@ public final class WebLibraryActivity extends SecureActivity {
                 runOnUiThread(() -> {
                     if (!ready() || generation != revision) return;
                     rendering = false;
-                    pageError = WebSource.message(failure);
+                    pageError = WebSource.message(this, failure);
                     retryFirst = nextPage <= 0;
                     notice(pageError);
                     paintControls();
@@ -783,13 +783,13 @@ public final class WebLibraryActivity extends SecureActivity {
                     .putBoolean("web-fit-thumbnails", fitThumbnails);
             if (!gelbooru) edit.putString("web-query", query);
             edit.apply();
-        } catch (RuntimeException unavailable) { notice("No se pudieron guardar los ajustes."); }
+        } catch (RuntimeException unavailable) { notice(getString(R.string.browse_settings_save_failed)); }
     }
 
     private void paintControls() {
         boolean idle = request == null && !rendering;
-        heading.setText(collection > 0 ? COLLECTIONS[collection]
-                : query.isEmpty() ? gelbooru ? "Recientes" : "Biblioteca" : "Resultados");
+        heading.setText(collection > 0 ? getString(COLLECTIONS[collection])
+                : query.isEmpty() ? gelbooru ? getString(R.string.browse_recent) : getString(R.string.browse_library) : getString(R.string.browse_results));
         boolean available = enabled && !checking;
         search.setEnabled(available);
         savedSearches.setEnabled(available);
@@ -801,13 +801,13 @@ public final class WebLibraryActivity extends SecureActivity {
         filters.setEnabled(available);
         filters.setImageTintList(ColorStateList.valueOf(getColor(!available ? R.color.gallery_outline
                 : activeFilters > 0 ? R.color.gallery_primary : R.color.gallery_foreground)));
-        filters.setContentDescription(activeFilters == 0 ? "Filtros"
-                : "Filtros, " + activeFilters + (activeFilters == 1 ? " activo" : " activos"));
+        filters.setContentDescription(activeFilters == 0 ? getString(R.string.browse_filters)
+                : getResources().getQuantityString(R.plurals.browse_filter_count, activeFilters, activeFilters));
         progress.setVisibility(checking || request != null ? View.VISIBLE : View.INVISIBLE);
         boolean failed = !pageError.isEmpty();
         boolean offer = available && idle && collection == 0
                 && (failed || (nextPage > 0 && sparsePages >= WebCatalogue.PAGE_SCAN_LIMIT));
-        retry.setText(failed ? "Reintentar" : "Seguir buscando");
+        retry.setText(failed ? getString(R.string.browse_retry) : getString(R.string.browse_web_keep_searching));
         ((View) retry.getParent()).setVisibility(offer ? View.VISIBLE : View.GONE);
     }
 }

@@ -36,16 +36,16 @@ final class GalleryUi {
     }
     static void menu(SecureActivity a,String title,String[] labels,java.util.function.IntConsumer selected){
         if(a.state==null||!a.state.unlocked||!a.biometricCurrent(a.unlockEpoch()))return;
-        android.app.AlertDialog dialog=new SecureDialogs.Builder(a).setTitle(title).setItems(labels,(d,n)->selected.accept(n)).setNegativeButton("Cerrar",null).create();
+        android.app.AlertDialog dialog=new SecureDialogs.Builder(a).setTitle(title).setItems(labels,(d,n)->selected.accept(n)).setNegativeButton(a.getString(R.string.lib_close),null).create();
         a.trackPrivateDialog(dialog);dialog.show();dialog.getWindow().setGravity(Gravity.BOTTOM);dialog.getWindow().setLayout(-1,-2);
     }
     static View navigation(Activity a,String selected,boolean rail,Consumer<String> select){
         LinearLayout nav=new LinearLayout(a);nav.setOrientation(rail?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);nav.setGravity(rail?Gravity.TOP:Gravity.CENTER);nav.setBackgroundColor(a.getColor(R.color.gallery_surface_container));nav.setPadding(dp(a,4),dp(a,5),dp(a,4),dp(a,6));
         String[] ids={GalleryWorkspace.LIBRARY,GalleryWorkspace.SAVED,GalleryWorkspace.DOWNLOADS,GalleryWorkspace.SOURCES};
-        String[] labels={"Biblioteca","Guardado","Descargas","Fuentes"};
+        String[] labels={a.getString(R.string.lib_library),a.getString(R.string.lib_saved),a.getString(R.string.lib_downloads),a.getString(R.string.lib_sources)};
         int[] icons={R.drawable.ic_gallery_library,R.drawable.ic_gallery_star,R.drawable.ic_gallery_download,R.drawable.ic_gallery_channels};
         for(int i=0;i<ids.length;i++){
-            String id=ids[i];boolean active=selected.equals(id);LinearLayout item=new LinearLayout(a);item.setOrientation(LinearLayout.VERTICAL);item.setGravity(Gravity.CENTER);item.setContentDescription(labels[i]+(active?", seleccionado":""));item.setSelected(active);item.setClickable(true);item.setFocusable(true);
+            String id=ids[i];boolean active=selected.equals(id);LinearLayout item=new LinearLayout(a);item.setOrientation(LinearLayout.VERTICAL);item.setGravity(Gravity.CENTER);item.setContentDescription(active ? a.getString(R.string.lib_nav_selection, labels[i]) : labels[i]);item.setSelected(active);item.setClickable(true);item.setFocusable(true);
             item.setBackground(new RippleDrawable(ColorStateList.valueOf(a.getColor(R.color.gallery_ripple)),null,background(0xffffffff,dp(a,12))));
             ImageView image=new ImageView(a);image.setImageResource(icons[i]);image.setImageTintList(ColorStateList.valueOf(a.getColor(active?R.color.gallery_primary:R.color.gallery_muted)));image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);image.setPadding(dp(a,12),dp(a,3),dp(a,12),dp(a,3));
             if(active)image.setBackground(background(a.getColor(R.color.gallery_primary_container),dp(a,16)));item.addView(image,new LinearLayout.LayoutParams(dp(a,56),dp(a,30)));

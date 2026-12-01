@@ -23,7 +23,6 @@ final class StrictBiometric {
     private static final String ALIAS = "tato-gallery-strict-biometric-v1";
     private static final int BINDING = 32, NONCE = 12, SEALED_KEY = 48;
     private static final int RECORD = BINDING + NONCE + SEALED_KEY;
-    private static final String CHANGED = "La biometría cambió. Introduce tu frase y vuelve a activar la huella.";
 
     private static File file(Context context) {
         return new File(context.getNoBackupFilesDir(),"vault-biometric-v1");
@@ -38,19 +37,19 @@ final class StrictBiometric {
         if (!GalleryWorkspace.usable(activity) || !StrictVault.protectedMode()) return;
         boolean active = enabled(activity);
         boolean available = BiometricUnlock.availability(activity) == BiometricManager.BIOMETRIC_SUCCESS;
-        AlertDialog.Builder dialog = new SecureDialogs.Builder(activity).setTitle("Huella en modo estricto")
-                .setMessage(active ? "Puedes abrir la bóveda con la huella o con tu frase. Si registras una huella nueva en Android, tendrás que activar esta opción otra vez con tu frase."
-                        : available ? "Activa la biometría fuerte de Android para abrir la bóveda. Confirma tu frase y luego tu huella."
-                        : "Configura una huella o biometría fuerte en Android. Tu frase sigue disponible.")
-                .setNegativeButton("Cerrar",null);
-        if (active) dialog.setPositiveButton("Desactivar",(d,w) -> {
+        AlertDialog.Builder dialog = new SecureDialogs.Builder(activity).setTitle(activity.getString(R.string.vault_strict_biometric_title))
+                .setMessage(active ? activity.getString(R.string.vault_strict_biometric_enabled_help)
+                        : available ? activity.getString(R.string.vault_strict_biometric_enable_help)
+                        : activity.getString(R.string.vault_strict_biometric_settings_required))
+                .setNegativeButton(activity.getString(R.string.vault_close),null);
+        if (active) dialog.setPositiveButton(activity.getString(R.string.vault_disable),(d,w) -> {
             if (!GalleryWorkspace.usable(activity)) return;
-            try { disable(activity); message(activity,"Huella desactivada"); }
-            catch (Exception error) { message(activity,"No se pudo desactivar la huella."); }
+            try { disable(activity); message(activity,activity.getString(R.string.vault_strict_biometric_disabled)); }
+            catch (Exception error) { message(activity,activity.getString(R.string.vault_strict_biometric_disable_failed)); }
         });
-        if (available) dialog.setNeutralButton(active?"Volver a activar":"Activar huella",(d,w) ->
-                StrictUnlock.confirmPhrase(activity,"Confirma la frase de la bóveda",
-                        "Después de confirmar la frase, Android te pedirá la huella.",() -> enroll(activity)));
+        if (available) dialog.setNeutralButton(active?activity.getString(R.string.vault_fingerprint_reenable):activity.getString(R.string.vault_fingerprint_enable),(d,w) ->
+                StrictUnlock.confirmPhrase(activity,activity.getString(R.string.vault_strict_phrase_confirm),
+                        activity.getString(R.string.vault_strict_biometric_prompt_after_phrase),() -> enroll(activity)));
         activity.trackPrivateDialog(dialog.show());
     }
 
@@ -63,7 +62,7 @@ final class StrictBiometric {
             disable(activity);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE,BiometricUnlock.createKey(ALIAS));
-            BiometricUnlock.prompt(activity,current,cipher,"Activar huella para la bóveda","Cancelar","tu frase",authorized -> {
+            BiometricUnlock.prompt(activity,current,cipher,activity.getString(R.string.vault_strict_biometric_enable),activity.getString(R.string.vault_cancel),activity.getString(R.string.vault_credential_phrase),authorized -> {
                 byte[] encrypted = StrictVault.sealBiometric(authorized,binding);
                 byte[] iv = authorized.getIV();
                 if (iv.length != NONCE || encrypted.length != SEALED_KEY) throw new GeneralSecurityException("Registro biométrico inválido");
@@ -73,9 +72,9 @@ final class StrictBiometric {
                 File target = file(activity);
                 Vault.atomic(target,value);
                 GalleryBackup.syncDirectory(target.getParentFile());
-                message(activity,"Huella activada para la bóveda");
+                message(activity,activity.getString(R.string.vault_strict_biometric_enabled));
             },reason -> message(activity,reason));
-        } catch (Exception failure) { message(activity,"No se pudo activar la huella. La frase sigue disponible."); }
+        } catch (Exception failure) { message(activity,activity.getString(R.string.vault_strict_biometric_enable_failed)); }
     }
 
     static void unlock(SecureActivity activity,long epoch,Consumer<byte[]> success,Consumer<String> fallback) {
@@ -88,7 +87,7 @@ final class StrictBiometric {
             if (key == null) throw new KeyPermanentlyInvalidatedException();
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE,key,new GCMParameterSpec(128,value,BINDING,NONCE));
-            BiometricUnlock.prompt(activity,current,cipher,"Abrir bóveda con huella","Usar frase","tu frase",authorized -> {
+            BiometricUnlock.prompt(activity,current,cipher,activity.getString(R.string.vault_strict_biometric_open),activity.getString(R.string.vault_strict_phrase_use),activity.getString(R.string.vault_credential_phrase),authorized -> {
                 try {
                     if (!MessageDigest.isEqual(binding,StrictVault.biometricBinding()))
                         throw new GeneralSecurityException("La bóveda cambió");
@@ -97,14 +96,14 @@ final class StrictBiometric {
                 } catch (Exception invalid) {
                     if (!invalidated(invalid)) throw invalid;
                     revokeStale(activity);
-                    fallback.accept(CHANGED);
+                    fallback.accept(activity.getString(R.string.vault_strict_biometric_changed));
                 }
             },fallback);
         } catch (Exception unavailable) {
             if (invalidated(unavailable)) {
                 revokeStale(activity);
-                fallback.accept(CHANGED);
-            } else fallback.accept("No se pudo abrir la huella. Introduce tu frase.");
+                fallback.accept(activity.getString(R.string.vault_strict_biometric_changed));
+            } else fallback.accept(activity.getString(R.string.vault_strict_biometric_open_failed));
         }
     }
 

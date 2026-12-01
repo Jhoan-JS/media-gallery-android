@@ -17,12 +17,12 @@ abstract class SecureActivity extends Activity {
         super.onCreate(b);getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);getWindow().setHideOverlayWindows(true);
         getWindow().getDecorView().setOnApplyWindowInsetsListener((view,insets)->{android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars());view.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;});
         if(StrictVault.locked()){super.setContentView(StrictUnlock.screen(this));return;}
-        try{String key=b!=null?b.getString("source",UiSource.key(this)):getIntent().getStringExtra("source");state=State.resolve(this,key==null?UiSource.key(this):key,getIntent().getStringExtra("web-live"));getIntent().putExtra("source",state.key);}catch(Exception error){if(getIntent().hasExtra("web-live")){finish();return;}TextView message=new TextView(this);message.setText("No se pudo abrir el almacén cifrado. Libera espacio y reinicia la aplicación. No borres sus datos si tienes descargas que quieras conservar.");super.setContentView(message);}
+        try{String key=b!=null?b.getString("source",UiSource.key(this)):getIntent().getStringExtra("source");state=State.resolve(this,key==null?UiSource.key(this):key,getIntent().getStringExtra("web-live"));getIntent().putExtra("source",state.key);}catch(Exception error){if(getIntent().hasExtra("web-live")){finish();return;}TextView message=new TextView(this);message.setText(getString(R.string.vault_storage_error));super.setContentView(message);}
     }
     void content(View view){frame=new FrameLayout(this);frame.addView(view);super.setContentView(frame);}
     @Override protected void onResume(){super.onResume();resumed=true;if(state==null||frame==null)return;
         updateWorkspaceBack();
-        if(!Profiles.active(this)){state.unlocked=false;cover();StrictVault.lock();new SecureDialogs.Builder(this).setTitle("Perfil no autorizado").setMessage("Abre la galería en el usuario Android que está activo.").setCancelable(false).setPositiveButton("Cerrar",(d,w)->finish()).show();return;}
+        if(!Profiles.active(this)){state.unlocked=false;cover();StrictVault.lock();new SecureDialogs.Builder(this).setTitle(getString(R.string.vault_profile_unauthorized)).setMessage(getString(R.string.vault_profile_active_required)).setCancelable(false).setPositiveButton(getString(R.string.vault_close),(d,w)->finish()).show();return;}
         try{if(this instanceof RecoveryActivity&&state.securityVault.secret("pin")==null&&state.library.count(0,"",0,false)==0)return;}catch(Exception unavailable){cover();return;}
         if(!state.unlocked)lock();else uncover();
     }
@@ -37,13 +37,13 @@ abstract class SecureActivity extends Activity {
         try{
             final byte[] stored=state.securityVault.secret("pin");boolean create=stored==null;
             LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);fields.setPadding(dp(24),dp(8),dp(24),0);
-            EditText pin=new EditText(this);pin.setHint(create?"Nuevo PIN (6 o más dígitos)":"PIN");pin.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);pin.setSaveEnabled(false);pin.setFilterTouchesWhenObscured(true);pin.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);pin.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);fields.addView(pin);
-            EditText confirm=new EditText(this);if(create){confirm.setHint("Repite el PIN");confirm.setInputType(pin.getInputType());confirm.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);fields.addView(confirm);}
+            EditText pin=new EditText(this);pin.setHint(create?getString(R.string.vault_pin_new):getString(R.string.vault_pin));pin.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);pin.setSaveEnabled(false);pin.setFilterTouchesWhenObscured(true);pin.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);pin.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);fields.addView(pin);
+            EditText confirm=new EditText(this);if(create){confirm.setHint(getString(R.string.vault_pin_repeat));confirm.setInputType(pin.getInputType());confirm.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);fields.addView(confirm);}
             TextView error=new TextView(this);error.setTextColor(0xffffb4ab);fields.addView(error);
-            AlertDialog.Builder pinBuilder=new SecureDialogs.Builder(this).setTitle(create?"Protege tu biblioteca":"Biblioteca bloqueada").setMessage(create?"Crea un PIN o restaura tu respaldo cifrado para conservar el anterior.":"Los archivos permanecen cifrados en este dispositivo.").setView(fields).setCancelable(false).setNegativeButton("Salir",(d,w)->finish()).setPositiveButton(create?"Crear PIN":"Desbloquear",null);
+            AlertDialog.Builder pinBuilder=new SecureDialogs.Builder(this).setTitle(create?getString(R.string.vault_pin_protect_library):getString(R.string.vault_pin_library_locked)).setMessage(create?getString(R.string.vault_pin_setup):getString(R.string.vault_pin_encrypted)).setView(fields).setCancelable(false).setNegativeButton(getString(R.string.vault_exit),(d,w)->finish()).setPositiveButton(create?getString(R.string.vault_pin_create):getString(R.string.vault_unlock),null);
             final boolean biometric=!create&&BiometricUnlock.enabled(state);
-            if(create)pinBuilder.setNeutralButton("Restaurar respaldo",(d,w)->startActivity(sourceIntent(RecoveryActivity.class)));
-            else if(biometric)pinBuilder.setNeutralButton("Usar huella",null);
+            if(create)pinBuilder.setNeutralButton(getString(R.string.vault_backup_restore),(d,w)->startActivity(sourceIntent(RecoveryActivity.class)));
+            else if(biometric)pinBuilder.setNeutralButton(getString(R.string.vault_fingerprint_use),null);
             final AlertDialog dialog=pinBuilder.create();dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);final long dialogEpoch=pinEpoch;pinDialog=dialog;
             dialog.setOnShowListener(d->{
                 if(!currentPinDialog(dialog,dialogEpoch))return;
@@ -51,23 +51,23 @@ abstract class SecureActivity extends Activity {
                 if(biometric){Button fingerprint=dialog.getButton(AlertDialog.BUTTON_NEUTRAL);if(fingerprint!=null)fingerprint.setOnClickListener(v->{if(currentPinDialog(dialog,dialogEpoch))tryBiometric(error);});}
                 submit.setOnClickListener(v->{
                 if(!currentPinDialog(dialog,dialogEpoch))return;
-                if(state.maintenance){error.setText("La restauración está lista. Cierra y vuelve a abrir la aplicación.");return;}
-                String value=pin.getText().toString();if(!value.matches("[0-9]{6,32}")||(create&&!value.equals(confirm.getText().toString()))){error.setText(create?"Usa al menos 6 dígitos e introduce el mismo PIN.":"Introduce tu PIN de al menos 6 dígitos.");return;}final char[] entered=value.toCharArray();pin.setText("");
+                if(state.maintenance){error.setText(getString(R.string.vault_backup_restore_restart));return;}
+                String value=pin.getText().toString();if(!value.matches("[0-9]{6,32}")||(create&&!value.equals(confirm.getText().toString()))){error.setText(create?getString(R.string.vault_pin_match):getString(R.string.vault_pin_too_short));return;}final char[] entered=value.toCharArray();pin.setText("");
                 submit.setEnabled(false);final long attempt=dialogEpoch;
                 state.database.execute(()->{
                     try{if(state.maintenance)throw new IllegalStateException("Restauración pendiente");boolean valid=create||PinAttempts.verify(state.securityVault,entered,stored);if(create)state.securityVault.secret("pin",PinHash.create(entered));
                         runOnUiThread(()->{if(currentPinDialog(dialog,attempt))finishPinAttempt(attempt,valid,pin,error);});
-                    }catch(Exception failure){runOnUiThread(()->{if(!currentPinDialog(dialog,attempt))return;error.setText(failure instanceof SecurityException?failure.getMessage():"No se pudo desbloquear. Reintenta.");submit.setEnabled(true);});}finally{java.util.Arrays.fill(entered,'\0');}
+                    }catch(Exception failure){runOnUiThread(()->{if(!currentPinDialog(dialog,attempt))return;error.setText(failure instanceof PinAttempts.Throttled?((PinAttempts.Throttled)failure).text(this):getString(R.string.vault_pin_unlock_error));submit.setEnabled(true);});}finally{java.util.Arrays.fill(entered,'\0');}
                 });
             });});dialog.show();
             if(biometric&&!biometricOffered&&BiometricUnlock.availability(this)==android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS)tryBiometric(error);
-        }catch(Exception failure){new SecureDialogs.Builder(this).setMessage("No se pudo acceder a la clave de bloqueo.").setPositiveButton("Cerrar",(d,w)->finish()).show();}
+        }catch(Exception failure){new SecureDialogs.Builder(this).setMessage(getString(R.string.vault_pin_key_unavailable)).setPositiveButton(getString(R.string.vault_close),(d,w)->finish()).show();}
     }
     void finishPinAttempt(long attempt,boolean valid,EditText pin,TextView error){
         if(isFinishing()||isDestroyed())return;
         final AlertDialog dialog=pinDialog;if(!currentPinDialog(dialog,attempt))return;
         if(valid)finishUnlock();
-        else{error.setText("PIN incorrecto. Vuelve a intentarlo.");pin.setText("");final Button submit=dialog.getButton(AlertDialog.BUTTON_POSITIVE);new android.os.Handler(getMainLooper()).postDelayed(()->{if(currentPinDialog(dialog,attempt)&&submit!=null)submit.setEnabled(true);},1500);}
+        else{error.setText(getString(R.string.vault_pin_incorrect));pin.setText("");final Button submit=dialog.getButton(AlertDialog.BUTTON_POSITIVE);new android.os.Handler(getMainLooper()).postDelayed(()->{if(currentPinDialog(dialog,attempt)&&submit!=null)submit.setEnabled(true);},1500);}
     }
     private boolean currentPinDialog(AlertDialog dialog,long epoch){return dialog!=null&&pinDialog==dialog&&dialog.isShowing()&&biometricCurrent(epoch);}
     private void tryBiometric(TextView error){

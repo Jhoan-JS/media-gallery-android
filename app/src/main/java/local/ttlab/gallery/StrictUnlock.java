@@ -14,13 +14,13 @@ final class StrictUnlock {
     static void settings(SecureActivity activity) {
         if (!GalleryWorkspace.usable(activity) || State.maintenance) return;
         if (StrictVault.protectedMode()) {
-            new SecureDialogs.Builder(activity).setTitle("Desactivar modo estricto")
-                    .setMessage("La Galería volverá al PIN y podrá trabajar en segundo plano.")
-                    .setNegativeButton("Conservar",null)
-                    .setPositiveButton("Desactivar",(dialog, which) -> confirmPhrase(activity,
-                            "Confirma la frase de la bóveda","La frase autoriza volver al modo normal.",() -> {
+            new SecureDialogs.Builder(activity).setTitle(activity.getString(R.string.vault_strict_disable))
+                    .setMessage(activity.getString(R.string.vault_strict_disable_help))
+                    .setNegativeButton(activity.getString(R.string.vault_keep),null)
+                    .setPositiveButton(activity.getString(R.string.vault_disable),(dialog, which) -> confirmPhrase(activity,
+                            activity.getString(R.string.vault_strict_phrase_confirm),activity.getString(R.string.vault_strict_disable_confirm),() -> {
                                 try { StrictBiometric.disable(activity); StrictVault.disable(); StrictVault.restart(); }
-                                catch (Exception error) { android.widget.Toast.makeText(activity,"No se pudo cambiar la protección.",android.widget.Toast.LENGTH_LONG).show(); }
+                                catch (Exception error) { android.widget.Toast.makeText(activity,activity.getString(R.string.vault_strict_change_failed),android.widget.Toast.LENGTH_LONG).show(); }
                             })).show();
             return;
         }
@@ -28,22 +28,21 @@ final class StrictUnlock {
         body.setOrientation(LinearLayout.VERTICAL);
         int pad = activity.dp(24);
         body.setPadding(pad,0,pad,0);
-        EditText phrase = field(activity,"Frase de la bóveda");
-        EditText repeat = field(activity,"Repite la frase");
+        EditText phrase = field(activity,activity.getString(R.string.vault_strict_phrase));
+        EditText repeat = field(activity,activity.getString(R.string.vault_strict_phrase_repeat));
         body.addView(phrase);
         body.addView(repeat);
         TextView status = new TextView(activity);
         body.addView(status);
-        AlertDialog dialog = new SecureDialogs.Builder(activity).setTitle("Activar modo estricto")
-                .setMessage("Usa una frase única de al menos 20 caracteres. La necesitarás al volver a la galería. " +
-                        "La primera apertura protege tus archivos guardados. La frase no se puede recuperar. Conserva un respaldo cifrado con su propia frase.")
-                .setView(body).setNegativeButton("Cancelar",null).setPositiveButton("Activar",null).create();
+        AlertDialog dialog = new SecureDialogs.Builder(activity).setTitle(activity.getString(R.string.vault_strict_enable))
+                .setMessage(activity.getString(R.string.vault_strict_enable_help))
+                .setView(body).setNegativeButton(activity.getString(R.string.vault_cancel),null).setPositiveButton(activity.getString(R.string.vault_enable),null).create();
         dialog.show();
         Button submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         submit.setOnClickListener(view -> {
             if (!GalleryWorkspace.usable(activity)) return;
             if (DownloadService.running || SyncService.running || State.maintenance) {
-                status.setText("Pausa las descargas y la sincronización antes de activar este modo.");
+                status.setText(activity.getString(R.string.vault_strict_pause_work));
                 return;
             }
             char[] value = chars(phrase), confirmation = chars(repeat);
@@ -51,7 +50,7 @@ final class StrictUnlock {
             Arrays.fill(confirmation,'\0');
             if (!valid) {
                 Arrays.fill(value,'\0');
-                status.setText("Introduce la misma frase en ambos campos. Usa al menos 20 caracteres.");
+                status.setText(activity.getString(R.string.vault_strict_phrase_match));
                 return;
             }
             phrase.setText("");
@@ -60,7 +59,7 @@ final class StrictUnlock {
             submit.setEnabled(false);
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
             dialog.setCancelable(false);
-            status.setText("Preparando la bóveda. Vuelve a abrir la Galería cuando se cierre.");
+            status.setText(activity.getString(R.string.vault_strict_preparing));
             Context context = activity.getApplicationContext();
             new Thread(() -> {
                 try {
@@ -70,7 +69,7 @@ final class StrictUnlock {
                     State.maintenance = false;
                     activity.runOnUiThread(() -> {
                         if (!dialog.isShowing()) return;
-                        status.setText("No se pudo activar. Comprueba el espacio y que no haya una restauración pendiente.");
+                        status.setText(activity.getString(R.string.vault_strict_enable_failed));
                         submit.setEnabled(true);
                         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
                         dialog.setCancelable(true);
@@ -87,12 +86,12 @@ final class StrictUnlock {
         fields.setOrientation(LinearLayout.VERTICAL);
         int pad = activity.dp(24);
         fields.setPadding(pad,0,pad,0);
-        EditText phrase = field(activity,"Frase de la bóveda");
+        EditText phrase = field(activity,activity.getString(R.string.vault_strict_phrase));
         TextView status = activity.text("",14,activity.getColor(R.color.gallery_error));
         fields.addView(phrase);
         fields.addView(status);
         AlertDialog dialog = new SecureDialogs.Builder(activity).setTitle(title).setMessage(explanation)
-                .setView(fields).setNegativeButton("Cancelar",null).setPositiveButton("Continuar",null).create();
+                .setView(fields).setNegativeButton(activity.getString(R.string.vault_cancel),null).setPositiveButton(activity.getString(R.string.vault_continue),null).create();
         dialog.setOnDismissListener(d -> phrase.setText(""));
         dialog.show();
         activity.trackPrivateDialog(dialog);
@@ -105,7 +104,7 @@ final class StrictUnlock {
             new Thread(() -> {
                 String error = null;
                 try { StrictVault.confirmPhrase(activity.getApplicationContext(),value); }
-                catch (Exception failure) { error = phraseFailure(failure); }
+                catch (Exception failure) { error = phraseFailure(activity, failure); }
                 finally { Arrays.fill(value,'\0'); }
                 String result = error;
                 activity.runOnUiThread(() -> {
@@ -122,15 +121,15 @@ final class StrictUnlock {
         LinearLayout layout = GalleryWorkspace.page(activity);
         int pad = activity.dp(24);
         layout.setPadding(pad,pad,pad,pad);
-        TextView title = activity.text("Bóveda bloqueada",24,activity.getColor(R.color.gallery_foreground));
+        TextView title = activity.text(activity.getString(R.string.vault_strict_locked),24,activity.getColor(R.color.gallery_foreground));
         layout.addView(title);
-        TextView status = activity.text("Introduce la frase del modo estricto.",16,activity.getColor(R.color.gallery_muted));
+        TextView status = activity.text(activity.getString(R.string.vault_strict_phrase_required),16,activity.getColor(R.color.gallery_muted));
         layout.addView(status);
-        EditText phrase = field(activity,"Frase de la bóveda");
+        EditText phrase = field(activity,activity.getString(R.string.vault_strict_phrase));
         layout.addView(phrase);
-        Button open = GalleryUi.button(activity,"Abrir bóveda",true);
+        Button open = GalleryUi.button(activity,activity.getString(R.string.vault_strict_open),true);
         layout.addView(open);
-        Button fingerprint = GalleryUi.button(activity,"Usar huella",false);
+        Button fingerprint = GalleryUi.button(activity,activity.getString(R.string.vault_fingerprint_use),false);
         layout.addView(fingerprint);
         Runnable reset = () -> {
             open.setEnabled(true);
@@ -154,14 +153,14 @@ final class StrictUnlock {
             phrase.setText("");
             open.setEnabled(false);
             fingerprint.setEnabled(false);
-            status.setText("Abriendo la bóveda…");
+            status.setText(activity.getString(R.string.vault_strict_opening));
             new Thread(() -> {
                 try {
                     byte[] key = StrictVault.unlock(activity.getApplicationContext(),value);
                     activity.runOnUiThread(() -> openKey(activity,epoch,key,status,reset));
                 } catch (Exception failure) {
                     activity.runOnUiThread(() -> {
-                        status.setText(phraseFailure(failure));
+                        status.setText(phraseFailure(activity, failure));
                         reset.run();
                     });
                 } finally { Arrays.fill(value,'\0'); }
@@ -176,7 +175,7 @@ final class StrictUnlock {
         try {
             if (!activity.strictChallengeCurrent(epoch)) { if (!activity.isDestroyed()) reset.run(); return; }
             StrictVault.install(key);
-            status.setText("Comprobando tu biblioteca…");
+            status.setText(activity.getString(R.string.vault_strict_checking));
             activity.getWindow().addFlags(keepScreen);
         } finally { Arrays.fill(key,(byte)0); }
         new Thread(() -> {
@@ -192,17 +191,17 @@ final class StrictUnlock {
                 activity.runOnUiThread(() -> {
                     StrictVault.clearSession();
                     activity.getWindow().clearFlags(keepScreen);
-                    status.setText("No se pudo terminar la protección. Libera espacio y vuelve a intentar con la misma frase.");
+                    status.setText(activity.getString(R.string.vault_strict_migration_failed));
                     reset.run();
                 });
             }
         },"MigrateStrictVault").start();
     }
 
-    private static String phraseFailure(Exception failure) {
-        String message = failure.getMessage();
-        return failure instanceof SecurityException && message != null && message.startsWith("Espera ")
-                ? message : "No se pudo abrir con esa frase.";
+    private static String phraseFailure(SecureActivity activity, Exception failure) {
+        return failure instanceof PinAttempts.Throttled
+                ? ((PinAttempts.Throttled) failure).text(activity)
+                : activity.getString(R.string.vault_strict_phrase_failed);
     }
 
     private static EditText field(SecureActivity activity,String hint) {

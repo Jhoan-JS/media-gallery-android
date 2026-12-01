@@ -62,9 +62,9 @@ public final class CombinedSearchActivity extends SecureActivity {
 
         LinearLayout top=line(8,4);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        View back=GalleryUi.icon(this,R.drawable.ic_gallery_back,"Volver a Biblioteca");
+        View back=GalleryUi.icon(this,R.drawable.ic_gallery_back,getString(R.string.lib_back_to_library));
         back.setOnClickListener(v->finish());top.addView(back);
-        TextView title=text("Buscar en ambas",23,getColor(R.color.gallery_foreground));
+        TextView title=text(getString(R.string.lib_search_both_title),23,getColor(R.color.gallery_foreground));
         title.setAccessibilityHeading(true);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));
         root.addView(top);
 
@@ -74,19 +74,19 @@ public final class CombinedSearchActivity extends SecureActivity {
         search.setTextColor(getColor(R.color.gallery_foreground));search.setHintTextColor(getColor(R.color.gallery_muted));
         search.setBackground(GalleryUi.background(getColor(R.color.gallery_surface_container),dp(12)));
         search.setPadding(dp(14),dp(9),dp(14),dp(9));search.setMinHeight(dp(48));
-        search.setHint("Buscar por nombre");search.setContentDescription("Buscar nombres en Tato y Telegram");
+        search.setHint(getString(R.string.lib_search_name));search.setContentDescription(getString(R.string.lib_search_tato_telegram));
         search.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
         search.setImeOptions(EditorInfo.IME_ACTION_SEARCH|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         search.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);search.setSaveEnabled(false);
         search.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
         search.setText(state.preferences.getString("query",""));
         searchBox.addView(search,new LinearLayout.LayoutParams(0,-2,1));
-        View clear=GalleryUi.icon(this,R.drawable.ic_gallery_close,"Borrar búsqueda");
+        View clear=GalleryUi.icon(this,R.drawable.ic_gallery_close,getString(R.string.lib_clear_search));
         clear.setOnClickListener(v->search.setText(""));searchBox.addView(clear);root.addView(searchBox);
         status=text("",14,getColor(R.color.gallery_muted));
         status.setPadding(dp(20),dp(4),dp(20),dp(8));status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         root.addView(status);
-        retry=GalleryUi.button(this,"Reintentar",false);
+        retry=GalleryUi.button(this,getString(R.string.lib_retry),false);
         LinearLayout.LayoutParams retryLayout=new LinearLayout.LayoutParams(-2,-2);
         retryLayout.setMarginStart(dp(16));root.addView(retry,retryLayout);retry.setVisibility(View.GONE);
         retry.setOnClickListener(v->load(requested));
@@ -98,11 +98,11 @@ public final class CombinedSearchActivity extends SecureActivity {
         root.addView(results,new LinearLayout.LayoutParams(-1,0,1));
 
         pageBar=line(16,8);pageBar.setGravity(Gravity.CENTER_VERTICAL);
-        previous=GalleryUi.button(this,"Anterior",false);previous.setContentDescription("Página anterior");
+        previous=GalleryUi.button(this,getString(R.string.lib_previous),false);previous.setContentDescription(getString(R.string.lib_previous_page));
         previous.setOnClickListener(v->load(page-1));pageBar.addView(previous);
         pageNumber=text("",14,getColor(R.color.gallery_muted));pageNumber.setGravity(Gravity.CENTER);
         pageBar.addView(pageNumber,new LinearLayout.LayoutParams(0,-2,1));
-        next=GalleryUi.button(this,"Siguiente",false);next.setContentDescription("Página siguiente");
+        next=GalleryUi.button(this,getString(R.string.lib_next),false);next.setContentDescription(getString(R.string.lib_next_page));
         next.setOnClickListener(v->load(page+1));pageBar.addView(next);
         pageBar.setVisibility(View.GONE);root.addView(pageBar);
 
@@ -143,7 +143,7 @@ public final class CombinedSearchActivity extends SecureActivity {
         stopWork();
         ready=false;page=requested=0;anchors.clear();anchors.add(null);
         rows=Collections.emptyList();adapter.notifyDataSetChanged();pageBar.setVisibility(View.GONE);retry.setVisibility(View.GONE);
-        status.setText(search.getText().toString().trim().isEmpty()?"Escribe un nombre para buscar en Tato y Telegram.":"Buscando en ambos catálogos…");
+        status.setText(search.getText().toString().trim().isEmpty()?getString(R.string.lib_search_both_prompt):getString(R.string.lib_search_both_searching));
         handler.postDelayed(debounce,250);
     }
     private void load(int index){
@@ -152,13 +152,13 @@ public final class CombinedSearchActivity extends SecureActivity {
         String query=search.getText().toString().trim();
         retry.setVisibility(View.GONE);
         if(query.isEmpty()){
-            ready=true;status.setText("Escribe un nombre para buscar en Tato y Telegram.");return;
+            ready=true;status.setText(getString(R.string.lib_search_both_prompt));return;
         }
         long epoch=unlockEpoch();
         int ticket=generation;
         requested=index;ready=false;loading=true;
         showNavigation();
-        status.setText("Buscando en ambos catálogos…");
+        status.setText(getString(R.string.lib_search_both_searching));
         CombinedSearch.Key after=anchors.get(index);
         pending=reader.submit(()->{
             String source="tato";
@@ -179,14 +179,14 @@ public final class CombinedSearchActivity extends SecureActivity {
                     anchors.subList(page+1,anchors.size()).clear();
                     if(found.next!=null)anchors.add(found.next);
                     adapter.notifyDataSetChanged();results.setSelection(0);showNavigation();
-                    status.setText(rows.isEmpty()?(page==0?"Sin coincidencias en los catálogos de Tato y Telegram.":"Ya no hay resultados en esta página."):"Tato y Telegram · Archivos indexados");
+                    status.setText(rows.isEmpty()?(page==0?getString(R.string.lib_search_both_no_matches):getString(R.string.lib_search_both_empty_page)):getString(R.string.lib_search_both_indexed));
                 });
             }catch(Exception unavailable){
-                String label=SourceId.label(source);
+                String label=UiSource.label(this, source);
                 runOnUiThread(()->{
                     if(!current(ticket,epoch))return;
                     pending=null;loading=false;ready=true;showNavigation();
-                    status.setText("No se pudo consultar el catálogo de "+label+".");retry.setVisibility(View.VISIBLE);
+                    status.setText(getString(R.string.lib_catalog_unavailable, label));retry.setVisibility(View.VISIBLE);
                 });
             }
         });
@@ -201,8 +201,8 @@ public final class CombinedSearchActivity extends SecureActivity {
     private void showNavigation(){
         boolean hasPrevious=page>0,hasNext=page+1<anchors.size();
         pageBar.setVisibility(hasPrevious||hasNext?View.VISIBLE:View.GONE);
-        pageNumber.setText(""+(page+1));
-        pageNumber.setContentDescription("Página "+(page+1));
+        pageNumber.setText(java.text.NumberFormat.getIntegerInstance().format(page + 1));
+        pageNumber.setContentDescription(getString(R.string.lib_page_description, page + 1));
         previous.setEnabled(!loading&&hasPrevious);next.setEnabled(!loading&&hasNext);
     }
     private void open(CombinedSearch.Row row){
@@ -233,11 +233,13 @@ public final class CombinedSearchActivity extends SecureActivity {
             CombinedSearch.Row result=getItem(position);
             Item item=result.item;
             cell.bound=result;
-            String source=SourceId.label(result.source);
-            String detail=source+" · "+(result.chat.isEmpty()?"Chat sin nombre":result.chat);
+            String source=UiSource.label(CombinedSearchActivity.this, result.source);
+            String detail=source+" · "+(result.chat.isEmpty()?getString(R.string.lib_unnamed_chat):result.chat);
             if(item.date>0&&item.date<=Long.MAX_VALUE/1000)detail+=" · "+dates.format(new Date(item.date*1000));
-            cell.name.setText(item.label());cell.detail.setText(detail);
-            cell.setContentDescription(item.label()+", "+(item.video()?"video. ":"imagen. ")+detail);
+            String name = item.label(CombinedSearchActivity.this);
+            cell.name.setText(name);cell.detail.setText(detail);
+            String description = getString(item.video() ? R.string.lib_file_video : R.string.lib_file_image, name);
+            cell.setContentDescription(getString(R.string.lib_pair_description, description, detail));
             cell.preview.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             cell.preview.setImageResource(item.video()?android.R.drawable.ic_media_play:R.drawable.ic_gallery_image);
             cell.preview.setColorFilter(getColor(R.color.gallery_muted));

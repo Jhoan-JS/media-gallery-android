@@ -49,20 +49,20 @@ public final class LocalImportActivity extends SecureActivity {
         page.setBackgroundColor(getColor(R.color.gallery_surface));
         page.setPadding(dp(20),dp(12),dp(20),dp(24));
         LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);
-        View back=GalleryUi.icon(this,R.drawable.ic_gallery_back,"Volver a Archivos propios");
+        View back=GalleryUi.icon(this,R.drawable.ic_gallery_back,getString(R.string.view_local_back));
         back.setOnClickListener(v->finish());header.addView(back);
-        TextView title=text("Importar archivos",24,getColor(R.color.gallery_foreground));title.setAccessibilityHeading(true);
+        TextView title=text(getString(R.string.view_import_files),24,getColor(R.color.gallery_foreground));title.setAccessibilityHeading(true);
         header.addView(title,new LinearLayout.LayoutParams(0,-2,1));page.addView(header);
-        TextView description=text("Elige fotos y videos del teléfono. La galería guarda una copia cifrada para ver sin conexión. El original sigue en su ubicación.",16,getColor(R.color.gallery_muted));
+        TextView description=text(getString(R.string.view_import_description),16,getColor(R.color.gallery_muted));
         description.setPadding(0,dp(16),0,dp(18));page.addView(description);
-        choose=GalleryUi.button(this,"Elegir fotos y videos",true);choose.setTag("pick-local-files");
+        choose=GalleryUi.button(this,getString(R.string.view_choose_local_files),true);choose.setTag("pick-local-files");
         choose.setOnClickListener(v->pick());page.addView(choose,new LinearLayout.LayoutParams(-1,-2));
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setIndeterminate(true);
         progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_primary)));
-        progress.setContentDescription("Importación en curso");progress.setVisibility(View.GONE);page.addView(progress,new LinearLayout.LayoutParams(-1,dp(8)));
+        progress.setContentDescription(getString(R.string.view_import_running));progress.setVisibility(View.GONE);page.addView(progress,new LinearLayout.LayoutParams(-1,dp(8)));
         status=text("",15,getColor(R.color.gallery_foreground));status.setPadding(0,dp(16),0,dp(8));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);page.addView(status);
-        cancel=GalleryUi.button(this,"Cancelar importación",false);cancel.setVisibility(View.GONE);
+        cancel=GalleryUi.button(this,getString(R.string.view_cancel_import),false);cancel.setVisibility(View.GONE);
         cancel.setOnClickListener(v->stop());page.addView(cancel,new LinearLayout.LayoutParams(-1,-2));
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.addView(page);content(scroll);
     }
@@ -77,7 +77,7 @@ public final class LocalImportActivity extends SecureActivity {
         if(operation!=null||!canImport())return;
         status.setText("");
         try{if(StrictVault.protectedMode())StrictDocumentActivity.select(this,pickerIntent(),PICK);else startActivityForResult(pickerIntent(),PICK);}
-        catch(android.content.ActivityNotFoundException unavailable){status.setText("El selector de archivos de Android no está disponible.");}
+        catch(android.content.ActivityNotFoundException unavailable){status.setText(getString(R.string.view_no_file_picker));}
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
@@ -89,16 +89,16 @@ public final class LocalImportActivity extends SecureActivity {
             Uri uri=clip.getItemAt(i).getUri();
             if(uri!=null)files.add(uri);
         }
-        if(files.size()>MAX_SELECTION){status.setText("Elige hasta 100 archivos por importación.");return;}
+        if(files.size()>MAX_SELECTION){status.setText(getString(R.string.view_import_limit, MAX_SELECTION));return;}
         for(Uri uri:files){
             if(!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())||uri.getAuthority()==null
                 ||!DEVICE_DOCUMENTS.contains(uri.getAuthority())||!DocumentsContract.isDocumentUri(this,uri)){
-                status.setText("Elige los archivos desde Almacenamiento interno, Descargas o el proveedor multimedia del dispositivo.");
+                status.setText(getString(R.string.view_local_file_locations));
                 return;
             }
         }
         selected=new ArrayList<>(files);
-        if(selected.isEmpty()){status.setText("No se recibió ningún archivo que se pueda abrir.");return;}
+        if(selected.isEmpty()){status.setText(getString(R.string.view_no_files_received));return;}
         begin();
     }
     @Override protected void onResume(){
@@ -119,7 +119,7 @@ public final class LocalImportActivity extends SecureActivity {
         List<Uri> files=selected;selected=Collections.emptyList();
         CancellationSignal signal=new CancellationSignal();operation=signal;
         choose.setEnabled(false);cancel.setEnabled(true);cancel.setVisibility(View.VISIBLE);
-        progress.setVisibility(View.VISIBLE);status.setText("Preparando la importación…");
+        progress.setVisibility(View.VISIBLE);status.setText(getString(R.string.view_preparing_import));
         State origin=state;
         long epoch=unlockEpoch();
         writer.execute(()->runImport(origin,files,signal,epoch));
@@ -129,9 +129,9 @@ public final class LocalImportActivity extends SecureActivity {
         ContentResolver resolver=getContentResolver();
         for(int i=0;i<files.size()&&!signal.isCanceled();i++){
             Uri uri=files.get(i);
-            String position="Importando "+(i+1)+" de "+files.size();
+            String position=getString(R.string.view_import_position, i+1,files.size());
             try{
-                updateProgress(signal,epoch,position+"…");
+                updateProgress(signal,epoch,getString(R.string.view_import_position_start, position));
                 String name="";long length=-1;
                 try(Cursor metadata=resolver.query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null,signal)){
                     if(metadata!=null&&metadata.moveToFirst()){
@@ -151,17 +151,17 @@ public final class LocalImportActivity extends SecureActivity {
                         long now=SystemClock.elapsedRealtime();
                         if(now-updated[0]<200)return;
                         updated[0]=now;
-                        updateProgress(signal,epoch,position+" · "+DownloadProgress.bytes(bytes));
+                        updateProgress(signal,epoch,getString(R.string.view_import_position_bytes, position,DownloadProgress.bytes(this,bytes)));
                     });
                     if(copy==null)duplicates++;else imported++;
                 }
             }catch(Exception unavailable){if(!signal.isCanceled())rejected++;}
         }
-        String summary=imported+(imported==1?" archivo importado":" archivos importados");
-        if(duplicates>0)summary+=" · "+duplicates+(duplicates==1?" duplicado omitido":" duplicados omitidos");
-        if(rejected>0)summary+=" · "+rejected+" sin importar";
-        if(signal.isCanceled())summary="Importación interrumpida. "+summary;
-        else if(rejected>0)summary+="\nRevisa el formato, el espacio disponible y el límite de 4 GiB por archivo.";
+        String summary=getResources().getQuantityString(R.plurals.view_imported_count,imported,imported);
+        if(duplicates>0)summary+=" · "+getResources().getQuantityString(R.plurals.view_duplicate_count,duplicates,duplicates);
+        if(rejected>0)summary+=" · "+getString(R.string.view_import_rejected, rejected);
+        if(signal.isCanceled())summary=getString(R.string.view_import_interrupted, summary);
+        else if(rejected>0)summary=getString(R.string.view_import_rejected_help, summary);
         String completed=summary;
         runOnUiThread(()->{
             if(operation!=signal||isFinishing()||isDestroyed())return;
@@ -174,7 +174,7 @@ public final class LocalImportActivity extends SecureActivity {
     }
     private void stop(){
         if(operation==null)return;
-        cancel.setEnabled(false);status.setText("Deteniendo la importación…");operation.cancel();
+        cancel.setEnabled(false);status.setText(getString(R.string.view_stopping_import));operation.cancel();
     }
     @Override void onCovered(){if(operation!=null)operation.cancel();}
     @Override protected void onDestroy(){

@@ -51,7 +51,7 @@ final class PresentationBackup {
             ||counts[PIN]<0||counts[PIN]>Math.min(channels,ChatFolders.MAX_PINS))throw invalid();
     }
 
-    static void export(State state,BackupArchive.Writer writer,GalleryBackup.Progress progress)throws IOException{
+    static void export(android.content.Context context,State state,BackupArchive.Writer writer,GalleryBackup.Progress progress)throws IOException{
         Library library=state.library;
         try(Cursor rows=library.db.rawQuery("SELECT v.channel,v.id,v.revision,v.jpeg,m.revision,m.mime FROM video_covers v "
             +"LEFT JOIN media m ON m.channel=v.channel AND m.id=v.id ORDER BY v.channel,v.id",(String[])null)){
@@ -69,7 +69,7 @@ final class PresentationBackup {
                     });
                     try{writer.put("cover/"+channel+"/"+id,record);}finally{Arrays.fill(record,(byte)0);}
                 }finally{if(jpeg!=null)Arrays.fill(jpeg,(byte)0);}
-                progress.update("Exportando portadas elegidas",rows.getPosition()+1);
+                progress.update(context.getString(R.string.vault_backup_export_covers),rows.getPosition()+1);
             }
         }
         try(Cursor folders=library.db.rawQuery("SELECT id,name,name_key FROM chat_folders ORDER BY id",(String[])null)){
@@ -85,7 +85,7 @@ final class PresentationBackup {
                         while(members.moveToNext())out.writeInt(members.getInt(0));
                     }));
                 }
-                progress.update("Exportando carpetas de chats",folders.getPosition()+1);
+                progress.update(context.getString(R.string.vault_backup_export_chat_folders),folders.getPosition()+1);
             }
         }
         try(Cursor pins=library.db.rawQuery("SELECT channel FROM pinned_chats ORDER BY channel",(String[])null)){
@@ -93,7 +93,7 @@ final class PresentationBackup {
                 GalleryBackup.checkExport(state);
                 int channel=pins.getInt(0);
                 writer.put("chat-pin/"+channel,GalleryBackup.encode(out->out.writeInt(channel)));
-                progress.update("Exportando chats fijados",pins.getPosition()+1);
+                progress.update(context.getString(R.string.vault_backup_export_pinned_chats),pins.getPosition()+1);
             }
         }
     }

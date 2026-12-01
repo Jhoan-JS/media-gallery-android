@@ -9,7 +9,9 @@ import java.util.*;
 
 final class PagedAdapter extends BaseAdapter implements SectionIndexer {
     static final int PAGE_SIZE = 96;
-    private DateSections sections=DateSections.EMPTY;private Map<String,Item> selected=Collections.emptyMap();
+    private DateSections sections=DateSections.EMPTY;
+    private String[] sectionLabels = new String[0];
+    private Map<String,Item> selected=Collections.emptyMap();
     private final Activity activity;private final State state;private int count,generation;private final MediaFilter filter;
     private final LinkedHashMap<Integer,List<Item>> pages=new LinkedHashMap<Integer,List<Item>>(4,0.75f,true){protected boolean removeEldestEntry(Map.Entry<Integer,List<Item>> e){return size()>4;}};
     private final Set<Integer> pending=new HashSet<>();private volatile boolean closed;private boolean paused,fitThumbnails;private final PreviewRequests previews;
@@ -33,9 +35,12 @@ final class PagedAdapter extends BaseAdapter implements SectionIndexer {
         fitThumbnails = fit;
         notifyDataSetChanged();
     }
-    void sections(DateSections index){sections=index;}
+    void sections(DateSections index) {
+        sections = index;
+        sectionLabels = index.labels(activity);
+    }
     void selection(Map<String,Item> values){selected=values;notifyDataSetChanged();}
-    @Override public Object[] getSections(){return sections.labels.clone();}
+    @Override public Object[] getSections(){return sectionLabels.clone();}
     @Override public int getPositionForSection(int section){return sections.position(section);}
     @Override public int getSectionForPosition(int position){return sections.section(position);}
     @Override public int getCount(){return count;}
@@ -46,15 +51,28 @@ final class PagedAdapter extends BaseAdapter implements SectionIndexer {
         Tile tile=recycled instanceof Tile?(Tile)recycled:new Tile(activity);
         int columns=Math.max(1,((GridView)parent).getNumColumns());
         tile.setLayoutParams(new AbsListView.LayoutParams(-1,Math.max(dp(48),(parent.getWidth()-parent.getPaddingLeft()-parent.getPaddingRight()-dp(5)*(columns-1))/columns)));
-        Item item=item(position);String bound=item==null?"pending-"+position:item.cacheKey();if(!bound.equals(tile.bound))tile.placeholder();tile.bound=bound;tile.setTag(tile.bound);tile.caption.setText(item==null?(pages.containsKey(position/PAGE_SIZE)?"No disponible":"Cargando…"):item.label());tile.caption.setVisibility(View.GONE);tile.video.setVisibility(item!=null&&item.video()?View.VISIBLE:View.GONE);tile.seen.setVisibility(item!=null&&item.video()&&item.viewed?View.VISIBLE:View.GONE);
+        Item item=item(position);String bound=item==null?"pending-"+position:item.cacheKey();if(!bound.equals(tile.bound))tile.placeholder();tile.bound=bound;tile.setTag(tile.bound);tile.caption.setText(item==null?(pages.containsKey(position/PAGE_SIZE)?activity.getString(R.string.lib_unavailable):activity.getString(R.string.lib_loading)):item.label(activity));tile.caption.setVisibility(View.GONE);tile.video.setVisibility(item!=null&&item.video()?View.VISIBLE:View.GONE);tile.seen.setVisibility(item!=null&&item.video()&&item.viewed?View.VISIBLE:View.GONE);
         tile.stack.setText(item!=null&&item.stackCount>1?"×"+item.stackCount:"");tile.stack.setVisibility(item!=null&&item.stackCount>1?View.VISIBLE:View.GONE);
         boolean checked=item!=null&&selected.containsKey(item.key())&&selected.get(item.key()).revision.equals(item.revision);tile.setSelected(checked);tile.choice.setVisibility(checked?View.VISIBLE:View.GONE);tile.image.setAlpha(checked?.65f:1f);
-        tile.setContentDescription(item==null?(pages.containsKey(position/PAGE_SIZE)?"No se pudo cargar el archivo. Pulsa Actualizar para reintentar.":"Cargando archivo"):item.label()+(item.video()?", video":", imagen")+(item.viewed?", visto":"")+(item.stackCount>1?", pila de "+item.stackCount+" reenvíos. Toca para ver sus archivos":""));
-        tile.marks.setText(item!=null&&item.watchLater?"Ver después":"");android.graphics.drawable.Drawable star=item!=null&&item.favorite?activity.getDrawable(R.drawable.ic_gallery_star).mutate():null;if(star!=null){star.setBounds(0,0,dp(14),dp(14));star.setTint(activity.getColor(R.color.gallery_foreground));}tile.marks.setCompoundDrawablesRelative(star,null,null,null);tile.marks.setCompoundDrawablePadding(dp(3));tile.marks.setVisibility(item!=null&&(item.favorite||item.watchLater)?View.VISIBLE:View.GONE);
+        if (item == null) {
+            tile.setContentDescription(activity.getString(pages.containsKey(position/PAGE_SIZE)
+                    ? R.string.lib_unavailable_file : R.string.lib_loading_file));
+        }
+        tile.marks.setText(item!=null&&item.watchLater?activity.getString(R.string.lib_watch_later):"");android.graphics.drawable.Drawable star=item!=null&&item.favorite?activity.getDrawable(R.drawable.ic_gallery_star).mutate():null;if(star!=null){star.setBounds(0,0,dp(14),dp(14));star.setTint(activity.getColor(R.color.gallery_foreground));}tile.marks.setCompoundDrawablesRelative(star,null,null,null);tile.marks.setCompoundDrawablePadding(dp(3));tile.marks.setVisibility(item!=null&&(item.favorite||item.watchLater)?View.VISIBLE:View.GONE);
         boolean continuing=item!=null&&item.video()&&item.positionMs>0&&item.durationMs>0&&!item.completed;tile.progress.setVisibility(continuing?View.VISIBLE:View.GONE);tile.progress.setProgress(continuing?(int)Math.min(100,100L*item.positionMs/item.durationMs):0);
-        if(item!=null)tile.setContentDescription(tile.getContentDescription()+(item.favorite?", favorito":"")+(item.watchLater?", ver después":"")+(continuing?", en progreso":""));
+        if (item != null) {
+            String description = activity.getString(item.video() ? R.string.lib_file_video : R.string.lib_file_image,
+                    item.label(activity));
+            if (item.viewed) description = activity.getString(R.string.lib_file_watched, description);
+            if (item.stackCount > 1) description = activity.getResources().getQuantityString(
+                    R.plurals.lib_forwarded_group, item.stackCount, description, item.stackCount);
+            if (item.favorite) description = activity.getString(R.string.lib_file_favorite, description);
+            if (item.watchLater) description = activity.getString(R.string.lib_file_watch_later, description);
+            if (continuing) description = activity.getString(R.string.lib_file_in_progress, description);
+            tile.setContentDescription(description);
+        }
         if(item==null){if(!pages.containsKey(position/PAGE_SIZE))load(position/PAGE_SIZE);else tile.caption.setVisibility(View.VISIBLE);return tile;}
-        Bitmap cached=state.media.memoryPreview(item);if(cached!=null)tile.preview(cached,fitThumbnails);else previews.request(item,tile,preview->{if(!closed&&!paused&&item.cacheKey().equals(tile.getTag())){if(preview!=null)tile.preview(preview,fitThumbnails);else{tile.caption.setText(item.label()+"\nSin miniatura");tile.caption.setVisibility(View.VISIBLE);tile.setContentDescription(tile.getContentDescription()+", sin miniatura. Toca para abrir.");}}});return tile;
+        Bitmap cached=state.media.memoryPreview(item);if(cached!=null)tile.preview(cached,fitThumbnails);else previews.request(item,tile,preview->{if(!closed&&!paused&&item.cacheKey().equals(tile.getTag())){if(preview!=null)tile.preview(preview,fitThumbnails);else{tile.caption.setText(activity.getString(R.string.lib_thumbnail_unavailable, item.label(activity)));tile.caption.setVisibility(View.VISIBLE);tile.setContentDescription(activity.getString(R.string.lib_file_no_thumbnail, tile.getContentDescription()));}}});return tile;
     }
     private void load(int number){
         if(closed||pending.contains(number)||pending.size()>=4)return;pending.add(number);final int requested=generation;
@@ -79,7 +97,7 @@ final class PagedAdapter extends BaseAdapter implements SectionIndexer {
             progress=new ProgressBar(c,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);progress.setProgressTintList(android.content.res.ColorStateList.valueOf(c.getColor(R.color.gallery_primary)));progress.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);addView(progress,new FrameLayout.LayoutParams(-1,dp(c,3),Gravity.BOTTOM));
             caption=new TextView(c);caption.setTextSize(11);caption.setTextColor(0xfff2f7f4);caption.setMaxLines(2);caption.setEllipsize(android.text.TextUtils.TruncateAt.END);caption.setPadding(dp(c,6),dp(c,3),dp(c,6),dp(c,3));caption.setBackgroundColor(0xe6101717);caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);addView(caption,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
             stack=new TextView(c);stack.setTextSize(12);stack.setTextColor(c.getColor(R.color.gallery_foreground));stack.setPadding(dp(c,6),dp(c,3),dp(c,6),dp(c,3));stack.setBackground(GalleryUi.background(0xdd141715,dp(c,4)));stack.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);FrameLayout.LayoutParams stackBadge=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.END);stackBadge.setMargins(0,0,dp(c,5),dp(c,6));addView(stack,stackBadge);
-            seen=new TextView(c);seen.setText("Visto");seen.setTextSize(11);seen.setTextColor(c.getColor(R.color.gallery_foreground));seen.setPadding(dp(c,5),dp(c,2),dp(c,5),dp(c,2));seen.setBackground(GalleryUi.background(0xdd141715,dp(c,4)));seen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);FrameLayout.LayoutParams marker=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START);marker.setMargins(dp(c,5),dp(c,5),0,0);addView(seen,marker);
+            seen=new TextView(c);seen.setText(c.getString(R.string.lib_watched));seen.setTextSize(11);seen.setTextColor(c.getColor(R.color.gallery_foreground));seen.setPadding(dp(c,5),dp(c,2),dp(c,5),dp(c,2));seen.setBackground(GalleryUi.background(0xdd141715,dp(c,4)));seen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);FrameLayout.LayoutParams marker=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START);marker.setMargins(dp(c,5),dp(c,5),0,0);addView(seen,marker);
             choice=new ImageView(c);choice.setImageResource(R.drawable.ic_gallery_check);choice.setImageTintList(android.content.res.ColorStateList.valueOf(c.getColor(R.color.gallery_on_primary)));choice.setPadding(dp(c,4),dp(c,4),dp(c,4),dp(c,4));android.graphics.drawable.GradientDrawable circle=new android.graphics.drawable.GradientDrawable();circle.setShape(android.graphics.drawable.GradientDrawable.OVAL);circle.setColor(c.getColor(R.color.gallery_primary));choice.setBackground(circle);choice.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);FrameLayout.LayoutParams selected=new FrameLayout.LayoutParams(dp(c,28),dp(c,28),Gravity.CENTER);addView(choice,selected);
             video=new ImageView(c);video.setImageResource(android.R.drawable.ic_media_play);video.setColorFilter(0xffeef6f3);android.graphics.drawable.GradientDrawable scrim=new android.graphics.drawable.GradientDrawable();scrim.setShape(android.graphics.drawable.GradientDrawable.OVAL);scrim.setColor(0xd9101717);video.setBackground(scrim);video.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);FrameLayout.LayoutParams badge=new FrameLayout.LayoutParams(dp(c,28),dp(c,28),Gravity.TOP|Gravity.END);badge.setMargins(dp(c,4),dp(c,4),dp(c,4),0);addView(video,badge);
         }

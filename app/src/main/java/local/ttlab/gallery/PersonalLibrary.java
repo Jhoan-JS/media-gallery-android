@@ -56,7 +56,7 @@ final class PersonalLibrary {
     private static void kind(int kind){if(kind!=ALBUM&&kind!=TAG)throw new IllegalArgumentException("Tipo de grupo inválido");}
     private static void identity(int channel,int id,String revision){if(channel<=0||id<=0||revision==null)throw new IllegalArgumentException("Archivo inválido");}
     private static void item(Item item){if(item==null)throw new IllegalArgumentException("Archivo inválido");identity(item.channel,item.id,item.revision);}
-    private static String name(String proposed){if(proposed==null)throw new IllegalArgumentException("Escribe un nombre");return SavedCollection.checkedName(Normalizer.normalize(proposed,Normalizer.Form.NFKC));}
+    private static String name(String proposed){return SavedCollection.checkedName(proposed==null?null:Normalizer.normalize(proposed,Normalizer.Form.NFKC));}
     private static List<Item> selection(List<Item> proposed){
         if(proposed==null||proposed.isEmpty()||proposed.size()>1000)throw new IllegalArgumentException("Selecciona entre 1 y 1.000 archivos");
         List<Item> result=new ArrayList<>(proposed);Set<String> keys=new HashSet<>();for(Item item:result){item(item);if(!keys.add(item.key()))throw new IllegalArgumentException("Selección duplicada");}return result;
@@ -100,9 +100,9 @@ final class PersonalLibrary {
     long saveGroup(int kind,long id,String proposed){
         worker();kind(kind);if(id<0)throw new IllegalArgumentException("Grupo inválido");String name=name(proposed),key=name.toLowerCase(Locale.ROOT);
         db.beginTransaction();try{
-            if(scalar("SELECT count(*) FROM personal_groups WHERE kind=? AND name_key=? AND group_id<>?",""+kind,key,""+id)>0)throw new IllegalStateException("Ya existe un grupo con ese nombre");
+            if(scalar("SELECT count(*) FROM personal_groups WHERE kind=? AND name_key=? AND group_id<>?",""+kind,key,""+id)>0)throw new OrganizationError.State(R.string.org_group_duplicate);
             if(id==0){
-                if(scalar("SELECT count(*) FROM personal_groups WHERE kind=?",""+kind)>=500)throw new IllegalStateException("Puedes guardar hasta 500 grupos por tipo");
+                if(scalar("SELECT count(*) FROM personal_groups WHERE kind=?",""+kind)>=500)throw new OrganizationError.State(R.string.org_group_limit,500);
                 db.execSQL("INSERT INTO personal_groups(kind,name,name_key,updated) VALUES(?,?,?,?)",new Object[]{kind,name,key,System.currentTimeMillis()});id=inserted();
             }else{
                 requireGroup(kind,id);db.execSQL("UPDATE personal_groups SET name=?,name_key=?,updated=? WHERE group_id=? AND kind=?",new Object[]{name,key,System.currentTimeMillis(),id,kind});
@@ -113,7 +113,7 @@ final class PersonalLibrary {
     void deleteGroup(int kind,long id){worker();kind(kind);if(id<=0)throw new IllegalArgumentException("Grupo inválido");db.execSQL("DELETE FROM personal_groups WHERE group_id=? AND kind=?",new Object[]{id,kind});}
     private void requireGroup(int kind,long id){
         if(id<=0)throw new IllegalArgumentException("Grupo inválido");
-        try(Cursor c=db.rawQuery("SELECT kind FROM personal_groups WHERE group_id=?",new String[]{""+id})){if(!c.moveToFirst())throw new IllegalStateException("El grupo ya no existe");if(c.getInt(0)!=kind)throw new IllegalArgumentException("Tipo de grupo incorrecto");}
+        try(Cursor c=db.rawQuery("SELECT kind FROM personal_groups WHERE group_id=?",new String[]{""+id})){if(!c.moveToFirst())throw new OrganizationError.State(R.string.org_group_missing);if(c.getInt(0)!=kind)throw new IllegalArgumentException("Tipo de grupo incorrecto");}
     }
     Set<Long> groupIds(Item item,int kind){
         worker();item(item);kind(kind);Set<Long> result=new LinkedHashSet<>();
@@ -126,7 +126,7 @@ final class PersonalLibrary {
             for(Item item:selected){
                 if(current(item)==null)continue;
                 if(value){
-                    if(scalar("SELECT count(*) FROM personal_members WHERE group_id=? AND channel=? AND id=? AND revision=?",""+groupId,""+item.channel,""+item.id,item.revision)==0&&scalar("SELECT count(*) FROM personal_members WHERE channel=? AND id=? AND revision=?",""+item.channel,""+item.id,item.revision)>=64)throw new IllegalStateException("Un archivo admite hasta 64 álbumes y etiquetas");
+                    if(scalar("SELECT count(*) FROM personal_members WHERE group_id=? AND channel=? AND id=? AND revision=?",""+groupId,""+item.channel,""+item.id,item.revision)==0&&scalar("SELECT count(*) FROM personal_members WHERE channel=? AND id=? AND revision=?",""+item.channel,""+item.id,item.revision)>=64)throw new OrganizationError.State(R.string.org_member_limit,64);
                     db.execSQL("INSERT INTO personal_members(group_id,channel,id,revision) VALUES(?,?,?,?) ON CONFLICT(group_id,channel,id) DO UPDATE SET revision=excluded.revision",new Object[]{groupId,item.channel,item.id,item.revision});
                 }else db.execSQL("DELETE FROM personal_members WHERE group_id=? AND channel=? AND id=? AND revision=?",new Object[]{groupId,item.channel,item.id,item.revision});
                 applied++;
@@ -144,12 +144,12 @@ final class PersonalLibrary {
         try(Cursor c=db.rawQuery("SELECT b.bookmark_id,b.position_ms,b.duration_ms,b.name,b.created FROM video_bookmarks b JOIN media m ON m.channel=b.channel AND m.id=b.id AND m.revision=b.revision WHERE b.channel=? AND b.id=? AND b.revision=? AND m.mime LIKE 'video/%' ORDER BY b.position_ms,b.bookmark_id",new String[]{""+item.channel,""+item.id,item.revision})){while(c.moveToNext())result.add(new Bookmark(c.getLong(0),c.getInt(1),c.getInt(2),c.getString(3),c.getLong(4)));}return result;
     }
     long saveBookmark(Item item,int position,int duration,String proposed){
-        worker();item(item);String name=name(proposed);if(position<0||duration<=0||position>duration)throw new IllegalArgumentException("Momento de vídeo inválido");
+        worker();item(item);String name=name(proposed);if(position<0||duration<=0||position>duration)throw new OrganizationError(R.string.org_bookmark_invalid_position);
         db.beginTransaction();try{
-            Item current=current(item);if(current==null)throw new IllegalStateException("El archivo ha cambiado");if(!current.video())throw new IllegalArgumentException("Los marcadores son sólo para vídeos");
+            Item current=current(item);if(current==null)throw new OrganizationError.State(R.string.org_file_changed);if(!current.video())throw new OrganizationError(R.string.org_bookmark_video_required);
             long id=scalar("SELECT bookmark_id FROM video_bookmarks WHERE channel=? AND id=? AND revision=? AND position_ms=?",""+item.channel,""+item.id,item.revision,""+position);
             if(id==0){
-                if(scalar("SELECT count(*) FROM video_bookmarks WHERE channel=? AND id=? AND revision=?",""+item.channel,""+item.id,item.revision)>=200)throw new IllegalStateException("Puedes guardar hasta 200 momentos por vídeo");
+                if(scalar("SELECT count(*) FROM video_bookmarks WHERE channel=? AND id=? AND revision=?",""+item.channel,""+item.id,item.revision)>=200)throw new OrganizationError.State(R.string.org_bookmark_limit,200);
                 db.execSQL("INSERT INTO video_bookmarks(channel,id,revision,position_ms,duration_ms,name,created) VALUES(?,?,?,?,?,?,?)",new Object[]{item.channel,item.id,item.revision,position,duration,name,System.currentTimeMillis()});id=inserted();
             }else db.execSQL("UPDATE video_bookmarks SET name=?,duration_ms=? WHERE bookmark_id=?",new Object[]{name,duration,id});
             db.setTransactionSuccessful();return id;

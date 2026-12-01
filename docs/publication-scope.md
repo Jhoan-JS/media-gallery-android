@@ -3,6 +3,7 @@
 - `app/` builds the Gallery, including its viewer, encrypted storage, local imports, and tests.
 - `telegram/` contains the Telegram Android companion and its Go engine. It also builds the isolated Telegram and Web worker.
 - `webconnector/` contains the standalone Web app and shared web transport.
+- `connector-ui/` holds the English and Spanish text shared by the Telegram and Web setup screens.
 - `isolated/` defines the Android interfaces used by the isolated worker.
 - `connectors/tato/` documents the local provider that Gallery talks to for Tato.
 - `tools/` has the scripts for preparing public models and checking which files can go into the repository.

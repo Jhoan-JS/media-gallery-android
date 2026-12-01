@@ -71,27 +71,28 @@ final class ChatFolders {
     }
 
     static String checkedName(String proposed){
-        if(proposed==null)throw new IllegalArgumentException("Nombre de carpeta inválido");
+        if(proposed==null)throw new OrganizationError(R.string.org_folder_name_invalid);
         String name = SavedCollection.checkedName(java.text.Normalizer.normalize(proposed,java.text.Normalizer.Form.NFKC));
         String key = name.toLowerCase(Locale.ROOT);
+        // Keep legacy reserved names independent of the interface language.
         if (key.equals("todos") || key.equals("crear carpeta") || key.equals("renombrar carpeta") || key.equals("eliminar carpeta"))
-            throw new IllegalArgumentException("Elige otro nombre para la carpeta");
+            throw new OrganizationError(R.string.org_folder_name_reserved);
         return name;
     }
 
     long save(long id, String proposed) {
-        if(id<0)throw new IllegalArgumentException("Nombre de carpeta inválido");
+        if(id<0)throw new OrganizationError(R.string.org_folder_name_invalid);
         String name=checkedName(proposed),key=name.toLowerCase(Locale.ROOT);
         db.beginTransaction();
         try {
             if (value("SELECT count(*) FROM chat_folders WHERE name_key=? AND id<>?",key,""+id)>0)
-                throw new IllegalArgumentException("Ya existe una carpeta con ese nombre");
+                throw new OrganizationError(R.string.org_folder_duplicate);
             if (id==0) {
-                if (value("SELECT count(*) FROM chat_folders")>=MAX_FOLDERS) throw new IllegalArgumentException("Puedes guardar hasta "+MAX_FOLDERS+" carpetas");
+                if (value("SELECT count(*) FROM chat_folders")>=MAX_FOLDERS) throw new OrganizationError(R.string.org_folder_limit,MAX_FOLDERS);
                 db.execSQL("INSERT INTO chat_folders(name,name_key) VALUES(?,?)",new Object[]{name,key});
                 id=value("SELECT last_insert_rowid()");
             } else {
-                if (value("SELECT count(*) FROM chat_folders WHERE id=?",""+id)==0) throw new IllegalArgumentException("La carpeta ya no existe");
+                if (value("SELECT count(*) FROM chat_folders WHERE id=?",""+id)==0) throw new OrganizationError(R.string.org_folder_missing);
                 db.execSQL("UPDATE chat_folders SET name=?,name_key=? WHERE id=?",new Object[]{name,key,id});
             }
             db.setTransactionSuccessful();
@@ -109,7 +110,7 @@ final class ChatFolders {
         db.beginTransaction();
         try {
             if (value("SELECT count(*) FROM chat_folder_members WHERE folder=? AND channel=?",""+folder,""+channel)==0) {
-                if (value("SELECT count(*) FROM chat_folder_members")>=MAX_MEMBERS) throw new IllegalArgumentException("Se alcanzó el límite de asignaciones a carpetas");
+                if (value("SELECT count(*) FROM chat_folder_members")>=MAX_MEMBERS) throw new OrganizationError(R.string.org_folder_members_limit);
                 db.execSQL("INSERT INTO chat_folder_members(folder,channel) SELECT f.id,c.id FROM chat_folders f,channels c WHERE f.id=? AND c.id=? AND c.id>0",new Object[]{folder,channel});
             }
             db.setTransactionSuccessful();
@@ -124,7 +125,7 @@ final class ChatFolders {
         db.beginTransaction();
         try {
             if (value("SELECT count(*) FROM pinned_chats WHERE channel=?",""+channel)==0) {
-                if (value("SELECT count(*) FROM pinned_chats")>=MAX_PINS) throw new IllegalArgumentException("Puedes fijar hasta "+MAX_PINS+" chats");
+                if (value("SELECT count(*) FROM pinned_chats")>=MAX_PINS) throw new OrganizationError(R.string.org_chat_pins_limit,MAX_PINS);
                 db.execSQL("INSERT INTO pinned_chats(channel) SELECT id FROM channels WHERE id=? AND id>0",new Object[]{channel});
             }
             db.setTransactionSuccessful();

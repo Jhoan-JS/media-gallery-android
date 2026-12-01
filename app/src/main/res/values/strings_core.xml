@@ -1,0 +1,55 @@
+<resources>
+    <string name="gallery_app_name">Media Gallery</string>
+    <string name="gallery_lab_name">Tato Lab · QA</string>
+    <string name="untitled_video">Unnamed video</string>
+    <string name="untitled_image">Unnamed image</string>
+    <string name="undated_item">No date</string>
+    <string name="open_ad">Open ad</string>
+    <string name="no_link_handler">There’s no app to open this link.</string>
+    <string name="connection_local_copy">Couldn’t open the encrypted copy of this file.</string>
+    <string name="connection_telegram_settings">Sources → Telegram → Set up connection</string>
+    <string name="connection_telegram_connector">Telegram Connector</string>
+    <string name="connection_tato_connector">Tato Connector</string>
+    <string name="connection_sources_connector">Sources Connector</string>
+    <string name="connection_login">Open %1$s and sign in to the account linked to this library.</string>
+    <string name="connection_telegram_setup">Open %1$s to enter your Telegram application credentials.</string>
+    <string name="connection_telegram_consent">In Sources, open Set up connection and tap Authorize connection. Gallery saves the Telegram authorization.</string>
+    <string name="connection_telegram_account">This library belongs to the original Telegram account. Check the account in %1$s.</string>
+    <string name="connection_telegram_changed">The file changed on Telegram. Update the chat to get the current version.</string>
+    <string name="connection_telegram_unavailable">Telegram no longer allows access to this file from the selected chat.</string>
+    <string name="connection_telegram_install">Install or update %1$s in this Android profile and try again.</string>
+    <string name="connection_telegram_unmapped">This chat still has local copies. Select it again in %1$s to reconnect. Chats in older backups without an ID are available offline only.</string>
+    <string name="connection_telegram_select">Choose the chats you want to browse in %1$s.</string>
+    <string name="connection_telegram_retry">Couldn’t finish reading from Telegram. Tap Retry to reconnect. Your authorization is still saved.</string>
+    <string name="connection_tato_select">Select the linked account in %1$s. Your authorization is still saved.</string>
+    <string name="connection_tato_consent">In Sources, open Set up connection and tap Authorize connection. Gallery saves the authorization.</string>
+    <string name="connection_tato_account">This library belongs to the original account. Check the connector account. Your data and downloads are still saved.</string>
+    <string name="connection_tato_install">Update %1$s in this Android user and try again.</string>
+    <string name="connection_tato_retry">Couldn’t finish reading from Tato. Tap Retry to reconnect. Your authorization is still saved.</string>
+    <string name="sync_idle">Local catalog · originals on demand</string>
+    <string name="sync_complete">Catalog updated · originals on demand</string>
+    <string name="sync_paused">Sync paused. Tap Update to resume.</string>
+    <string name="sync_pausing">Pausing sync and keeping the last confirmed page…</string>
+    <string name="sync_queued">Update queued…</string>
+    <string name="sync_fetch_chats">Finding authorized chats…</string>
+    <string name="sync_metadata">Chats found. Reading metadata…</string>
+    <string name="sync_recent">Looking for new media in this chat…</string>
+    <string name="sync_history">Looking through older chat history…</string>
+    <string name="sync_start_denied">Android blocked the update from starting. Keep Gallery open and tap Update again.</string>
+    <string name="sync_foreground_denied">Android stopped the update. Try again with Gallery open.</string>
+    <string name="sync_locked">Open and unlock Gallery to update the library.</string>
+    <string name="sync_no_tato_channels">This Tato account has no authorized channels available.</string>
+    <string name="sync_checkpoint">%1$s Your progress is saved.</string>
+    <string name="sync_notification_channel">Private catalog</string>
+    <string name="sync_notification_title">%1$s · %2$s · catalog</string>
+    <string name="sync_notification_body">Updating encrypted catalog…</string>
+    <string name="sync_notification_pause">Pause</string>
+    <plurals name="connection_telegram_wait">
+        <item quantity="one">Telegram asks you to wait %1$d second. Try again after the wait.</item>
+        <item quantity="other">Telegram asks you to wait %1$d seconds. Try again after the wait.</item>
+    </plurals>
+    <plurals name="sync_progress">
+        <item quantity="one">Catalog: %1$d item checked · originals stay on the service</item>
+        <item quantity="other">Catalog: %1$d items checked · originals stay on the service</item>
+    </plurals>
+</resources>

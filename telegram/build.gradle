@@ -16,7 +16,7 @@ android {
         targetSdk 36
         versionCode 4
         versionName '2.0'
-        manifestPlaceholders = [connectorAuthority: (project.findProperty('qaTelegramAuthority') ?: connectorId+'.bridge'), webAuthority: connectorId+'.web.bridge', connectorLabel: project.hasProperty('qaTelegramApplicationId') ? 'Conector de fuentes · Verificación' : 'Conector de fuentes', galleryPackage: galleryId]
+        manifestPlaceholders = [connectorAuthority: (project.findProperty('qaTelegramAuthority') ?: connectorId+'.bridge'), webAuthority: connectorId+'.web.bridge', connectorLabel: project.hasProperty('qaTelegramApplicationId') ? '@string/connector_lab_name' : '@string/connector_app_name', galleryPackage: galleryId]
         buildConfigField 'String', 'GALLERY_PACKAGE', '"'+galleryId+'"'
         buildConfigField 'boolean', 'WEB_FIXTURE', 'false'
         ndk { abiFilters (project.findProperty('uiQaAbi') ?: 'arm64-v8a').toString() }
@@ -70,6 +70,7 @@ dependencies {
     implementation files(project.hasProperty('isolatedEngineAar')
             ? rootProject.file(project.property('isolatedEngineAar')) : 'engine/dist/tgengine.aar')
     if (!isolatedWorker) {
+        implementation project(':connector-ui')
         implementation 'net.zetetic:sqlcipher-android:4.19.1@aar'
         implementation 'androidx.sqlite:sqlite:2.2.0'
     }

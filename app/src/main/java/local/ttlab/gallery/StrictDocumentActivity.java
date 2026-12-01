@@ -24,7 +24,7 @@ public final class StrictDocumentActivity extends Activity {
         }
         try { startActivityForResult(picker,1); }
         catch (android.content.ActivityNotFoundException unavailable) {
-            Toast.makeText(this,"No hay un selector de archivos disponible.",Toast.LENGTH_LONG).show();
+            Toast.makeText(this,getString(R.string.vault_no_document_picker),Toast.LENGTH_LONG).show();
             finish();
         }
     }

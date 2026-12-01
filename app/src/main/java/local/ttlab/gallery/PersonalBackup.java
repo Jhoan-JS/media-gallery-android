@@ -28,13 +28,13 @@ final class PersonalBackup {
         if(counts[0]<0||counts[0]>1000||counts[1]<0||counts[1]>media||counts[2]<0||counts[2]>counts[1]*64||counts[3]<0||counts[3]>10000||counts[3]>counts[1]||counts[4]<0||counts[4]>counts[1]*200||(enabled!=0&&enabled!=1))throw invalid();
         library.setSetting("history-enabled",""+enabled);return new PersonalBackup(library,counts);
     }
-    static void export(State state,BackupArchive.Writer writer,GalleryBackup.Progress progress)throws IOException {
+    static void export(android.content.Context context,State state,BackupArchive.Writer writer,GalleryBackup.Progress progress)throws IOException {
         Library library=state.library;
         try(Cursor c=library.db.rawQuery("SELECT group_id,kind,name,updated FROM personal_groups ORDER BY group_id",(String[])null)) {
             while(c.moveToNext()) {
                 active(state);ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream d=new DataOutputStream(bytes);
                 d.writeLong(c.getLong(0));d.writeInt(c.getInt(1));string(d,c.getString(2));d.writeLong(c.getLong(3));writer.put("group/"+c.getLong(0),record(bytes));
-                progress.update("Exportando álbumes y etiquetas",c.getPosition()+1);
+                progress.update(context.getString(R.string.vault_backup_export_albums),c.getPosition()+1);
             }
         }
         try(Cursor c=library.db.rawQuery("SELECT id,channel,revision FROM media WHERE "+PERSONAL+" ORDER BY channel,id",(String[])null)) {
@@ -44,7 +44,7 @@ final class PersonalBackup {
                 try(Cursor recent=library.db.rawQuery("SELECT opened_at FROM recent_media WHERE channel=? AND id=?",args)){boolean found=recent.moveToFirst();d.writeInt(found?1:0);if(found)d.writeLong(recent.getLong(0));}
                 try(Cursor members=library.db.rawQuery("SELECT group_id FROM personal_members WHERE channel=? AND id=? ORDER BY group_id",args)){d.writeInt(members.getCount());while(members.moveToNext())d.writeLong(members.getLong(0));}
                 try(Cursor bookmarks=library.db.rawQuery("SELECT bookmark_id,position_ms,duration_ms,name,created FROM video_bookmarks WHERE channel=? AND id=? ORDER BY bookmark_id",args)){d.writeInt(bookmarks.getCount());while(bookmarks.moveToNext()){d.writeLong(bookmarks.getLong(0));d.writeInt(bookmarks.getInt(1));d.writeInt(bookmarks.getInt(2));string(d,bookmarks.getString(3));d.writeLong(bookmarks.getLong(4));}}
-                writer.put("personal/"+channel+"/"+id,record(bytes));progress.update("Exportando historial, grupos y marcadores",c.getPosition()+1);
+                writer.put("personal/"+channel+"/"+id,record(bytes));progress.update(context.getString(R.string.vault_backup_export_history),c.getPosition()+1);
             }
         }
     }

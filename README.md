@@ -42,9 +42,11 @@ folders. Downloads live under **Descargas**.
 
 ## Build and contribute
 
-The current source includes Gallery **2.33** in the isolated configuration.
-This adds a vault passphrase and optional fingerprint unlock. The release
-above is the signed **2.31** download.
+The current source includes Gallery **2.34** in the isolated configuration.
+Gallery and the Telegram and Web setup screens follow your device language.
+They use Spanish on Spanish devices and English by default. The source also
+includes strict mode with optional fingerprint unlock. The release above is
+the signed **2.31** download.
 
 The [build guide](docs/build.md) has the Windows setup, commands for building
 the gallery and connectors, and optional steps for visual search. See

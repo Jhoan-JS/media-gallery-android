@@ -64,7 +64,7 @@ final class VisualIndex implements AutoCloseable {
     private volatile boolean releaseRequested;
     private final Set<CompletableFuture<byte[]>> textRequests=new HashSet<>();
     private volatile boolean closed;
-    private volatile String error="";
+    private volatile int error;
     private volatile boolean scanning;
     private volatile boolean catalogueMode;
     private boolean scanQueued;
@@ -144,7 +144,7 @@ final class VisualIndex implements AutoCloseable {
         @Override public void run() {
             try {if(!allowed.getAsBoolean())throw new java.util.concurrent.CancellationException();store(item,bitmap,allowed);if(completion!=null)completion.complete(null);}
             catch(java.util.concurrent.CancellationException cancelled){if(completion!=null)completion.completeExceptionally(cancelled);}
-            catch(Exception|LinkageError failure){error="No se pudo analizar la miniatura local";if(completion!=null)completion.completeExceptionally(failure);}
+            catch(Exception|LinkageError failure){error=R.string.browse_visual_index_thumbnail_failed;if(completion!=null)completion.completeExceptionally(failure);}
             finally {release();}
         }
         void release(){bitmap.recycle();synchronized(VisualIndex.this){pending.remove(item.cacheKey());scheduleScan();}releaseModelIfRequested();}
@@ -154,14 +154,26 @@ final class VisualIndex implements AutoCloseable {
         if(closed||scanning)return;
         catalogueMode=false;releaseRequested=false;
         if(scanFinished){scanChannel=Long.MIN_VALUE;scanId=Long.MIN_VALUE;scanVisited=0;scanMissing=0;scanFinished=false;}
-        error="";scanning=true;scheduleScan();
+        error=0;scanning=true;scheduleScan();
     }
     synchronized void pauseAvailable(){scanning=false;catalogueEpoch++;releaseRequested=true;if(!closed&&!worker.isShutdown())try{worker.execute(this::releaseModelIfRequested);}catch(java.util.concurrent.RejectedExecutionException busy){}}
     private void releaseModelIfRequested(){if(Thread.currentThread()==workerThread&&releaseRequested&&!scanning){if(embedding!=null)embedding.close();embedding=null;releaseRequested=false;}}
     boolean scanning(){return scanning;}
-    String status(){if(!error.isEmpty())return error;return scanning?"Analizando miniaturas · "+scanVisited+" revisadas"+(scanMissing>0?" · "+scanMissing+" sin miniatura":""):scanFinished?"Análisis completado"+(scanMissing>0?" · "+scanMissing+" sin miniatura":""):"Análisis local en pausa";}
+    String status() {
+        String problem = error();
+        if (!problem.isEmpty()) return problem;
+        boolean running = scanning;
+        if (!running && !scanFinished) return context.getString(R.string.browse_visual_scan_paused);
+        int visited = scanVisited, missing = scanMissing;
+        String phase = running
+                ? context.getResources().getQuantityString(R.plurals.browse_visual_scan_progress, visited, visited)
+                : context.getString(R.string.browse_visual_scan_complete);
+        return missing > 0
+                ? context.getResources().getQuantityString(R.plurals.browse_visual_scan_missing, missing, phase, missing)
+                : phase;
+    }
     synchronized void startCatalogue(MediaCache media,BooleanSupplier allowed){
-        if(closed||scanning)return;final int epoch=++catalogueEpoch;catalogueMode=true;releaseRequested=false;scanning=true;scanFinished=false;scanVisited=0;scanMissing=0;error="";
+        if(closed||scanning)return;final int epoch=++catalogueEpoch;catalogueMode=true;releaseRequested=false;scanning=true;scanFinished=false;scanVisited=0;scanMissing=0;error=0;
         catalogueWorker.execute(()->{long channel=Long.MIN_VALUE,id=Long.MIN_VALUE;
             try{
                 while(!closed&&scanning&&epoch==catalogueEpoch&&allowed.getAsBoolean()){
@@ -169,11 +181,11 @@ final class VisualIndex implements AutoCloseable {
                     if(page.isEmpty()){scanFinished=true;break;}
                     for(Item item:page){if(closed||!scanning||epoch!=catalogueEpoch||!allowed.getAsBoolean())return;channel=item.channel;id=item.id;scanVisited++;
                         try{Bitmap bitmap=media.thumbnailOnly(item);if(closed||!scanning||epoch!=catalogueEpoch||!allowed.getAsBoolean())return;index(item,bitmap,()->!closed&&scanning&&epoch==catalogueEpoch&&allowed.getAsBoolean());}
-                        catch(SecurityException denied){error="Desbloquea la galería y comprueba la autorización del conector.";return;}
+                        catch(SecurityException denied){error=R.string.browse_visual_scan_connector_error;return;}
                         catch(Exception unavailable){scanMissing++;}
                     }
                 }
-            }catch(Exception failure){error="No se completó el análisis. Puedes reanudarlo sin repetir los elementos ya analizados.";}
+            }catch(Exception failure){error=R.string.browse_visual_scan_not_completed;}
             finally{if(epoch==catalogueEpoch){scanning=false;releaseRequested=true;try{worker.execute(this::releaseModelIfRequested);}catch(java.util.concurrent.RejectedExecutionException stopped){}}}
         });
     }
@@ -184,7 +196,7 @@ final class VisualIndex implements AutoCloseable {
     private final class ScanJob implements Runnable {
         @Override public void run() {
             try { scanBatch(); }
-            catch(Exception|LinkageError failure){error="No se pudieron analizar las miniaturas guardadas";scanning=false;}
+            catch(Exception|LinkageError failure){error=R.string.browse_visual_scan_saved_failed;scanning=false;}
             finally {synchronized(VisualIndex.this){scanQueued=false;scheduleScan();}releaseModelIfRequested();}
         }
     }
@@ -197,7 +209,7 @@ final class VisualIndex implements AutoCloseable {
             if(closed||!scanning)return;scanChannel=item.channel;scanId=item.id;scanVisited++;
             byte[] bytes;
             try {bytes=vault.get("thumb/"+item.cacheKey());}
-            catch(java.io.IOException|java.security.GeneralSecurityException corrupt){error="Algunas miniaturas guardadas no se pudieron leer";continue;}
+            catch(java.io.IOException|java.security.GeneralSecurityException corrupt){error=R.string.browse_visual_scan_saved_read_failed;continue;}
             if(bytes==null){scanMissing++;continue;}
             BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;
             BitmapFactory.decodeByteArray(bytes,0,bytes.length,options);
@@ -240,7 +252,7 @@ final class VisualIndex implements AutoCloseable {
             for(int band=0;band<buckets.length;band++)library.db.execSQL("INSERT INTO visual_buckets(model,band,bucket,channel,id) VALUES(?,?,?,?,?)",new Object[]{MODEL,band,buckets[band],item.channel,item.id});
             library.db.setTransactionSuccessful();
         } finally { library.db.endTransaction(); }
-        error="";remember(item);
+        error=0;remember(item);
     }
     private synchronized void remember(Item item){recent.put(item.cacheKey(),true);}
     private static String groupId(Item item)throws Exception {
@@ -301,6 +313,33 @@ final class VisualIndex implements AutoCloseable {
         }
         return out;
     }
+    // Topic titles already stored by earlier versions are translated at display time.
+    static String topicTitle(Context context, String stored) {
+        if (stored == null) return context.getString(R.string.browse_visual_topic_title);
+        switch (stored) {
+            case "Naturaleza": return context.getString(R.string.browse_visual_topic_nature);
+            case "Personas": return context.getString(R.string.browse_visual_topic_people);
+            case "Animales": return context.getString(R.string.browse_visual_topic_animals);
+            case "Comida": return context.getString(R.string.browse_visual_topic_food);
+            case "Espacios": return context.getString(R.string.browse_visual_topic_spaces);
+            case "Vehículos": return context.getString(R.string.browse_visual_topic_vehicles);
+            case "Texto y capturas": return context.getString(R.string.browse_visual_topic_documents);
+            case "Arte y dibujos": return context.getString(R.string.browse_visual_topic_art);
+            case "Objetos": return context.getString(R.string.browse_visual_topic_objects);
+            case "Ropa": return context.getString(R.string.browse_visual_topic_clothing);
+            case "Deporte": return context.getString(R.string.browse_visual_topic_sports);
+            case "Celebraciones": return context.getString(R.string.browse_visual_topic_celebrations);
+            default:
+                String prefix = "Grupo visual ";
+                if (!stored.startsWith(prefix)) return stored;
+                try {
+                    return context.getString(R.string.browse_visual_topic_group, Long.parseLong(stored.substring(prefix.length())));
+                } catch (NumberFormatException invalidOrdinal) {
+                    return stored;
+                }
+        }
+    }
+
     List<Topic> topics(int limit){
         checkLimit(limit);List<Topic> out=new ArrayList<>();
         try(Cursor c=library.db.rawQuery("SELECT "+ITEM+",f.topic,count(*),t.title FROM visual_features f JOIN visual_embeddings e ON e.channel=f.channel AND e.id=f.id AND e.model=f.model"+VALID+" JOIN visual_theme_groups t ON t.group_id=f.topic AND t.model=f.model WHERE f.model=? GROUP BY f.topic ORDER BY count(*) DESC LIMIT ?",new String[]{MODEL,""+limit})){
@@ -341,7 +380,10 @@ final class VisualIndex implements AutoCloseable {
     int indexedCount() {
         try(Cursor cursor=library.db.rawQuery("SELECT count(*) FROM visual_embeddings e"+VALID+" WHERE e.model=?",new String[]{MODEL})){cursor.moveToFirst();return cursor.getInt(0);}
     }
-    String error(){return error;}
+    String error() {
+        int problem = error;
+        return problem != 0 ? context.getString(problem) : "";
+    }
     private static void checkLimit(int limit){if(limit<1||limit>96)throw new IllegalArgumentException("Límite visual de 1 a 96");}
 
     @Override public void close() {

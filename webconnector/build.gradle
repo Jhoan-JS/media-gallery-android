@@ -27,4 +27,7 @@ android {
 }
 // The connector uses Java and Android APIs, so it does not need AGP's implicit Kotlin runtime.
 configurations.configureEach { exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib' }
-dependencies { testImplementation 'junit:junit:4.13.2' }
+dependencies {
+    implementation project(':connector-ui')
+    testImplementation 'junit:junit:4.13.2'
+}

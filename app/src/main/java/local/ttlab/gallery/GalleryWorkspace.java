@@ -113,7 +113,7 @@ final class GalleryWorkspace {
             row.addView(source, new LinearLayout.LayoutParams(-2, activity.dp(48)));
         }
         if (settings != null) {
-            ImageButton gear = GalleryUi.icon(activity, R.drawable.ic_gallery_settings, "Ajustes");
+            ImageButton gear = GalleryUi.icon(activity, R.drawable.ic_gallery_settings, activity.getString(R.string.lib_settings));
             gear.setOnClickListener(view -> settings.run());
             row.addView(gear);
         }

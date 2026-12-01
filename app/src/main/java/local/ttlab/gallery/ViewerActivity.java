@@ -51,20 +51,20 @@ public final class ViewerActivity extends SecureActivity {
         keys=validKeys(b==null?getIntent().getLongArrayExtra("viewer-keys"):b.getLongArray("viewer-keys"));
         FrameLayout body=new FrameLayout(this);body.setBackgroundColor(android.graphics.Color.BLACK);image=new ZoomImage(this,direction->move(direction));image.setTag("viewer-image");image.setFocusable(true);image.setOnClickListener(v->setControlsVisible(videoOverlay.getVisibility()!=View.VISIBLE));body.addView(image,new FrameLayout.LayoutParams(-1,-1));
         surface=new SurfaceView(this);surface.setSecure(true);surface.setVisibility(View.GONE);body.addView(surface,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));body.addOnLayoutChangeListener((v,l,t,r,bt,ol,ot,or,ob)->{fitVideo();fitImage();});initVideoGestures();
-        gestureLayer=new View(this){@Override public boolean onTouchEvent(MotionEvent e){return videoTouch(e,false);}@Override public boolean performClick(){super.performClick();return true;}};gestureLayer.setTag("video-gestures");gestureLayer.setFocusable(true);gestureLayer.setVisibility(View.GONE);gestureLayer.setOnClickListener(v->setControlsVisible(videoOverlay.getVisibility()!=View.VISIBLE));gestureLayer.setContentDescription("Video. Toca para mostrar controles; desliza para cambiar de archivo.");body.addView(gestureLayer,new FrameLayout.LayoutParams(-1,-1));
+        gestureLayer=new View(this){@Override public boolean onTouchEvent(MotionEvent e){return videoTouch(e,false);}@Override public boolean performClick(){super.performClick();return true;}};gestureLayer.setTag("video-gestures");gestureLayer.setFocusable(true);gestureLayer.setVisibility(View.GONE);gestureLayer.setOnClickListener(v->setControlsVisible(videoOverlay.getVisibility()!=View.VISIBLE));gestureLayer.setContentDescription(getString(R.string.view_video_gestures));body.addView(gestureLayer,new FrameLayout.LayoutParams(-1,-1));
         videoOverlay=new FrameLayout(this);videoOverlay.setTag("video-overlay");body.addView(videoOverlay,new FrameLayout.LayoutParams(-1,-1));
         LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);bar.setPadding(dp(8),dp(4),dp(8),dp(4));bar.setMinimumHeight(dp(56));bar.setBackgroundColor(0xbc141715);topBar=bar;bar.addOnLayoutChangeListener((v,l,t,r,bt,ol,ot,or,ob)->{fitImage();fitVideo();});
-        ImageButton back=GalleryUi.icon(this,R.drawable.ic_viewer_back,"Volver a la biblioteca");back.setOnClickListener(v->finish());bar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));LinearLayout heading=new LinearLayout(this);heading.setOrientation(LinearLayout.VERTICAL);heading.setPadding(dp(8),0,dp(8),0);title=GalleryUi.text(this,"Archivo",17,getColor(R.color.gallery_foreground));title.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);heading.addView(title);heading.addView(GalleryUi.text(this,SourceId.label(state.key),12,getColor(R.color.gallery_muted)));bar.addView(heading,new LinearLayout.LayoutParams(0,-2,1));more=GalleryUi.icon(this,R.drawable.ic_gallery_more,"Opciones del archivo");more.setOnClickListener(v->showOptions());bar.addView(more,new LinearLayout.LayoutParams(dp(48),dp(48)));videoOverlay.addView(bar,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
+        ImageButton back=GalleryUi.icon(this,R.drawable.ic_viewer_back,getString(R.string.view_library_back));back.setOnClickListener(v->finish());bar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));LinearLayout heading=new LinearLayout(this);heading.setOrientation(LinearLayout.VERTICAL);heading.setPadding(dp(8),0,dp(8),0);title=GalleryUi.text(this,getString(R.string.view_file),17,getColor(R.color.gallery_foreground));title.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);heading.addView(title);heading.addView(GalleryUi.text(this,UiSource.label(this, state.key),12,getColor(R.color.gallery_muted)));bar.addView(heading,new LinearLayout.LayoutParams(0,-2,1));more=GalleryUi.icon(this,R.drawable.ic_gallery_more,getString(R.string.view_file_options));more.setOnClickListener(v->showOptions());bar.addView(more,new LinearLayout.LayoutParams(dp(48),dp(48)));videoOverlay.addView(bar,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
         surface.getHolder().addCallback(new SurfaceHolder.Callback(){public void surfaceCreated(SurfaceHolder h){surfaceReady=true;startVideo();}public void surfaceChanged(SurfaceHolder h,int f,int w,int height){}public void surfaceDestroyed(SurfaceHolder h){surfaceReady=false;if(player!=null&&prepared&&!awaitingSeek)try{resumePosition=PlaybackProgress.resume(player.getCurrentPosition(),player.getDuration(),playbackCompleted);}catch(IllegalStateException ignored){}persistPlayback();releaseVideo();}});
-        centerControls=new LinearLayout(this);centerControls.setTag("video-center-controls");centerControls.setGravity(Gravity.CENTER);centerControls.setVisibility(View.GONE);play=GalleryUi.icon(this,R.drawable.ic_viewer_play,"Reproducir");play.setEnabled(false);play.setPadding(dp(20),dp(20),dp(20),dp(20));play.setBackground(GalleryUi.background(0xc0000000,dp(36)));centerControls.addView(play,new LinearLayout.LayoutParams(dp(72),dp(72)));videoOverlay.addView(centerControls,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));play.setOnClickListener(v->togglePlay());play.setOnTouchListener((v,e)->videoTouch(e,true));
+        centerControls=new LinearLayout(this);centerControls.setTag("video-center-controls");centerControls.setGravity(Gravity.CENTER);centerControls.setVisibility(View.GONE);play=GalleryUi.icon(this,R.drawable.ic_viewer_play,getString(R.string.view_play));play.setEnabled(false);play.setPadding(dp(20),dp(20),dp(20),dp(20));play.setBackground(GalleryUi.background(0xc0000000,dp(36)));centerControls.addView(play,new LinearLayout.LayoutParams(dp(72),dp(72)));videoOverlay.addView(centerControls,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));play.setOnClickListener(v->togglePlay());play.setOnTouchListener((v,e)->videoTouch(e,true));
         LinearLayout footer=new LinearLayout(this);footer.setOrientation(LinearLayout.VERTICAL);footer.setBackgroundColor(0xbc141715);bottomBar=footer;footer.addOnLayoutChangeListener((v,l,t,r,bt,ol,ot,or,ob)->{fitImage();fitVideo();});transport=new LinearLayout(this);transport.setGravity(Gravity.CENTER_VERTICAL);transport.setPadding(dp(16),0,dp(16),dp(4));transport.setVisibility(View.GONE);
-        currentTime=GalleryUi.text(this,"0:00",12,getColor(R.color.gallery_foreground));currentTime.setPadding(dp(4),0,dp(4),0);transport.addView(currentTime,new LinearLayout.LayoutParams(-2,-2));seek=new SeekBar(this);seek.setContentDescription("Posición del video");seek.setProgressTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_primary)));seek.setThumbTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_primary)));seek.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_outline)));transport.addView(seek,new LinearLayout.LayoutParams(0,dp(48),1));totalTime=GalleryUi.text(this,"0:00",12,getColor(R.color.gallery_foreground));transport.addView(totalTime,new LinearLayout.LayoutParams(-2,-2));footer.addView(transport);
+        currentTime=GalleryUi.text(this,time(0),12,getColor(R.color.gallery_foreground));currentTime.setPadding(dp(4),0,dp(4),0);transport.addView(currentTime,new LinearLayout.LayoutParams(-2,-2));seek=new SeekBar(this);seek.setContentDescription(getString(R.string.view_video_position));seek.setProgressTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_primary)));seek.setThumbTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_primary)));seek.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_outline)));transport.addView(seek,new LinearLayout.LayoutParams(0,dp(48),1));totalTime=GalleryUi.text(this,time(0),12,getColor(R.color.gallery_foreground));transport.addView(totalTime,new LinearLayout.LayoutParams(-2,-2));footer.addView(transport);
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             public void onStartTrackingTouch(SeekBar s){dragging=true;watch.resetSample();handler.removeCallbacks(hideControls);showScrubPreview(s.getProgress());}
             public void onStopTrackingTouch(SeekBar s){dragging=false;clearScrubPreview();watch.resetSample();if(player!=null&&prepared&&!awaitingSeek)try{playbackCompleted=false;player.seekTo(s.getProgress(),MediaPlayer.SEEK_CLOSEST_SYNC);}catch(IllegalStateException error){showError();}showControls();}
             public void onProgressChanged(SeekBar s,int p,boolean user){if(user){elapsed(p);if(dragging)showScrubPreview(p);}}
         });
-        status=GalleryUi.text(this,"Cargando archivo…",12,getColor(R.color.gallery_muted));status.setMaxLines(4);status.setPadding(dp(16),dp(4),dp(16),dp(8));status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);footer.addView(status);
+        status=GalleryUi.text(this,getString(R.string.view_loading_file),12,getColor(R.color.gallery_muted));status.setMaxLines(4);status.setPadding(dp(16),dp(4),dp(16),dp(8));status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);footer.addView(status);
         videoOverlay.addView(footer,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
         scrubPreview=new ImageView(this);
         scrubPreview.setTag("scrub-preview-frame");
@@ -76,8 +76,8 @@ public final class ViewerActivity extends SecureActivity {
         FrameLayout.LayoutParams previewLayout=new FrameLayout.LayoutParams(dp(144),dp(90),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
         previewLayout.bottomMargin=dp(64);
         videoOverlay.addView(scrubPreview,previewLayout);
-        progress=new ProgressBar(this);progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_primary)));progress.setContentDescription("Cargando archivo");body.addView(progress,new FrameLayout.LayoutParams(dp(28),dp(28),Gravity.CENTER));skipFeedback=GalleryUi.text(this,"",16,getColor(R.color.gallery_foreground));skipFeedback.setTag("video-skip-feedback");skipFeedback.setGravity(Gravity.CENTER);skipFeedback.setPadding(dp(16),dp(12),dp(16),dp(12));skipFeedback.setBackground(GalleryUi.background(0xc0000000,dp(12)));skipFeedback.setVisibility(View.GONE);skipFeedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(skipFeedback,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
-        View.AccessibilityDelegate navigation=new View.AccessibilityDelegate(){@Override public void onInitializeAccessibilityNodeInfo(View host,android.view.accessibility.AccessibilityNodeInfo info){super.onInitializeAccessibilityNodeInfo(host,info);if(after!=null||canExtendWeb())info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,"Archivo siguiente"));if(before!=null)info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,"Archivo anterior"));info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_CONTEXT_CLICK.getId(),"Opciones del archivo"));}@Override public boolean performAccessibilityAction(View host,int action,Bundle args){if(action==android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD){move(1);return true;}if(action==android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD){move(-1);return true;}if(action==android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_CONTEXT_CLICK.getId()){showOptions();return true;}return super.performAccessibilityAction(host,action,args);}};image.setAccessibilityDelegate(navigation);gestureLayer.setAccessibilityDelegate(navigation);content(body);
+        progress=new ProgressBar(this);progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(getColor(R.color.gallery_primary)));progress.setContentDescription(getString(R.string.view_loading_file_a11y));body.addView(progress,new FrameLayout.LayoutParams(dp(28),dp(28),Gravity.CENTER));skipFeedback=GalleryUi.text(this,"",16,getColor(R.color.gallery_foreground));skipFeedback.setTag("video-skip-feedback");skipFeedback.setGravity(Gravity.CENTER);skipFeedback.setPadding(dp(16),dp(12),dp(16),dp(12));skipFeedback.setBackground(GalleryUi.background(0xc0000000,dp(12)));skipFeedback.setVisibility(View.GONE);skipFeedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(skipFeedback,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
+        View.AccessibilityDelegate navigation=new View.AccessibilityDelegate(){@Override public void onInitializeAccessibilityNodeInfo(View host,android.view.accessibility.AccessibilityNodeInfo info){super.onInitializeAccessibilityNodeInfo(host,info);if(after!=null||canExtendWeb())info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,getString(R.string.view_next_file)));if(before!=null)info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD,getString(R.string.view_previous_file)));info.addAction(new android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_CONTEXT_CLICK.getId(),getString(R.string.view_file_options)));}@Override public boolean performAccessibilityAction(View host,int action,Bundle args){if(action==android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD){move(1);return true;}if(action==android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD){move(-1);return true;}if(action==android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_CONTEXT_CLICK.getId()){showOptions();return true;}return super.performAccessibilityAction(host,action,args);}};image.setAccessibilityDelegate(navigation);gestureLayer.setAccessibilityDelegate(navigation);content(body);
     }
     private void initVideoGestures(){
         videoPinch=new ScaleGestureDetector(this,new ScaleGestureDetector.SimpleOnScaleGestureListener(){@Override public boolean onScale(ScaleGestureDetector detector){zoomVideo(VideoGesture.scale(videoZoom,detector.getScaleFactor()));return true;}});
@@ -99,13 +99,20 @@ public final class ViewerActivity extends SecureActivity {
     }
     private void cancelDetector(GestureDetector detector,MotionEvent event){MotionEvent cancel=MotionEvent.obtain(event);cancel.setAction(MotionEvent.ACTION_CANCEL);detector.onTouchEvent(cancel);cancel.recycle();}
     private android.media.PlaybackParams params(float rate){return new android.media.PlaybackParams().allowDefaults().setPitch(1).setSpeed(rate);}
-    private void effectiveSpeed(float rate){if(player==null||!prepared||awaitingSeek)return;try{if(player.isPlaying())player.setPlaybackParams(params(rate));}catch(IllegalArgumentException|IllegalStateException unsupported){Toast.makeText(this,"Esta velocidad no está disponible para este video",Toast.LENGTH_SHORT).show();}}
-    private void startAtSpeed(){try{player.setPlaybackParams(params(playbackSpeed));player.start();}catch(IllegalArgumentException unsupported){player.start();Toast.makeText(this,"El reproductor usará su velocidad compatible",Toast.LENGTH_SHORT).show();}}
-    private void boost(){if(videoMultiple||levelSide!=0||videoZoom>1.01f||player==null||!prepared||awaitingSeek)return;try{if(!player.isPlaying())return;boosted=true;watch.resetSample();effectiveSpeed(2);feedback("2× mientras mantienes pulsado");handler.removeCallbacks(hideControls);}catch(IllegalStateException unavailable){}}
+    private void effectiveSpeed(float rate){if(player==null||!prepared||awaitingSeek)return;try{if(player.isPlaying())player.setPlaybackParams(params(rate));}catch(IllegalArgumentException|IllegalStateException unsupported){Toast.makeText(this,getString(R.string.view_speed_unavailable),Toast.LENGTH_SHORT).show();}}
+    private void startAtSpeed(){try{player.setPlaybackParams(params(playbackSpeed));player.start();}catch(IllegalArgumentException unsupported){player.start();Toast.makeText(this,getString(R.string.view_speed_fallback),Toast.LENGTH_SHORT).show();}}
+    private void boost(){if(videoMultiple||levelSide!=0||videoZoom>1.01f||player==null||!prepared||awaitingSeek)return;try{if(!player.isPlaying())return;boosted=true;watch.resetSample();effectiveSpeed(2);feedback(getString(R.string.view_speed_boost));handler.removeCallbacks(hideControls);}catch(IllegalStateException unavailable){}}
     private void stopBoost(){if(!boosted)return;boosted=false;watch.resetSample();effectiveSpeed(playbackSpeed);if(skipFeedback!=null)skipFeedback.setVisibility(View.GONE);if(previewActive&&videoOverlay!=null&&videoOverlay.getVisibility()==View.VISIBLE)showControls();}
-    private void chooseSpeed(){stopBoost();float[] speeds={.5f,.75f,1,1.25f,1.5f,1.75f,2};GalleryUi.menu(this,"Velocidad · "+String.valueOf(playbackSpeed).replace('.',',')+"×",new String[]{"0,5×","0,75×","1×","1,25×","1,5×","1,75×","2×"},n->{playbackSpeed=speeds[n];watch.resetSample();effectiveSpeed(playbackSpeed);final float selected=playbackSpeed;final State origin=state;origin.database.execute(()->{try{origin.library.setSetting("player-speed",Float.toString(selected));}catch(Exception failure){runOnUiThread(()->{if(!isDestroyed())Toast.makeText(this,"No se pudo guardar la velocidad",Toast.LENGTH_SHORT).show();});}});showControls();});}
+    private void chooseSpeed(){stopBoost();float[] speeds={.5f,.75f,1,1.25f,1.5f,1.75f,2};
+        String[] labels=new String[speeds.length];
+        for(int i=0;i<speeds.length;i++)labels[i]=speedLabel(speeds[i]);
+        GalleryUi.menu(this,getString(R.string.view_speed_menu, speedLabel(playbackSpeed)),labels,n->{playbackSpeed=speeds[n];watch.resetSample();effectiveSpeed(playbackSpeed);final float selected=playbackSpeed;final State origin=state;origin.database.execute(()->{try{origin.library.setSetting("player-speed",Float.toString(selected));}catch(Exception failure){runOnUiThread(()->{if(!isDestroyed())Toast.makeText(this,getString(R.string.view_speed_not_saved),Toast.LENGTH_SHORT).show();});}});showControls();});}
+    private String speedLabel(float speed){
+        java.text.NumberFormat format=java.text.NumberFormat.getNumberInstance(getResources().getConfiguration().getLocales().get(0));
+        return getString(R.string.view_rate, format.format(speed));
+    }
     private float brightness(){float value=getWindow().getAttributes().screenBrightness;return value>=0?value:android.provider.Settings.System.getInt(getContentResolver(),android.provider.Settings.System.SCREEN_BRIGHTNESS,128)/255f;}
-    private void adjustLevel(int side,float value){if(side<0){value=Math.max(.05f,value);WindowManager.LayoutParams attributes=getWindow().getAttributes();attributes.screenBrightness=Math.max(.05f,value);getWindow().setAttributes(attributes);}else{videoVolume=value;if(player!=null)try{player.setVolume(value,value);}catch(IllegalStateException ignored){}}feedback((side<0?"Brillo ":"Volumen del video ")+Math.round(value*100)+" %");}
+    private void adjustLevel(int side,float value){if(side<0){value=Math.max(.05f,value);WindowManager.LayoutParams attributes=getWindow().getAttributes();attributes.screenBrightness=Math.max(.05f,value);getWindow().setAttributes(attributes);}else{videoVolume=value;if(player!=null)try{player.setVolume(value,value);}catch(IllegalStateException ignored){}}feedback(getString(side<0?R.string.view_brightness_level:R.string.view_video_volume_level, Math.round(value*100)));}
     private void feedback(String value) { feedback(value, 1200); }
 
     private void feedback(String value, int millis) {
@@ -117,23 +124,23 @@ public final class ViewerActivity extends SecureActivity {
         handler.removeCallbacks(hideSkipFeedback);
         if (millis > 0) handler.postDelayed(hideSkipFeedback, millis);
     }
-    private void levelOptions(){GalleryUi.menu(this,"Controles del video",new String[]{"Brillo de esta ventana","Volumen del video","Cómo usar los gestos"},n->{if(n==2){android.app.AlertDialog guide=new SecureDialogs.Builder(this).setTitle("Gestos del video").setMessage("Desliza horizontalmente para cambiar de archivo. Doble toque central amplía/restablece; laterales ±10 segundos. Pellizca para ajustar el zoom. Sin zoom, desliza verticalmente a izquierda para brillo o a derecha para volumen. Mantén pulsado el video en reproducción para acelerar a 2×; al soltar vuelve a tu velocidad.").setPositiveButton("Cerrar",null).create();trackPrivateDialog(guide);guide.show();return;}SeekBar slider=new SeekBar(this);slider.setMax(100);slider.setProgress(Math.round((n==0?brightness():videoVolume)*100));slider.setContentDescription(n==0?"Brillo de esta ventana":"Volumen del video");slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}public void onProgressChanged(SeekBar s,int value,boolean user){if(user)adjustLevel(n==0?-1:1,value/100f);}});android.app.AlertDialog dialog=new SecureDialogs.Builder(this).setTitle(n==0?"Brillo de esta ventana":"Volumen del video").setView(slider).setPositiveButton("Cerrar",null).create();trackPrivateDialog(dialog);dialog.show();});}
+    private void levelOptions(){GalleryUi.menu(this,getString(R.string.view_video_controls),new String[]{getString(R.string.view_window_brightness),getString(R.string.view_video_volume),getString(R.string.view_gesture_help)},n->{if(n==2){android.app.AlertDialog guide=new SecureDialogs.Builder(this).setTitle(getString(R.string.view_gesture_title)).setMessage(getString(R.string.view_gesture_text)).setPositiveButton(getString(R.string.view_close),null).create();trackPrivateDialog(guide);guide.show();return;}SeekBar slider=new SeekBar(this);slider.setMax(100);slider.setProgress(Math.round((n==0?brightness():videoVolume)*100));slider.setContentDescription(n==0?getString(R.string.view_window_brightness):getString(R.string.view_video_volume));slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}public void onProgressChanged(SeekBar s,int value,boolean user){if(user)adjustLevel(n==0?-1:1,value/100f);}});android.app.AlertDialog dialog=new SecureDialogs.Builder(this).setTitle(n==0?getString(R.string.view_window_brightness):getString(R.string.view_video_volume)).setView(slider).setPositiveButton(getString(R.string.view_close),null).create();trackPrivateDialog(dialog);dialog.show();});}
     private void zoomVideo(float factor){videoZoom=Math.max(1,Math.min(4,factor));surface.setScaleX(videoZoom);surface.setScaleY(videoZoom);if(videoZoom==1){surface.setTranslationX(0);surface.setTranslationY(0);}}
     private void showOptions(){
         if(!previewActive||!state.unlocked)return;
         stopBoost();
         Item opened=item;
         if(opened==null){
-            if(loadFailed)GalleryUi.menu(this,"Archivo",new String[]{"Reintentar","Cerrar visor"},n->{if(n==0)load();else finish();});
-            else GalleryUi.menu(this,"Archivo",new String[]{"Cerrar visor"},n->finish());
+            if(loadFailed)GalleryUi.menu(this,getString(R.string.view_file),new String[]{getString(R.string.view_retry),getString(R.string.view_close_viewer)},n->{if(n==0)load();else finish();});
+            else GalleryUi.menu(this,getString(R.string.view_file),new String[]{getString(R.string.view_close_viewer)},n->finish());
             return;
         }
         java.util.List<String> options=new java.util.ArrayList<>(java.util.Arrays.asList(
-            favoriteValue?"Quitar de Favoritos":"Añadir a Favoritos",laterValue?"Quitar de Ver después":"Ver después",
-            SourceId.web(state.key)?"Etiquetas del sitio":UiSource.isLocal(this)?"Eliminar copia importada":"Guardar sin conexión","Organizar",opened.video()?"Reproducción":"Ajustar imagen","Información"));
-        if(loadFailed)options.add(0,"Reintentar");
+            favoriteValue?getString(R.string.view_remove_favorite):getString(R.string.view_add_favorite),laterValue?getString(R.string.view_remove_later):getString(R.string.view_watch_later),
+            SourceId.web(state.key)?getString(R.string.view_site_tags):UiSource.isLocal(this)?getString(R.string.view_remove_imported):getString(R.string.view_save_offline),getString(R.string.view_organize),opened.video()?getString(R.string.view_playback):getString(R.string.view_fit_image),getString(R.string.view_information)));
+        if(loadFailed)options.add(0,getString(R.string.view_retry));
         boolean retryShown=loadFailed;
-        GalleryUi.menu(this,"Archivo",options.toArray(new String[0]),index->{
+        GalleryUi.menu(this,getString(R.string.view_file),options.toArray(new String[0]),index->{
             if(item!=opened)return;
             if(retryShown&&index==0){load();return;}
             switch(index-(retryShown?1:0)){
@@ -158,10 +165,10 @@ public final class ViewerActivity extends SecureActivity {
             runOnUiThread(() -> {
                 if (!current(generation, opened)) return;
                 if (options.length == 0) {
-                    feedback("Sin etiquetas disponibles");
+                    feedback(getString(R.string.view_no_tags));
                     return;
                 }
-                GalleryUi.menu(this, "Etiquetas del sitio", options,
+                GalleryUi.menu(this, getString(R.string.view_site_tags), options,
                         selected -> showWebTagActions(options[selected], opened, generation));
             });
         });
@@ -169,13 +176,13 @@ public final class ViewerActivity extends SecureActivity {
 
     private void showWebTagActions(String tag, Item opened, int generation) {
         if (!current(generation, opened)) return;
-        GalleryUi.menu(this, tag, new String[]{"Añadir a la búsqueda", "Excluir de la búsqueda",
-                "Buscar solo esta etiqueta"}, action -> {
+        GalleryUi.menu(this, tag, new String[]{getString(R.string.view_tag_add), getString(R.string.view_tag_exclude),
+                getString(R.string.view_tag_only)}, action -> {
             if (!current(generation, opened)) return;
             String base = action == 2 ? "" : WebCatalogue.tagsForQuery(state, filter.webQuery);
             String result = WebTags.edit(base, tag, action == 1);
             if (result == null) {
-                feedback("Usa hasta ocho etiquetas e incluye al menos una.", 4200);
+                feedback(getString(R.string.view_tag_limit), 4200);
                 return;
             }
             setResult(RESULT_OK, new Intent().putExtra("web-query", result));
@@ -183,9 +190,9 @@ public final class ViewerActivity extends SecureActivity {
         });
     }
     private void organize(Item opened){
-        String archive=archivedValue?"Mostrar en Biblioteca":"Archivar";
-        String[] options=opened.video()?new String[]{"Álbumes","Etiquetas","Marcadores","Portada del video",archive}:new String[]{"Álbumes","Etiquetas",archive};
-        GalleryUi.menu(this,"Organizar",options,n->{
+        String archive=archivedValue?getString(R.string.view_show_in_library):getString(R.string.view_archive);
+        String[] options=opened.video()?new String[]{getString(R.string.view_albums),getString(R.string.view_tags),getString(R.string.view_bookmarks),getString(R.string.view_video_cover),archive}:new String[]{getString(R.string.view_albums),getString(R.string.view_tags),archive};
+        GalleryUi.menu(this,getString(R.string.view_organize),options,n->{
             if(item!=opened)return;
             if(n<2)PersonalUi.memberships(this,state,java.util.Collections.singletonList(opened),n,()->{});
             else if(n==options.length-1)toggleFlag("archive");
@@ -194,29 +201,29 @@ public final class ViewerActivity extends SecureActivity {
         });
     }
     private void playbackOptions(Item opened){
-        GalleryUi.menu(this,"Reproducción",new String[]{"Desde el principio","Velocidad de reproducción","Brillo, volumen y gestos"},n->{
+        GalleryUi.menu(this,getString(R.string.view_playback),new String[]{getString(R.string.view_from_beginning),getString(R.string.view_playback_speed),getString(R.string.view_level_controls)},n->{
             if(item!=opened)return;
             if(n==0)restartVideo();else if(n==1)chooseSpeed();else levelOptions();
         });
     }
     private void showInformation(Item opened){
-        android.app.AlertDialog info=new SecureDialogs.Builder(this).setTitle(opened.label())
-            .setMessage(SourceId.label(state.key)+"\n"+metadata()+(readyMillis>=0?"\nPreparación observada: "+readyMillis+" ms":"")+(frameMillis>=0?"\nPrimer cuadro observado: "+frameMillis+" ms":""))
-            .setPositiveButton("Cerrar",null).create();
+        android.app.AlertDialog info=new SecureDialogs.Builder(this).setTitle(opened.label(this))
+            .setMessage(UiSource.label(this, state.key)+"\n"+metadata()+(readyMillis>=0?"\n"+getString(R.string.view_ready_time, readyMillis):"")+(frameMillis>=0?"\n"+getString(R.string.view_first_frame_time, frameMillis):""))
+            .setPositiveButton(getString(R.string.view_close),null).create();
         trackPrivateDialog(info);info.show();
     }
     private void confirmRemoveCopy(Item opened){
         State origin=state;long unlock=unlockEpoch();
-        android.app.AlertDialog confirm=new SecureDialogs.Builder(this).setTitle("¿Eliminar la copia importada?")
-            .setMessage("Se eliminará la copia cifrada y sus marcas de Archivos propios. El archivo de origen seguirá en su ubicación.")
-            .setNegativeButton("Conservar",null).setPositiveButton("Eliminar copia",(d,w)->{
+        android.app.AlertDialog confirm=new SecureDialogs.Builder(this).setTitle(getString(R.string.view_remove_imported_title))
+            .setMessage(getString(R.string.view_remove_imported_message))
+            .setNegativeButton(getString(R.string.view_keep),null).setPositiveButton(getString(R.string.view_remove_copy),(d,w)->{
                 if(item!=opened||!biometricCurrent(unlock))return;
                 origin.database.execute(()->{
                     try{
                         LocalFiles.remove(origin,opened);
                         runOnUiThread(()->{if(item==opened&&!isDestroyed())finish();});
                     }catch(Exception failure){
-                        runOnUiThread(()->{if(biometricCurrent(unlock))Toast.makeText(this,"No se pudo quitar la copia por completo. Vuelve a abrir la biblioteca.",Toast.LENGTH_LONG).show();});
+                        runOnUiThread(()->{if(biometricCurrent(unlock))Toast.makeText(this,getString(R.string.view_remove_copy_failed),Toast.LENGTH_LONG).show();});
                     }
                 });
             }).create();
@@ -305,10 +312,10 @@ public final class ViewerActivity extends SecureActivity {
         Item opened=item;
         if(opened==null||!opened.video())return;
         int generation=epoch;
-        GalleryUi.menu(this,"Portada del video",new String[]{"Guardar fotograma actual","Restaurar portada automática"},choice->{
+        GalleryUi.menu(this,getString(R.string.view_video_cover),new String[]{getString(R.string.view_save_frame),getString(R.string.view_restore_auto_cover)},choice->{
             if(!current(generation,opened))return;
             if(choice==0&&(!prepared||player==null||awaitingSeek||frameMillis<0)){
-                Toast.makeText(this,"Espera a que aparezca el video",Toast.LENGTH_SHORT).show();
+                Toast.makeText(this,getString(R.string.view_wait_for_video),Toast.LENGTH_SHORT).show();
                 return;
             }
             if(coverWork!=null&&!coverWork.isDone())return;
@@ -325,16 +332,16 @@ public final class ViewerActivity extends SecureActivity {
                             frame=origin.media.videoFrame(opened,position,384,true,stopped);
                             origin.media.saveCover(opened,frame,stopped);
                         }else origin.media.resetCover(opened,stopped);
-                        coverMessage(generation,opened,choice==0?"Portada guardada":"Portada automática restaurada");
+                        coverMessage(generation,opened,choice==0?getString(R.string.view_cover_saved):getString(R.string.view_cover_restored));
                     } catch(Exception unavailable) {
-                        String detail=choice==1?"No se pudo restaurar la portada":offline
-                            ?"No se pudo guardar este fotograma. Prueba otro momento del video."
-                            :"No se pudo guardar este fotograma. Guarda el video sin conexión e inténtalo de nuevo.";
+                        String detail=choice==1?getString(R.string.view_cover_restore_failed):offline
+                            ?getString(R.string.view_cover_save_failed)
+                            :getString(R.string.view_cover_save_offline);
                         coverMessage(generation,opened,detail);
                     } finally {if(frame!=null)frame.recycle();}
                 });
             } catch(java.util.concurrent.RejectedExecutionException busy) {
-                coverMessage(generation,opened,"Espera un momento y vuelve a intentarlo");
+                coverMessage(generation,opened,getString(R.string.view_wait_retry));
             }
         });
     }
@@ -344,7 +351,7 @@ public final class ViewerActivity extends SecureActivity {
     }
 
     private void showBookmarks(){
-        if(item==null||!item.video()||player==null||!prepared||awaitingSeek){Toast.makeText(this,"Espera a que el video esté listo",Toast.LENGTH_SHORT).show();return;}
+        if(item==null||!item.video()||player==null||!prepared||awaitingSeek){Toast.makeText(this,getString(R.string.view_video_not_ready),Toast.LENGTH_SHORT).show();return;}
         final Item opened=item;final int generation=epoch;final VideoPlayer currentPlayer=player;
         PersonalUi.bookmarks(this,state,opened,currentPlayer.getCurrentPosition(),currentPlayer.getDuration(),position->{if(current(generation,opened)&&player==currentPlayer&&prepared){watch.resetSample();playbackCompleted=false;currentPlayer.seekTo(position,MediaPlayer.SEEK_CLOSEST);seek.setProgress(position);elapsed(position);showControls();}});
     }
@@ -374,7 +381,7 @@ public final class ViewerActivity extends SecureActivity {
     private void load(){
         if(closed||!previewActive||state==null||!state.unlocked)return;
         undo.clear();persistPlayback();cancelRequest();releaseVideo();loadStarted=android.os.SystemClock.elapsedRealtime();readyMillis=frameMillis=-1;final int generation=epoch;final int channel=currentChannel,id=currentId;final State origin=state;
-        item=null;flagEdits.clear();before=after=null;openedQueued=false;viewedQueued=false;watch=new PlaybackWatch();loading=true;loadFailed=false;awaitingSeek=false;image.clear();surface.setVisibility(View.GONE);image.setVisibility(View.VISIBLE);gestureLayer.setVisibility(View.GONE);centerControls.setVisibility(View.GONE);transport.setVisibility(View.GONE);progress.setVisibility(View.VISIBLE);skipFeedback.setVisibility(View.GONE);title.setText("Archivo");status.setMaxLines(2);status.setText("Cargando archivo…");status.setVisibility(View.VISIBLE);showControls();
+        item=null;flagEdits.clear();before=after=null;openedQueued=false;viewedQueued=false;watch=new PlaybackWatch();loading=true;loadFailed=false;awaitingSeek=false;image.clear();surface.setVisibility(View.GONE);image.setVisibility(View.VISIBLE);gestureLayer.setVisibility(View.GONE);centerControls.setVisibility(View.GONE);transport.setVisibility(View.GONE);progress.setVisibility(View.VISIBLE);skipFeedback.setVisibility(View.GONE);title.setText(getString(R.string.view_file));status.setMaxLines(2);status.setText(getString(R.string.view_loading_file));status.setVisibility(View.VISIBLE);showControls();
         loadTimeout=()->{if(!closed&&epoch==generation&&loading){if(webPrepare!=null)webPrepare.cancel();cancel(mediaWork);cancel(prepareWork);showError();}};handler.postDelayed(loadTimeout,WebSource.GELBOORU.equals(origin.key)?45000:30000);
         final android.os.CancellationSignal remote=SourceId.web(origin.key)?new android.os.CancellationSignal():null;
         webPrepare=remote;
@@ -388,10 +395,10 @@ public final class ViewerActivity extends SecureActivity {
             }
             Item found=remote==null||row==null?row:((WebSource)origin.source).prepare(row,remote);
             if(!filter.stackKey.isEmpty()&&(found==null||!filter.stackKey.equals(found.contentKey)||!filter.stackMime.equals(found.mime)||filter.stackSize!=found.size)){
-                runOnUiThread(()->{if(!closed&&previewActive&&origin.unlocked&&epoch==generation){showError();status.setText("El archivo cambió y ya no pertenece a esta pila. Vuelve a la lista para actualizarla.");}});return;
+                runOnUiThread(()->{if(!closed&&previewActive&&origin.unlocked&&epoch==generation){showError();status.setText(getString(R.string.view_stack_changed));}});return;
             }
             if(found==null)throw new java.io.IOException("Archivo no disponible");Library.Flags flags=origin.library.flags(found);float speed;try{speed=PlayerControls.speed(Float.parseFloat(origin.library.setting("player-speed","1")));}catch(NumberFormatException invalid){speed=1;}final float selectedSpeed=speed;boolean viewed=found.video()&&origin.library.viewed(found),offline=found.video()&&origin.library.offline(found);
-            runOnUiThread(()->{if(closed||!previewActive||!origin.unlocked||epoch!=generation)return;item=found;savedVideo=offline;playbackSpeed=selectedSpeed;favoriteValue=flags.favorite;laterValue=flags.later;archivedValue=flags.archived;resumePosition=PlaybackProgress.resume(flags.position,flags.duration,flags.completed);playbackCompleted=flags.completed;viewedQueued=viewed;title.setText(found.label());status.setText(metadata());resolveNeighbors();if(found.video()){image.setVisibility(View.GONE);surface.setVisibility(View.VISIBLE);gestureLayer.setVisibility(View.VISIBLE);centerControls.setVisibility(View.VISIBLE);transport.setVisibility(View.VISIBLE);seek.setVisibility(View.VISIBLE);startVideo();}else{fitImage();decodeImage(found,generation,origin);}});
+            runOnUiThread(()->{if(closed||!previewActive||!origin.unlocked||epoch!=generation)return;item=found;savedVideo=offline;playbackSpeed=selectedSpeed;favoriteValue=flags.favorite;laterValue=flags.later;archivedValue=flags.archived;resumePosition=PlaybackProgress.resume(flags.position,flags.duration,flags.completed);playbackCompleted=flags.completed;viewedQueued=viewed;title.setText(found.label(this));status.setText(metadata());resolveNeighbors();if(found.video()){image.setVisibility(View.GONE);surface.setVisibility(View.VISIBLE);gestureLayer.setVisibility(View.VISIBLE);centerControls.setVisibility(View.VISIBLE);transport.setVisibility(View.VISIBLE);seek.setVisibility(View.VISIBLE);startVideo();}else{fitImage();decodeImage(found,generation,origin);}});
         }catch(Exception error){runOnUiThread(()->{if(!closed&&previewActive&&epoch==generation){showError(error);}});}});
     }
     private void decodeImage(Item opened,int generation,State origin){
@@ -408,7 +415,7 @@ public final class ViewerActivity extends SecureActivity {
     }
     private void resolveNeighbors(){
         if(item==null||closed)return;cancel(neighborWork);final Item opened=item;final int generation=epoch;final State origin=state;final MediaFilter snapshot=filter.copy();final long[] sequence=keys;before=after=null;
-        neighborWork=origin.database.submit(()->{try{Item left,right;if(sequence==null){left=origin.library.neighbor(opened,snapshot,-1);right=origin.library.neighbor(opened,snapshot,1);}else{int index=-1;for(int n=0;n<sequence.length;n++)if(sequence[n]==key(opened.channel,opened.id)){index=n;break;}left=sequenceNeighbor(origin,sequence,index,-1);right=sequenceNeighbor(origin,sequence,index,1);}final Item previousItem=left,nextItem=right;runOnUiThread(()->{if(current(generation,opened)){before=previousItem;after=nextItem;}});}catch(Exception failure){runOnUiThread(()->{if(current(generation,opened)){loadFailed=true;status.setText(metadata()+" · No se pudo consultar el siguiente archivo. Reintenta la carga.");}});}});
+        neighborWork=origin.database.submit(()->{try{Item left,right;if(sequence==null){left=origin.library.neighbor(opened,snapshot,-1);right=origin.library.neighbor(opened,snapshot,1);}else{int index=-1;for(int n=0;n<sequence.length;n++)if(sequence[n]==key(opened.channel,opened.id)){index=n;break;}left=sequenceNeighbor(origin,sequence,index,-1);right=sequenceNeighbor(origin,sequence,index,1);}final Item previousItem=left,nextItem=right;runOnUiThread(()->{if(current(generation,opened)){before=previousItem;after=nextItem;}});}catch(Exception failure){runOnUiThread(()->{if(current(generation,opened)){loadFailed=true;status.setText(getString(R.string.view_next_file_error, metadata()));}});}});
     }
     private static Item sequenceNeighbor(State origin,long[] sequence,int index,int direction)throws Exception{if(index<0)return null;for(int n=index+direction;n>=0&&n<sequence.length;n+=direction){long key=sequence[n];Item found=origin.library.get((int)(key>>>32),(int)key);if(found!=null)return found;}return null;}
     private void move(int direction) {
@@ -439,7 +446,7 @@ public final class ViewerActivity extends SecureActivity {
         final MediaFilter snapshot = filter.copy();
         final android.os.CancellationSignal signal = new android.os.CancellationSignal();
         webNextPage = signal;
-        feedback("Buscando más publicaciones…", 0);
+        feedback(getString(R.string.view_finding_posts), 0);
         origin.database.execute(() -> {
             Item destination = null;
             String message = "";
@@ -452,10 +459,10 @@ public final class ViewerActivity extends SecureActivity {
                     destination = origin.library.neighbor(opened, snapshot, 1);
                     page = origin.webCatalogue.next(snapshot.webQuery);
                 }
-                if (destination == null) message = page > 0 ? "Desliza de nuevo para buscar más."
-                        : "Llegaste al final.";
+                if (destination == null) message = page > 0 ? getString(R.string.view_swipe_for_more)
+                        : getString(R.string.view_end_of_posts);
             } catch (Exception failure) {
-                message = WebSource.message(failure) + " Desliza para reintentar.";
+                message = getString(R.string.view_swipe_to_retry, WebSource.message(this, failure));
             }
             final Item next = destination;
             final String notice = message;
@@ -477,40 +484,40 @@ public final class ViewerActivity extends SecureActivity {
     }
     private void toggleFlag(String field){
         if(item==null||!previewActive||!state.unlocked)return;final Item opened=item;final State origin=state;final int generation=epoch;final boolean old=field.equals("favorite")?favoriteValue:field.equals("later")?laterValue:archivedValue;final int edit=flagEdits.getOrDefault(field,0)+1;flagEdits.put(field,edit);if(field.equals("favorite"))favoriteValue=!old;else if(field.equals("later"))laterValue=!old;else archivedValue=!old;
-        origin.database.execute(()->{try{String action=field.equals("favorite")?(old?"unfavorite":"favorite"):field.equals("later")?(old?"unlater":"later"):(old?"unarchive":"archive");PersonalLibrary.Change change=origin.library.personal.change(java.util.Collections.singletonList(opened),action);runOnUiThread(()->{if(current(generation,opened)){resolveNeighbors();if(flagEdits.getOrDefault(field,0)==edit)undo.show(origin,change,"Marca guardada",96,this::refreshPersonalFlags);}});}catch(Exception error){runOnUiThread(()->{if(current(generation,opened)&&flagEdits.getOrDefault(field,0)==edit){if(field.equals("favorite"))favoriteValue=old;else if(field.equals("later"))laterValue=old;else archivedValue=old;status.setVisibility(View.VISIBLE);status.setText("No se pudo guardar la marca. Reintenta desde Opciones.");showControls();}});}});
+        origin.database.execute(()->{try{String action=field.equals("favorite")?(old?"unfavorite":"favorite"):field.equals("later")?(old?"unlater":"later"):(old?"unarchive":"archive");PersonalLibrary.Change change=origin.library.personal.change(java.util.Collections.singletonList(opened),action);runOnUiThread(()->{if(current(generation,opened)){resolveNeighbors();if(flagEdits.getOrDefault(field,0)==edit)undo.show(origin,change,getString(R.string.view_mark_saved),96,this::refreshPersonalFlags);}});}catch(Exception error){runOnUiThread(()->{if(current(generation,opened)&&flagEdits.getOrDefault(field,0)==edit){if(field.equals("favorite"))favoriteValue=old;else if(field.equals("later"))laterValue=old;else archivedValue=old;status.setVisibility(View.VISIBLE);status.setText(getString(R.string.view_mark_save_failed));showControls();}});}});
     }
     private void startVideo(){
         if(!surfaceReady||item==null||!item.video()||player!=null||closed||!previewActive||!state.unlocked)return;
         final Item opened=item;final int generation=epoch;final State origin=state;final VideoPlayer candidate=new VideoPlayer(this);final MediaDataSource source=origin.media.video(opened);player=candidate;video=source;progress.setVisibility(View.VISIBLE);
-        candidate.setOnSpeedUnsupportedListener(()->Toast.makeText(this,"El reproductor usará su velocidad compatible",Toast.LENGTH_SHORT).show());candidate.setOnVideoSizeChangedListener(()->{if(current(generation,opened)&&player==candidate)fitVideo();});
-        candidate.setOnPreparedListener(p->{if(!current(generation,opened)||player!=p)return;prepared=true;buffering=false;int duration=p.getDuration();watch.duration(duration);watch.resetSample();seek.setMax(duration);totalTime.setText(time(duration));totalTime.setContentDescription("Duración total: "+time(duration));fitVideo();
+        candidate.setOnSpeedUnsupportedListener(()->Toast.makeText(this,getString(R.string.view_speed_fallback),Toast.LENGTH_SHORT).show());candidate.setOnVideoSizeChangedListener(()->{if(current(generation,opened)&&player==candidate)fitVideo();});
+        candidate.setOnPreparedListener(p->{if(!current(generation,opened)||player!=p)return;prepared=true;buffering=false;int duration=p.getDuration();watch.duration(duration);watch.resetSample();seek.setMax(duration);totalTime.setText(time(duration));totalTime.setContentDescription(getString(R.string.view_total_duration, time(duration)));fitVideo();
             int target=PlaybackProgress.resume(resumePosition,duration,playbackCompleted);resumePosition=target;awaitingSeek=target>0;
             if(awaitingSeek){p.setOnSeekCompleteListener(seeked->{if(!current(generation,opened)||player!=seeked||!awaitingSeek)return;awaitingSeek=false;seeked.setOnSeekCompleteListener(null);finishPrepared(seeked,opened,generation);});p.seekTo(target,MediaPlayer.SEEK_CLOSEST);}else finishPrepared(p,opened,generation);
         });
-        candidate.setOnCompletionListener(p->{if(current(generation,opened)&&player==p){boosted=false;observePlayback(p.getDuration(),!buffering);playbackCompleted=true;persistPlayback();wantsPlay=false;playIcon(false);status.setText(metadata()+" · Terminado");showControls();}});
+        candidate.setOnCompletionListener(p->{if(current(generation,opened)&&player==p){boosted=false;observePlayback(p.getDuration(),!buffering);playbackCompleted=true;persistPlayback();wantsPlay=false;playIcon(false);status.setText(getString(R.string.view_finished, metadata()));showControls();}});
         candidate.setOnErrorListener((p,what,extra)->{if(current(generation,opened)&&player==p)showError();return true;});
         candidate.setOnInfoListener((p,what,extra)->{if(!current(generation,opened)||player!=p)return false;if(what==MediaPlayer.MEDIA_INFO_BUFFERING_START){buffering=true;watch.resetSample();progress.setVisibility(View.VISIBLE);}else if(what==MediaPlayer.MEDIA_INFO_BUFFERING_END||what==MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START){buffering=false;watch.resetSample();if(!awaitingSeek)progress.setVisibility(View.GONE);cacheVideoThumbnail();if(what==MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START){if(frameMillis<0)frameMillis=android.os.SystemClock.elapsedRealtime()-loadStarted;notifyOpened();}}return false;});
         final Surface output=surface.getHolder().getSurface();
         prepareWork=worker.submit(()->{try{if(source instanceof BufferedMediaSource)((BufferedMediaSource)source).prepare();if(!current(generation,opened)||player!=candidate)return;candidate.setDataSource(source);candidate.setSurface(output);candidate.setVolume(videoVolume,videoVolume);candidate.prepareAsync();}catch(Exception error){runOnUiThread(()->{if(current(generation,opened)&&player==candidate)showError(error);});}});
     }
-    private void finishPrepared(VideoPlayer p,Item opened,int generation){if(!current(generation,opened)||player!=p)return;resumePosition=0;readyMillis=android.os.SystemClock.elapsedRealtime()-loadStarted;loading=false;status.setVisibility(View.GONE);clearLoadTimeout();play.setEnabled(true);progress.setVisibility(View.GONE);seek.setProgress(p.getCurrentPosition());elapsed(p.getCurrentPosition());status.setText(metadata()+(p.getCurrentPosition()>=3000?" · Continuando desde "+time(p.getCurrentPosition()):""));lastCheckpoint=android.os.SystemClock.elapsedRealtime();handler.removeCallbacks(tick);handler.post(tick);if(wantsPlay){playbackCompleted=false;startAtSpeed();playIcon(true);}else playIcon(false);showControls();handler.postDelayed(()->{if(current(generation,opened))cacheVideoThumbnail();},1000);}
+    private void finishPrepared(VideoPlayer p,Item opened,int generation){if(!current(generation,opened)||player!=p)return;resumePosition=0;readyMillis=android.os.SystemClock.elapsedRealtime()-loadStarted;loading=false;status.setVisibility(View.GONE);clearLoadTimeout();play.setEnabled(true);progress.setVisibility(View.GONE);seek.setProgress(p.getCurrentPosition());elapsed(p.getCurrentPosition());status.setText(p.getCurrentPosition()>=3000?getString(R.string.view_continuing, metadata(), time(p.getCurrentPosition())):metadata());lastCheckpoint=android.os.SystemClock.elapsedRealtime();handler.removeCallbacks(tick);handler.post(tick);if(wantsPlay){playbackCompleted=false;startAtSpeed();playIcon(true);}else playIcon(false);showControls();handler.postDelayed(()->{if(current(generation,opened))cacheVideoThumbnail();},1000);}
     private void togglePlay(){stopBoost();if(player==null||!prepared||awaitingSeek)return;try{watch.resetSample();if(player.isPlaying()){wantsPlay=false;player.pause();playIcon(false);persistPlayback();}else{wantsPlay=true;if(playbackCompleted){restartVideo();return;}startAtSpeed();playIcon(true);}showControls();}catch(IllegalStateException error){showError();}}
     private void restartVideo(){if(player==null||!prepared||awaitingSeek)return;try{final VideoPlayer p=player;final Item opened=item;final int generation=epoch;boolean playing=p.isPlaying();p.pause();watch.resetSample();playbackCompleted=false;awaitingSeek=true;play.setEnabled(false);p.setOnSeekCompleteListener(seeked->{if(!current(generation,opened)||player!=seeked)return;seeked.setOnSeekCompleteListener(null);awaitingSeek=false;play.setEnabled(true);seek.setProgress(0);elapsed(0);persistPlayback();if(playing||wantsPlay){startAtSpeed();playIcon(true);}else playIcon(false);showControls();});p.seekTo(0,MediaPlayer.SEEK_CLOSEST);status.setText(metadata());}catch(IllegalStateException error){showError();}}
     private void persistPlayback(){
         if(item==null||!item.video()||player==null||!prepared||awaitingSeek)return;
         try{final Item opened=item;final State origin=state;final int generation=epoch;final int duration=player.getDuration(),position=PlaybackProgress.checkpoint(player.getCurrentPosition(),duration);final boolean completed=playbackCompleted;if(duration<=0)return;
-            origin.database.execute(()->{try{origin.library.savePlayback(opened,position,duration,completed);}catch(Exception error){runOnUiThread(()->{if(current(generation,opened))status.setText(metadata()+" · No se pudo guardar el progreso. Reintenta.");});}});
+            origin.database.execute(()->{try{origin.library.savePlayback(opened,position,duration,completed);}catch(Exception error){runOnUiThread(()->{if(current(generation,opened))status.setText(getString(R.string.view_progress_not_saved, metadata()));});}});
         }catch(IllegalStateException ignored){}
     }
     private boolean openedQueued;
-    private void notifyOpened(){if(openedQueued||closed||!previewActive||!state.unlocked||item==null)return;openedQueued=true;final Item opened=item;final State origin=state;final int generation=epoch;setResult(RESULT_OK,new Intent().putExtra("source",origin.key).putExtra("channel",opened.channel).putExtra("id",opened.id));recordRecent(opened,origin);worker.execute(()->{try{if(current(generation,opened))origin.source.opened(opened);}catch(Exception unavailable){runOnUiThread(()->{if(current(generation,opened))status.setText(metadata()+" · No se pudo confirmar la lectura en "+SourceId.label(origin.key));});}});}
+    private void notifyOpened(){if(openedQueued||closed||!previewActive||!state.unlocked||item==null)return;openedQueued=true;final Item opened=item;final State origin=state;final int generation=epoch;setResult(RESULT_OK,new Intent().putExtra("source",origin.key).putExtra("channel",opened.channel).putExtra("id",opened.id));recordRecent(opened,origin);worker.execute(()->{try{if(current(generation,opened))origin.source.opened(opened);}catch(Exception unavailable){runOnUiThread(()->{if(current(generation,opened))status.setText(getString(R.string.view_read_not_confirmed, metadata(), UiSource.label(this, origin.key)));});}});}
     private void cacheVideoThumbnail(){
         if(closed||!previewActive||!state.unlocked||item==null||!item.video()||(thumbnailWork!=null&&!thumbnailWork.isDone()))return;
         final Item opened=item;final State origin=state;final int generation=epoch,thumbnailGeneration=thumbnailEpoch;
         thumbnailWork=origin.thumbnails.submit(()->{try{origin.media.rememberVideoThumbnail(opened,false,()->!current(generation,opened)||thumbnailGeneration!=thumbnailEpoch);}catch(Exception thumbnailOnly){}});
     }
     private void cancelVideoThumbnail(){thumbnailEpoch++;if(thumbnailWork!=null)thumbnailWork.cancel(true);thumbnailWork=null;}
-    private void skip(int milliseconds){if(player==null||!prepared||awaitingSeek)return;try{watch.resetSample();playbackCompleted=false;int target=(int)Math.max(0,Math.min(player.getDuration(),(long)player.getCurrentPosition()+milliseconds));player.seekTo(target,MediaPlayer.SEEK_CLOSEST_SYNC);elapsed(target);seek.setProgress(target);skipFeedback.setText(milliseconds<0?"−10 s":"+10 s");skipFeedback.setContentDescription(milliseconds<0?"Retroceder 10 segundos":"Adelantar 10 segundos");FrameLayout.LayoutParams feedback=new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER_VERTICAL|(milliseconds<0?Gravity.LEFT:Gravity.RIGHT));feedback.leftMargin=feedback.rightMargin=dp(28);skipFeedback.setLayoutParams(feedback);skipFeedback.setVisibility(View.VISIBLE);handler.removeCallbacks(hideSkipFeedback);handler.postDelayed(hideSkipFeedback,900);showControls();}catch(IllegalStateException error){showError();}}
+    private void skip(int milliseconds){if(player==null||!prepared||awaitingSeek)return;try{watch.resetSample();playbackCompleted=false;int target=(int)Math.max(0,Math.min(player.getDuration(),(long)player.getCurrentPosition()+milliseconds));player.seekTo(target,MediaPlayer.SEEK_CLOSEST_SYNC);elapsed(target);seek.setProgress(target);skipFeedback.setText(milliseconds<0?"−10 s":"+10 s");skipFeedback.setContentDescription(milliseconds<0?getString(R.string.view_skip_back_a11y):getString(R.string.view_skip_forward_a11y));FrameLayout.LayoutParams feedback=new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER_VERTICAL|(milliseconds<0?Gravity.LEFT:Gravity.RIGHT));feedback.leftMargin=feedback.rightMargin=dp(28);skipFeedback.setLayoutParams(feedback);skipFeedback.setVisibility(View.VISIBLE);handler.removeCallbacks(hideSkipFeedback);handler.postDelayed(hideSkipFeedback,900);showControls();}catch(IllegalStateException error){showError();}}
     private void observePlayback(int position,boolean playing){
         boolean eligible=watch.sample(android.os.SystemClock.elapsedRealtime(),position,playing&&previewActive&&state.unlocked,actualSpeed());
         if(!eligible||viewedQueued||item==null)return;viewedQueued=true;final Item watched=item;final State origin=state;final int generation=epoch;
@@ -520,14 +527,14 @@ public final class ViewerActivity extends SecureActivity {
     private boolean touchExploration(){android.view.accessibility.AccessibilityManager a=getSystemService(android.view.accessibility.AccessibilityManager.class);return a!=null&&a.isTouchExplorationEnabled();}
     private void showControls(){setControlsVisible(true);}
     private void setControlsVisible(boolean visible){
-        if(videoOverlay==null)return;handler.removeCallbacks(hideControls);videoOverlay.setVisibility(visible?View.VISIBLE:View.GONE);gestureLayer.setContentDescription(visible?"Ocultar controles del video":"Mostrar controles del video");
+        if(videoOverlay==null)return;handler.removeCallbacks(hideControls);videoOverlay.setVisibility(visible?View.VISIBLE:View.GONE);gestureLayer.setContentDescription(visible?getString(R.string.view_hide_video_controls):getString(R.string.view_show_video_controls));
         if(visible&&item!=null&&item.video()&&!dragging)handler.postDelayed(hideControls,3000);
     }
     private void fitImage(){if(item==null||item.video()||topBar==null||bottomBar==null)return;FrameLayout.LayoutParams p=(FrameLayout.LayoutParams)image.getLayoutParams();int top=topBar.getHeight(),bottom=bottomBar.getHeight();if(p.topMargin!=top||p.bottomMargin!=bottom){p.topMargin=top;p.bottomMargin=bottom;image.setLayoutParams(p);}}
     private void fitVideo(){if(centerControls!=null&&topBar!=null&&bottomBar!=null)centerControls.setTranslationY((topBar.getHeight()-bottomBar.getHeight())/2f);if(player==null||!prepared)return;int w=player.getVideoWidth(),h=player.getVideoHeight();FrameLayout parent=(FrameLayout)surface.getParent();if(w<=0||h<=0||parent.getWidth()==0||parent.getHeight()==0)return;float scale=Math.min((float)parent.getWidth()/w,(float)parent.getHeight()/h);int width=(int)(w*scale),height=(int)(h*scale);if(surface.getLayoutParams().width!=width||surface.getLayoutParams().height!=height)surface.setLayoutParams(new FrameLayout.LayoutParams(width,height,Gravity.CENTER));}
     private String metadata(){String value=android.text.format.Formatter.formatFileSize(this,item.size);if(item.width>0&&item.height>0)value+=" · "+item.width+" × "+item.height;if(item.date>0)value+=" · "+java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(new java.util.Date(item.date*1000));return value;}
-    private void elapsed(int position){String value=time(position);currentTime.setText(value);currentTime.setContentDescription("Tiempo transcurrido: "+value);}
-    private void playIcon(boolean playing){surface.setKeepScreenOn(playing&&previewActive);play.setImageResource(playing?R.drawable.ic_viewer_pause:R.drawable.ic_viewer_play);play.setContentDescription(playing?"Pausar":"Reproducir");}
+    private void elapsed(int position){String value=time(position);currentTime.setText(value);currentTime.setContentDescription(getString(R.string.view_elapsed, value));}
+    private void playIcon(boolean playing){surface.setKeepScreenOn(playing&&previewActive);play.setImageResource(playing?R.drawable.ic_viewer_pause:R.drawable.ic_viewer_play);play.setContentDescription(playing?getString(R.string.view_pause):getString(R.string.view_play));}
     private static String time(int milliseconds){int seconds=Math.max(0,milliseconds/1000),hours=seconds/3600,minutes=seconds/60%60;return hours>0?String.format(java.util.Locale.getDefault(),"%d:%02d:%02d",hours,minutes,seconds%60):String.format(java.util.Locale.getDefault(),"%d:%02d",seconds/60,seconds%60);}
     private void showError(){showError(null);}
     private void showError(Throwable cause){
@@ -535,7 +542,7 @@ public final class ViewerActivity extends SecureActivity {
         Throwable failure=cause!=null?cause:video instanceof BufferedMediaSource?((BufferedMediaSource)video).failure():null;
         persistPlayback();cancelRequest();releaseVideo();loading=false;loadFailed=true;progress.setVisibility(View.GONE);
         status.setMaxLines(4);status.setVisibility(View.VISIBLE);
-        status.setText(SourceId.web(state.key)?WebSource.message(failure):ConnectionMessage.describe(failure, state.key));
+        status.setText(SourceId.web(state.key)?WebSource.message(this, failure):ConnectionMessage.describe(this, failure, state.key));
         showControls();handler.removeCallbacks(hideControls);
     }
     private static void cancel(Future<?> work){if(work!=null)work.cancel(true);}
@@ -570,7 +577,7 @@ public final class ViewerActivity extends SecureActivity {
         private final android.graphics.Matrix matrix=new android.graphics.Matrix();
         private final ScaleGestureDetector pinch;private final GestureDetector gestures;
         private float scale=1,minimum=1,lastX,lastY;private boolean multiple,pageGesture;
-        ZoomImage(android.content.Context c,java.util.function.IntConsumer navigate){super(c);setScaleType(ScaleType.MATRIX);setContentDescription("Imagen. Pellizca o toca dos veces para ampliar y restablecer; desliza para cambiar de archivo.");
+        ZoomImage(android.content.Context c,java.util.function.IntConsumer navigate){super(c);setScaleType(ScaleType.MATRIX);setContentDescription(c.getString(R.string.view_image_gestures));
             pinch=new ScaleGestureDetector(c,new ScaleGestureDetector.SimpleOnScaleGestureListener(){@Override public boolean onScale(ScaleGestureDetector d){float next=Math.max(minimum,Math.min(minimum*8,scale*d.getScaleFactor()));matrix.postScale(next/scale,next/scale,d.getFocusX(),d.getFocusY());scale=next;setImageMatrix(matrix);return true;}});
             pinch.setQuickScaleEnabled(false);
             gestures=new GestureDetector(c,new GestureDetector.SimpleOnGestureListener(){@Override public boolean onDown(MotionEvent e){return true;}@Override public boolean onSingleTapConfirmed(MotionEvent e){performClick();return true;}@Override public boolean onDoubleTap(MotionEvent e){pageGesture=false;toggleZoom();return true;}@Override public boolean onFling(MotionEvent first,MotionEvent last,float vx,float vy){if(first==null||last==null)return false;int direction=ViewerGesture.direction(last.getX()-first.getX(),last.getY()-first.getY(),vx,getResources().getDisplayMetrics().density,pageGesture&&!multiple&&scale<=minimum*1.01f);if(direction==0)return false;navigate.accept(direction);return true;}});

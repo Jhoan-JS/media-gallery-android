@@ -1,0 +1,5 @@
+<resources>
+    <string name="connector_app_name">Sources Connector</string>
+    <string name="connector_lab_name">Sources Connector · QA</string>
+    <string name="web_connector_app_name">Web Connector</string>
+</resources>
