@@ -31,7 +31,7 @@ final class VideoPlayer implements AutoCloseable {
     private volatile boolean closed;
     private boolean ready,failed,seekPending,firstFramePending;
     private volatile Snapshot snapshot=new Snapshot(0,0,0,0,false,1);
-    private volatile Consumer<VideoPlayer> onPrepared,onCompletion,onSeek;
+    private volatile Consumer<VideoPlayer> onPrepared,onLoop,onSeek,onAudioOutputLost;
     private volatile ErrorListener onError;
     private volatile InfoListener onInfo;
     private volatile Runnable onUnsupportedSpeed,onSize;
@@ -45,7 +45,9 @@ final class VideoPlayer implements AutoCloseable {
             // Bound encoded samples (including 15 s of history) instead of Media3's much larger default.
             DefaultLoadControl load=new DefaultLoadControl.Builder().setBufferDurationsMs(10000,20000,5000,4000)
                 .setTargetBufferBytes(48*1024*1024).setPrioritizeTimeOverSizeThresholds(false).setBackBuffer(15000,true).build();
-            nativePlayer=new ExoPlayer.Builder(app).setLooper(thread.getLooper()).setUsePlatformDiagnostics(false).setLoadControl(load).build();
+            nativePlayer=new ExoPlayer.Builder(app).setLooper(thread.getLooper()).setUsePlatformDiagnostics(false)
+                .setHandleAudioBecomingNoisy(true).setLoadControl(load).build();
+            nativePlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
             nativePlayer.addListener(new Player.Listener(){
                 @Override public void onPlaybackStateChanged(int state){
                     if(closed)return;refresh();
@@ -54,7 +56,17 @@ final class VideoPlayer implements AutoCloseable {
                         if(!ready){ready=true;emit(()->{if(onPrepared!=null)onPrepared.accept(VideoPlayer.this);});owner.post(poll);}
                         info(MediaPlayer.MEDIA_INFO_BUFFERING_END);if(firstFramePending){firstFramePending=false;info(MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START);}finishSeek();
                     }
-                    if(state==Player.STATE_ENDED){info(MediaPlayer.MEDIA_INFO_BUFFERING_END);finishSeek();emit(()->{if(onCompletion!=null)onCompletion.accept(VideoPlayer.this);});}
+                    if(state==Player.STATE_ENDED){info(MediaPlayer.MEDIA_INFO_BUFFERING_END);finishSeek();}
+                }
+                @Override public void onMediaItemTransition(MediaItem mediaItem,int reason){
+                    if(closed||reason!=Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)return;
+                    refresh();emit(()->{if(onLoop!=null)onLoop.accept(VideoPlayer.this);});
+                }
+                @Override public void onPlayWhenReadyChanged(boolean playWhenReady,int reason){
+                    if(closed)return;
+                    refresh();
+                    if(!playWhenReady&&reason==Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)
+                        emit(()->{if(onAudioOutputLost!=null)onAudioOutputLost.accept(VideoPlayer.this);});
                 }
                 @Override public void onVideoSizeChanged(VideoSize size){refresh();emit(()->{if(onSize!=null)onSize.run();});}
                 @Override public void onRenderedFirstFrame(){if(ready)info(MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START);else firstFramePending=true;}
@@ -75,7 +87,8 @@ final class VideoPlayer implements AutoCloseable {
     private interface Operation {void run()throws Exception;}
     private void command(Operation operation){if(!closed)owner.post(()->{if(closed||failed)return;try{operation.run();}catch(Exception failure){error(MediaPlayer.MEDIA_ERROR_UNKNOWN);}});}
     void setOnPreparedListener(Consumer<VideoPlayer> listener){onPrepared=listener;}
-    void setOnCompletionListener(Consumer<VideoPlayer> listener){onCompletion=listener;}
+    void setOnLoopListener(Consumer<VideoPlayer> listener){onLoop=listener;}
+    void setOnAudioOutputLostListener(Consumer<VideoPlayer> listener){onAudioOutputLost=listener;}
     void setOnSeekCompleteListener(Consumer<VideoPlayer> listener){onSeek=listener;}
     void setOnErrorListener(ErrorListener listener){onError=listener;}
     void setOnInfoListener(InfoListener listener){onInfo=listener;}

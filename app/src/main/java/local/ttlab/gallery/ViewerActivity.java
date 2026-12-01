@@ -494,15 +494,32 @@ public final class ViewerActivity extends SecureActivity {
             int target=PlaybackProgress.resume(resumePosition,duration,playbackCompleted);resumePosition=target;awaitingSeek=target>0;
             if(awaitingSeek){p.setOnSeekCompleteListener(seeked->{if(!current(generation,opened)||player!=seeked||!awaitingSeek)return;awaitingSeek=false;seeked.setOnSeekCompleteListener(null);finishPrepared(seeked,opened,generation);});p.seekTo(target,MediaPlayer.SEEK_CLOSEST);}else finishPrepared(p,opened,generation);
         });
-        candidate.setOnCompletionListener(p->{if(current(generation,opened)&&player==p){boosted=false;observePlayback(p.getDuration(),!buffering);playbackCompleted=true;persistPlayback();wantsPlay=false;playIcon(false);status.setText(getString(R.string.view_finished, metadata()));showControls();}});
+        candidate.setOnLoopListener(p->{
+            if(!current(generation,opened)||player!=p)return;
+            observePlayback(p.getDuration(),p.isPlaying()&&!buffering);
+            watch.resetSample();
+            if(!playbackCompleted){
+                playbackCompleted=true;
+                persistPlayback();
+            }
+        });
+        candidate.setOnAudioOutputLostListener(p->{
+            if(!current(generation,opened)||player!=p)return;
+            wantsPlay=false;
+            stopBoost();
+            watch.resetSample();
+            playIcon(false);
+            persistPlayback();
+            showControls();
+        });
         candidate.setOnErrorListener((p,what,extra)->{if(current(generation,opened)&&player==p)showError();return true;});
         candidate.setOnInfoListener((p,what,extra)->{if(!current(generation,opened)||player!=p)return false;if(what==MediaPlayer.MEDIA_INFO_BUFFERING_START){buffering=true;watch.resetSample();progress.setVisibility(View.VISIBLE);}else if(what==MediaPlayer.MEDIA_INFO_BUFFERING_END||what==MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START){buffering=false;watch.resetSample();if(!awaitingSeek)progress.setVisibility(View.GONE);cacheVideoThumbnail();if(what==MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START){if(frameMillis<0)frameMillis=android.os.SystemClock.elapsedRealtime()-loadStarted;notifyOpened();}}return false;});
         final Surface output=surface.getHolder().getSurface();
         prepareWork=worker.submit(()->{try{if(source instanceof BufferedMediaSource)((BufferedMediaSource)source).prepare();if(!current(generation,opened)||player!=candidate)return;candidate.setDataSource(source);candidate.setSurface(output);candidate.setVolume(videoVolume,videoVolume);candidate.prepareAsync();}catch(Exception error){runOnUiThread(()->{if(current(generation,opened)&&player==candidate)showError(error);});}});
     }
     private void finishPrepared(VideoPlayer p,Item opened,int generation){if(!current(generation,opened)||player!=p)return;resumePosition=0;readyMillis=android.os.SystemClock.elapsedRealtime()-loadStarted;loading=false;status.setVisibility(View.GONE);clearLoadTimeout();play.setEnabled(true);progress.setVisibility(View.GONE);seek.setProgress(p.getCurrentPosition());elapsed(p.getCurrentPosition());status.setText(p.getCurrentPosition()>=3000?getString(R.string.view_continuing, metadata(), time(p.getCurrentPosition())):metadata());lastCheckpoint=android.os.SystemClock.elapsedRealtime();handler.removeCallbacks(tick);handler.post(tick);if(wantsPlay){playbackCompleted=false;startAtSpeed();playIcon(true);}else playIcon(false);showControls();handler.postDelayed(()->{if(current(generation,opened))cacheVideoThumbnail();},1000);}
-    private void togglePlay(){stopBoost();if(player==null||!prepared||awaitingSeek)return;try{watch.resetSample();if(player.isPlaying()){wantsPlay=false;player.pause();playIcon(false);persistPlayback();}else{wantsPlay=true;if(playbackCompleted){restartVideo();return;}startAtSpeed();playIcon(true);}showControls();}catch(IllegalStateException error){showError();}}
-    private void restartVideo(){if(player==null||!prepared||awaitingSeek)return;try{final VideoPlayer p=player;final Item opened=item;final int generation=epoch;boolean playing=p.isPlaying();p.pause();watch.resetSample();playbackCompleted=false;awaitingSeek=true;play.setEnabled(false);p.setOnSeekCompleteListener(seeked->{if(!current(generation,opened)||player!=seeked)return;seeked.setOnSeekCompleteListener(null);awaitingSeek=false;play.setEnabled(true);seek.setProgress(0);elapsed(0);persistPlayback();if(playing||wantsPlay){startAtSpeed();playIcon(true);}else playIcon(false);showControls();});p.seekTo(0,MediaPlayer.SEEK_CLOSEST);status.setText(metadata());}catch(IllegalStateException error){showError();}}
+    private void togglePlay(){stopBoost();if(player==null||!prepared||awaitingSeek)return;try{watch.resetSample();if(player.isPlaying()){wantsPlay=false;player.pause();playIcon(false);persistPlayback();}else{wantsPlay=true;startAtSpeed();playIcon(true);}showControls();}catch(IllegalStateException error){showError();}}
+    private void restartVideo(){if(player==null||!prepared||awaitingSeek)return;try{final VideoPlayer p=player;final Item opened=item;final int generation=epoch;p.pause();watch.resetSample();playbackCompleted=false;awaitingSeek=true;play.setEnabled(false);p.setOnSeekCompleteListener(seeked->{if(!current(generation,opened)||player!=seeked)return;seeked.setOnSeekCompleteListener(null);awaitingSeek=false;play.setEnabled(true);seek.setProgress(0);elapsed(0);persistPlayback();if(wantsPlay){startAtSpeed();playIcon(true);}else playIcon(false);showControls();});p.seekTo(0,MediaPlayer.SEEK_CLOSEST);status.setText(metadata());}catch(IllegalStateException error){showError();}}
     private void persistPlayback(){
         if(item==null||!item.video()||player==null||!prepared||awaitingSeek)return;
         try{final Item opened=item;final State origin=state;final int generation=epoch;final int duration=player.getDuration(),position=PlaybackProgress.checkpoint(player.getCurrentPosition(),duration);final boolean completed=playbackCompleted;if(duration<=0)return;

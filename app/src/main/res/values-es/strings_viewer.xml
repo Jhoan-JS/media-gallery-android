@@ -84,7 +84,6 @@
     <string name="view_next_file_error">%1$s · No se pudo consultar el siguiente archivo. Reintenta la carga.</string>
     <string name="view_swipe_to_retry">%1$s Desliza para reintentar.</string>
     <string name="view_total_duration">Duración total: %1$s</string>
-    <string name="view_finished">%1$s · Terminado</string>
     <string name="view_continuing">%1$s · Continuando desde %2$s</string>
     <string name="view_progress_not_saved">%1$s · No se pudo guardar el progreso. Reintenta.</string>
     <string name="view_read_not_confirmed">%1$s · No se pudo confirmar la lectura en %2$s</string>

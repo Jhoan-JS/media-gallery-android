@@ -84,7 +84,6 @@
     <string name="view_next_file_error">%1$s · Couldn’t find the next file. Try loading again.</string>
     <string name="view_swipe_to_retry">%1$s Swipe to try again.</string>
     <string name="view_total_duration">Total duration: %1$s</string>
-    <string name="view_finished">%1$s · Finished</string>
     <string name="view_continuing">%1$s · Resuming from %2$s</string>
     <string name="view_progress_not_saved">%1$s · Couldn’t save progress. Try again.</string>
     <string name="view_read_not_confirmed">%1$s · Couldn’t confirm the file was opened in %2$s</string>
