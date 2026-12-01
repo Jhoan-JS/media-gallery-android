@@ -42,7 +42,7 @@ gradle :app:assembleDebug :telegram:assembleDebug -PuiQaAbi=x86_64
 ~~~
 
 These builds require Android 12 or later (API 31). Use ARM64 or x86_64.
-The published Gallery 2.31 and Sources Connector 3.2 pair requires Android
+The published Gallery 2.34 and Sources Connector 3.3 pair requires Android
 12L or later on ARM64.
 
 | Component | APK output directory |

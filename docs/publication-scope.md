@@ -12,7 +12,7 @@
 The [build guide](build.md) covers what you can compile here. The [Tato
 interface guide](../connectors/tato/README.md) describes what a compatible
 connector has to provide. The official project [releases](https://github.com/Jhoan-JS/media-gallery-android/releases)
-include signed APKs and SHA-256 checksums. Sources Connector 3.2 includes a
+include signed APKs and SHA-256 checksums. Sources Connector includes a
 third-party Tato runtime under its own terms. The Tato client files and
 patches are outside this source tree.
 

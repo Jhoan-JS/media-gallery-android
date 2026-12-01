@@ -1,15 +1,15 @@
 # Connect Telegram
 
-In the [current release][release], install Gallery 2.31 and Sources
-Connector 3.2 in the same Android user. You'll need an ARM64 device
+In the [current release][release], install Gallery 2.34 and Sources
+Connector 3.3 in the same Android user. You'll need an ARM64 device
 running Android 12L or later. Use the two APKs from the same release so
 their signatures match.
 
-1. Unlock Gallery and open **Fuentes → Telegram → Configurar conexión**.
+1. Unlock Gallery and go to **Sources → Telegram → Set up connection → Open connector**.
 2. Enter your own **API ID** and **API hash** from [my.telegram.org](https://my.telegram.org).
 3. Enter your phone number, the code from Telegram, and your two-step password if asked. This creates a separate Telegram session. Enter the credentials on the phone.
-4. Tap **Elegir chats**. Select the channels, groups, private chats, or **Saved Messages** you'd like to see, then tap **Guardar selección**. The picker includes archived chats.
-5. In the same source settings, choose **Autorizar conexión** and review the selection. Return to the library and tap **Actualizar**.
+4. Tap **Choose chats**. Select the channels, groups, private chats, or **Saved Messages** you'd like to see, then tap **Save selection**. The picker includes archived chats.
+5. In the same source settings, choose **Authorize connection** and review the selection. Return to the library and tap **Update**.
 
 Gallery can read the history, thumbnails, and media you selected. Choosing a
 different set of chats requires approval again. Opened media can report
@@ -42,4 +42,4 @@ Go dependencies are pinned in [go.mod](engine/go.mod) and
 [go.sum](engine/go.sum). Their terms are in the
 [Go notices](engine/THIRD_PARTY_NOTICES.txt).
 
-[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/tag/gallery-v2.31-sources-v3.2
+[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/tag/gallery-v2.34-sources-v3.3

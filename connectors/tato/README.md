@@ -1,8 +1,8 @@
 # Tato connection
 
-The [Sources Connector 3.2 release][release] includes the Tato runtime.
-Sign in there, then open **Fuentes → Tato → Configurar conexión → Autorizar
-conexión** in Gallery. Review the active account before granting access.
+The [Sources Connector release][release] includes the Tato runtime.
+Sign in there, then open **Sources → Tato → Set up connection → Authorize
+connection** in Gallery. Review the active account before granting access.
 Use both apps in the same Android user. Each user keeps their own account
 and authorization.
 
@@ -42,4 +42,4 @@ stream paths take `offset` and `length`. Protocol 2 uses offsets aligned to
 lengths, cancellation, and source identity and treats returned metadata and
 bytes as untrusted input. The provider shares catalog and media data only.
 
-[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/tag/gallery-v2.31-sources-v3.2
+[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/tag/gallery-v2.34-sources-v3.3

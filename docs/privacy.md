@@ -16,7 +16,7 @@ the app is using.
 
 ## Strict mode
 
-In Gallery 2.32 and later, open **Ajustes → Modo estricto** to set a separate
+In Gallery 2.32 and later, open **Settings → Strict mode** to set a separate
 passphrase. The first unlock adds another layer of authenticated encryption
 to stored media, preferences, and catalog keys. Gallery wraps a random vault
 key with your passphrase using PBKDF2-HMAC-SHA256 and a random salt (600,000
@@ -46,7 +46,7 @@ signature, package, Android user, and account grant.
 
 - **Telegram.** The connector starts a separate Telegram session. Selecting chats limits what the gallery can read. Authorize again when you change the selection. Opening media can report reads or views to Telegram. Secret, ephemeral, and protected content is excluded.
 - **Web.** The site receives your search and its CDN receives media requests. Gelbooru keeps its feed and media in memory for the session. Startup tags and saved searches can stay in encrypted storage.
-- **Tato.** The companion uses the account you review and authorize in the current Android user. Gallery talks to its local read interface. Sources Connector 3.2 bundles a third-party runtime under its own terms.
+- **Tato.** The companion uses the account you review and authorize in the current Android user. Gallery talks to its local read interface. The distributed Sources Connector includes a third-party runtime under its own terms.
 
 Standalone companions keep their sessions and settings in their own app
 storage. The [isolated configuration](build.md#isolated-sources) keeps
@@ -62,7 +62,7 @@ guide](build.md#optional-visual-models) for model setup.
 
 ## Encrypted backups
 
-Use **Ajustes → Respaldo cifrado** to export to local storage. Backups use
+Use **Settings → Encrypted backup** to export to local storage. Backups use
 AES-GCM and a separate passphrase derived with PBKDF2-HMAC-SHA256 (210,000
 iterations with a random salt). They include organization, selected covers,
 chat folders, and pinned chats. Keep the backup and its passphrase

@@ -2,23 +2,23 @@
 
 Gelbooru and Rule34.xxx start off. With the
 [current Gallery and Sources Connector](../README.md#get-started) installed
-in the same Android user, go to **Fuentes** and open **Configurar conexión**
+in the same Android user, go to **Sources** and open **Set up connection**
 for the site you want. Enter its account ID and API key, then tap
-**Habilitar y autorizar**. In Gelbooru, look under **API Access Credentials**
+**Enable and authorize**. In Gelbooru, look under **API Access Credentials**
 in your account settings.
 
 ## Browse and search
 
-Gelbooru opens on recent posts. Set **Etiquetas de inicio** in the web
+Gelbooru opens on recent posts. Set **Home tags** in the web
 library settings if you'd like it to open on posts matching your tags.
 Type in search to look up other tags. Images and videos share the same
 grid. The next page loads as you scroll and the grid keeps your place
 when you close the viewer.
 
-Use **Filtros** to narrow the feed by file type, orientation, or watched
-status. **Tamaño de miniaturas** changes the grid density, and
-**Encuadre de miniaturas** can show the full preview. Tap the star to name
-and save a search. From a post, **Etiquetas del sitio** lets you add or
+Use **Filters** to narrow the feed by file type, orientation, or watched
+status. **Thumbnail size** changes the grid density, and
+**Thumbnail framing** can show the full preview. Tap the star to name
+and save a search. From a post, **Site tags** lets you add or
 exclude a tag from your current query, or search for that tag by itself.
 Swipe forward at the end of the loaded grid to continue to the next page.
 Search is limited to 40 pages of 30 posts and may stop sooner if the site
@@ -37,7 +37,7 @@ media, and viewer marks when that session ends. Saved searches, startup
 tags, and credentials stay encrypted. Rule34.xxx uses encrypted persistent
 catalog and media storage. Web sources support playback inside Gallery.
 Permanent downloads and export are unavailable for these sources.
-Use **Revocar y apagar** to remove a site's key and stop its requests.
+Use **Revoke access and turn off** to remove a site's key and stop its requests.
 
 An older Web Connector can coexist with the current setup. Moving a site
 requires entering its credentials again with the same account ID. For keys
