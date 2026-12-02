@@ -44,6 +44,7 @@ import local.ttlab.gallery.OfficialLibrary.Video;
 
 public final class OfficialCatalogueActivity extends SecureActivity {
     private static final String[] CATEGORIES = {"all", "straight", "gay", "transgender"};
+    private static final String[] EROME_CATEGORIES = {"all", "straight", "trans", "gay", "hentai"};
     private static final String CATEGORY_SETTING = "official-category";
     private static final String FEED_SETTING = "official-feed";
     private static final String CONNECTOR = BuildConfig.ISOLATED_CLIENT
@@ -89,19 +90,28 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     private OfficialLibrary library = new OfficialLibrary();
     private Place restoring;
     private boolean showingSaved;
+    private boolean erome;
+    private boolean eromeAccepted;
+    private Uri sourceBase;
 
     static void sourceLink(SecureActivity activity, LinearLayout rows, Runnable before) {
         GalleryWorkspace.link(activity, rows, "Pornhub", activity.getString(R.string.official_source_detail), () -> {
             before.run();
             activity.startActivity(activity.sourceIntent(OfficialCatalogueActivity.class));
         });
+        GalleryWorkspace.link(activity, rows, "Erome", activity.getString(R.string.official_erome_source_detail), () -> {
+            before.run();
+            activity.startActivity(activity.sourceIntent(OfficialCatalogueActivity.class).putExtra("official_site", "erome"));
+        });
     }
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         if (state == null) return;
+        erome = "erome".equals(getIntent().getStringExtra("official_site"));
+        sourceBase = erome ? BASE.buildUpon().appendPath("erome").build() : BASE;
         LinearLayout page = GalleryWorkspace.page(this);
-        LinearLayout header = GalleryWorkspace.toolbar(this, "Pornhub", null, null);
+        LinearLayout header = GalleryWorkspace.toolbar(this, erome ? "Erome" : "Pornhub", null, null);
         savedTab = GalleryUi.button(this, getString(R.string.lib_saved), false);
         savedTab.setEnabled(false);
         savedTab.setOnClickListener(view -> showSaved(!showingSaved));
@@ -119,7 +129,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         entry.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         entry.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});
         entry.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        entry.setHint(R.string.official_search_hint);
+        entry.setHint(erome ? R.string.official_erome_search_hint : R.string.official_search_hint);
         entry.setText(term);
         search.addView(entry, new LinearLayout.LayoutParams(0, dp(52), 1));
         Button searchButton = GalleryUi.button(this, getString(R.string.official_search), false);
@@ -176,7 +186,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         status.setPadding(dp(16), dp(4), dp(16), dp(4));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         page.addView(status);
-        loadMore = GalleryUi.button(this, getString(R.string.official_more), false);
+        loadMore = GalleryUi.button(this, getString(erome ? R.string.official_erome_more : R.string.official_more), false);
         loadMore.setOnClickListener(view -> load());
         page.addView(loadMore);
         page.setFocusableInTouchMode(true);
@@ -216,7 +226,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
 
     private void showFilters() {
         if (!GalleryWorkspace.usable(this) || !categoryReady) return;
-        String[] labels = getResources().getStringArray(R.array.official_filter_options);
+        String[] labels = getResources().getStringArray(erome ? R.array.official_erome_filters : R.array.official_filter_options);
         new SecureDialogs.Builder(this).setTitle(R.string.lib_filters).setItems(labels, (dialog, choice) -> {
             if (choice == labels.length - 1) {
                 showFeedSettings();
@@ -264,7 +274,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         byte[] snapshot = feed.encode();
         origin.database.execute(() -> {
             try {
-                origin.securityVault.secret(FEED_SETTING, snapshot);
+                origin.securityVault.secret(erome ? "erome-feed" : FEED_SETTING, snapshot);
             } catch (Exception failure) {
                 runOnUiThread(() -> {
                     if (GalleryWorkspace.usable(this)) android.widget.Toast.makeText(this,
@@ -277,13 +287,15 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     }
 
     private String categoryTitle() {
-        return getString(R.string.official_category, getResources().getStringArray(R.array.official_categories)[category]);
+        int labels = erome ? R.array.official_erome_categories : R.array.official_categories;
+        return getString(R.string.official_category, getResources().getStringArray(labels)[category]);
     }
 
     private void chooseCategory() {
         if (!GalleryWorkspace.usable(this) || !categoryReady) return;
-        new SecureDialogs.Builder(this).setTitle(R.string.official_categories_title)
-                .setSingleChoiceItems(R.array.official_categories, category, (dialog, selection) -> {
+        int labels = erome ? R.array.official_erome_categories : R.array.official_categories;
+        new SecureDialogs.Builder(this).setTitle(erome ? R.string.official_erome_categories_title : R.string.official_categories_title)
+                .setSingleChoiceItems(labels, category, (dialog, selection) -> {
                     dialog.dismiss();
                     if (category == selection) return;
                     category = selection;
@@ -291,7 +303,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                     State origin = state;
                     origin.database.execute(() -> {
                         try {
-                            origin.securityVault.secret(CATEGORY_SETTING, new byte[]{(byte) selection});
+                            origin.securityVault.secret(erome ? "erome-category" : CATEGORY_SETTING, new byte[]{(byte) selection});
                         } catch (Exception failure) {
                             runOnUiThread(() -> {
                                 if (GalleryWorkspace.usable(this)) {
@@ -315,34 +327,54 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         if (readingCategory) return;
         readingCategory = true;
         State origin = state;
+        int categories = (erome ? EROME_CATEGORIES : CATEGORIES).length;
         storage.execute(() -> {
             int saved = 0;
             try {
-                byte[] value = origin.securityVault.secret(CATEGORY_SETTING);
-                if (value != null && value.length == 1 && value[0] >= 0 && value[0] < CATEGORIES.length) {
+                byte[] value = origin.securityVault.secret(erome ? "erome-category" : CATEGORY_SETTING);
+                if (value != null && value.length == 1 && value[0] >= 0 && value[0] < categories) {
                     saved = value[0];
                 }
             } catch (Exception ignored) { }
             int restored = saved;
             OfficialFeed restoredFeed = new OfficialFeed();
-            try { restoredFeed = OfficialFeed.decode(origin.securityVault.secret(FEED_SETTING)); }
+            try { restoredFeed = OfficialFeed.decode(origin.securityVault.secret(erome ? "erome-feed" : FEED_SETTING)); }
             catch (Exception ignored) { }
             OfficialFeed savedFeed = restoredFeed;
             OfficialLibrary book = new OfficialLibrary();
-            try { book = OfficialLibrary.read(origin.securityVault); }
+            try { book = OfficialLibrary.read(origin.securityVault, erome); }
             catch (Exception ignored) { }
+            boolean confirmed = !erome;
+            if (erome) {
+                try { confirmed = origin.securityVault.secret("erome-enabled") != null; }
+                catch (Exception ignored) { }
+            }
+            boolean ageConfirmed = confirmed;
             OfficialLibrary restoredLibrary = book;
             runOnUiThread(() -> {
                 readingCategory = false;
                 if (!GalleryWorkspace.usable(this)) return;
+                if (!ageConfirmed && !eromeAccepted) {
+                    new SecureDialogs.Builder(this).setTitle("Erome").setMessage(R.string.official_erome_age)
+                            .setNegativeButton(android.R.string.cancel, (dialog, which) -> finish())
+                            .setPositiveButton(R.string.official_erome_age_confirm, (dialog, which) -> {
+                                eromeAccepted = true;
+                                storage.execute(() -> {
+                                    try { origin.securityVault.secret("erome-enabled", new byte[]{1}); }
+                                    catch (Exception ignored) { }
+                                });
+                                startCatalogue();
+                            }).setOnCancelListener(dialog -> finish()).show();
+                    return;
+                }
                 feed = savedFeed;
                 library = restoredLibrary;
                 restoring = library.place;
-                category = restoring == null ? restored : restoring.category;
+                category = restoring == null || restoring.category >= categories ? restored : restoring.category;
                 if (restoring != null) {
                     term = restoring.term;
                     order = restoring.order;
-                    durationFilter = restoring.durationFilter;
+                    durationFilter = erome ? 0 : restoring.durationFilter;
                     entry.setText(term);
                 }
                 categoryReady = true;
@@ -366,8 +398,8 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         request = token;
         resumePage = false;
         int page = nextPage;
-        String requestedCategory = CATEGORIES[category];
-        Uri uri = BASE.buildUpon().appendPath("search").appendQueryParameter("q", term)
+        String requestedCategory = (erome ? EROME_CATEGORIES : CATEGORIES)[category];
+        Uri uri = sourceBase.buildUpon().appendPath("search").appendQueryParameter("q", term)
                 .appendQueryParameter("sort", order).appendQueryParameter("category", requestedCategory)
                 .appendQueryParameter("page", Integer.toString(page)).build();
         updateFooter();
@@ -401,7 +433,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                     boolean received = !rows.isEmpty();
                     rows.removeIf(row -> !seen.add(row.id));
                     duplicatePages = received && rows.isEmpty() ? duplicatePages + 1 : 0;
-                    if (feed.enabled && term.isEmpty()) {
+                    if (feed.enabled && term.isEmpty() && "relevance".equals(order)) {
                         rows.sort(java.util.Comparator.comparingInt((Video row) -> feed.score(row.title, row.topics)).reversed());
                     }
                     videos.addAll(rows);
@@ -429,9 +461,16 @@ public final class OfficialCatalogueActivity extends SecureActivity {
             return;
         }
         int duration = video.seconds * 1000;
-        int resume = continueFromLastTime ? library.resume(video.id, duration) : 0;
+        int resume = continueFromLastTime ? resumeFor(video) : 0;
         Intent intent = new Intent().setComponent(new ComponentName(CONNECTOR, PLAYER))
                 .putExtra("video", video.id).putExtra("duration_ms", duration).putExtra("resume_ms", resume);
+        if (erome) {
+            intent.putExtra("official_site", "erome");
+            OfficialLibrary.Progress progress = library.checkpoint(video.id);
+            if (resume > 0 && progress != null) {
+                intent.putExtra("resume_media", progress.media).putExtra("duration_ms", progress.duration);
+            }
+        }
         try {
             startActivityForResult(intent, PLAYBACK);
             if (feed.enabled) {
@@ -449,10 +488,13 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         String id = data.getStringExtra("video");
         int position = data.getIntExtra("position_ms", -1);
         int duration = data.getIntExtra("duration_ms", 0);
+        String media = data.getStringExtra("media");
+        String site = data.getStringExtra("official_site");
         if (!OfficialLibrary.validId(id) || duration <= 0 || duration > OfficialLibrary.MAX_DURATION_MS
-                || position < 0 || position > duration) return;
-        library.record(id, position, duration);
-        persist(current -> current.record(id, position, duration), false);
+                || position < 0 || position > duration || (erome != "erome".equals(site))
+                || (erome && !OfficialLibrary.validId(media))) return;
+        library.record(id, position, duration, media);
+        persist(current -> current.record(id, position, duration, media), false);
         if (tiles != null) rebuild(true);
     }
 
@@ -460,7 +502,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         if (!GalleryWorkspace.usable(this)) return;
         boolean alreadySaved = library.saved.containsKey(video.id);
         int action = alreadySaved ? R.string.lib_remove_watch_later : R.string.view_watch_later;
-        boolean canRestart = library.resume(video.id, video.seconds * 1000) > 0;
+        boolean canRestart = resumeFor(video) > 0;
         String[] options = canRestart ? new String[]{getString(action), getString(R.string.official_restart)}
                 : new String[]{getString(action)};
         new SecureDialogs.Builder(this).setTitle(video.title).setItems(options, (dialog, selected) -> {
@@ -519,14 +561,20 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         persist(current -> current.place = place, false);
     }
 
+    private int resumeFor(Video video) {
+        if (!erome) return library.resume(video.id, video.seconds * 1000);
+        OfficialLibrary.Progress progress = library.checkpoint(video.id);
+        return progress != null && !progress.media.isEmpty() ? progress.position : 0;
+    }
+
     private void persist(Consumer<OfficialLibrary> update, boolean notifyFailure) {
         State origin = state;
         storage.execute(() -> {
             try {
                 if (State.maintenance) return;
-                OfficialLibrary current = OfficialLibrary.read(origin.securityVault);
+                OfficialLibrary current = OfficialLibrary.read(origin.securityVault, erome);
                 update.accept(current);
-                current.write(origin.securityVault);
+                current.write(origin.securityVault, erome);
             } catch (Exception failure) {
                 if (notifyFailure) runOnUiThread(() -> {
                     if (GalleryWorkspace.usable(this)) {
@@ -611,13 +659,15 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     }
 
     private void updateFooter() {
-        int message = showingSaved ? (tiles.getCount() == 0 ? R.string.official_saved_empty : 0)
+        int message = showingSaved ? (tiles.getCount() == 0
+                    ? (erome ? R.string.official_erome_saved_empty : R.string.official_saved_empty) : 0)
                 : request != null ? R.string.lib_loading
-                : failed ? R.string.lib_search_error : tiles.getCount() == 0 ? R.string.official_empty : 0;
+                : failed ? R.string.lib_search_error : tiles.getCount() == 0
+                    ? (erome ? R.string.official_erome_empty : R.string.official_empty) : 0;
         status.setVisibility(message == 0 ? View.GONE : View.VISIBLE);
         if (message != 0) status.setText(message);
         loadMore.setVisibility(!showingSaved && more && request == null ? View.VISIBLE : View.GONE);
-        loadMore.setText(failed ? R.string.lib_retry : R.string.official_more);
+        loadMore.setText(failed ? R.string.lib_retry : erome ? R.string.official_erome_more : R.string.official_more);
     }
 
     @Override protected void onResume() {
@@ -688,7 +738,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
             }
             Video video = getItem(position);
             TextView title = (TextView) tile.getChildAt(1);
-            int resume = library.resume(video.id, video.seconds * 1000) / 1000;
+            int resume = resumeFor(video) / 1000;
             title.setText(resume > 0 ? getString(R.string.official_resume_at, video.title, resume / 60, resume % 60)
                     : video.title);
             ImageView image = (ImageView) tile.getChildAt(0);
@@ -762,7 +812,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     }
 
     private Bitmap preview(String id) {
-        Uri uri = BASE.buildUpon().appendPath("thumbnail").appendQueryParameter("id", id).build();
+        Uri uri = sourceBase.buildUpon().appendPath("thumbnail").appendQueryParameter("id", id).build();
         try (InputStream in = getContentResolver().openInputStream(uri);
              ByteArrayOutputStream data = new ByteArrayOutputStream()) {
             if (in == null) return null;

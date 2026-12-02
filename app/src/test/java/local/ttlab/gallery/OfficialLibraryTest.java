@@ -8,14 +8,33 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 public final class OfficialLibraryTest {
+    @Test public void preservesVersionOneProgressAndStoresTheIdentityOfAnAlbumClip() throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
+            out.writeByte(1);
+            out.writeBoolean(false);
+            out.writeShort(0);
+            out.writeShort(1);
+            out.writeUTF("clipA");
+            out.writeInt(20_000);
+            out.writeInt(60_000);
+        }
+        OfficialLibrary library = OfficialLibrary.decode(bytes.toByteArray());
+        assertEquals(20_000, library.resume("clipA", 60_000));
+        library.record("albumB", 30_000, 80_000, "clipB_2");
+        OfficialLibrary restored = OfficialLibrary.decode(library.encode());
+        assertEquals("clipB_2", restored.checkpoint("albumB").media);
+        assertEquals(30_000, restored.checkpoint("albumB").position);
+    }
+
     @Test public void restoresFiltersAndViewportAfterReopening() throws Exception {
         OfficialLibrary library = new OfficialLibrary();
-        library.place = new OfficialLibrary.Place("matemáticas", "newest", 2, 3, "fixture_18", 17, -24, 4);
+        library.place = new OfficialLibrary.Place("matemáticas", "newest", 2, 4, "fixture_18", 17, -24, 4);
         OfficialLibrary.Place restored = OfficialLibrary.decode(library.encode()).place;
         assertEquals("matemáticas", restored.term);
         assertEquals("newest", restored.order);
         assertEquals(2, restored.durationFilter);
-        assertEquals(3, restored.category);
+        assertEquals(4, restored.category);
         assertEquals("fixture_18", restored.anchor);
         assertEquals(17, restored.index);
         assertEquals(-24, restored.offset);

@@ -38,13 +38,16 @@ public final class OfficialPlayerActivity extends Activity {
     private String embed;
     private String watchPage;
     private String videoId;
+    private boolean erome;
     private boolean immersive;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         videoId = getIntent().getStringExtra("video");
+        String source = getIntent().getStringExtra("official_site");
+        erome = "erome".equals(source);
         if (!OfficialCatalogueProvider.allowedCaller(this, getCallingPackage())
-                || !OfficialCatalogueProvider.videoId(videoId)) {
+                || !OfficialCatalogueProvider.videoId(videoId) || (source != null && !erome)) {
             finish();
             return;
         }
@@ -52,7 +55,8 @@ public final class OfficialPlayerActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setHideOverlayWindows(true);
         embed = "https://www.pornhub.com/embed/" + videoId;
-        watchPage = "https://www.pornhub.com/view_video.php?viewkey=" + videoId;
+        watchPage = erome ? EromeCatalogue.SITE + "/a/" + videoId
+                : "https://www.pornhub.com/view_video.php?viewkey=" + videoId;
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         root.setOnApplyWindowInsetsListener((view, windowInsets) -> {
@@ -80,7 +84,10 @@ public final class OfficialPlayerActivity extends Activity {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::exitPlayer);
         }
-        if (!openGecko()) openWebView();
+        if (!openGecko()) {
+            if (erome) showPlayerError();
+            else openWebView();
+        }
     }
 
     private boolean openGecko() {
@@ -93,16 +100,20 @@ public final class OfficialPlayerActivity extends Activity {
             int duration = getIntent().getIntExtra("duration_ms", 0);
             int expected = duration > 0 && duration <= 86_400_000 ? duration : 0;
             int saved = getIntent().getIntExtra("resume_ms", 0);
-            int resume = saved >= 5000 && saved < expected - 2000 ? saved : 0;
-            gecko.start(this, watchPage, expected, resume, new OfficialVideoSurface.Events() {
+            String media = getIntent().getStringExtra("resume_media");
+            String resumeMedia = erome && OfficialCatalogueProvider.videoId(media) ? media : "";
+            int resume = saved >= 5000 && saved < expected - 2000 && (!erome || !resumeMedia.isEmpty()) ? saved : 0;
+            gecko.start(this, watchPage, expected, resume, resumeMedia, new OfficialVideoSurface.Events() {
                 @Override public void fullscreen(boolean active) {
                     geckoFullscreen = active;
                     updateScreenMode();
                 }
-                @Override public void progress(int positionMs, int durationMs) {
+                @Override public void progress(int positionMs, int durationMs, String mediaId) {
                     if (!isFinishing() && !isDestroyed()) {
-                        setResult(RESULT_OK, new Intent().putExtra("video", videoId)
-                                .putExtra("position_ms", positionMs).putExtra("duration_ms", durationMs));
+                        Intent result = new Intent().putExtra("video", videoId)
+                                .putExtra("position_ms", positionMs).putExtra("duration_ms", durationMs);
+                        if (erome) result.putExtra("official_site", "erome").putExtra("media", mediaId);
+                        setResult(RESULT_OK, result);
                     }
                 }
                 @Override public void failed() { showPlayerError(); }
@@ -135,12 +146,17 @@ public final class OfficialPlayerActivity extends Activity {
         geckoFullscreen = false;
         updateScreenMode();
         Button error = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        error.setText(label("Player unavailable. Open compatibility mode without ad blocking",
-                "Reproductor no disponible. Abrir modo compatible sin bloqueo de anuncios"));
+        error.setText(erome ? label("Public album unavailable. Return to Gallery", "Álbum público no disponible. Volver a la Galería")
+                : label("Player unavailable. Open compatibility mode without ad blocking",
+                        "Reproductor no disponible. Abrir modo compatible sin bloqueo de anuncios"));
         error.setAllCaps(false);
         error.setTextColor(Color.WHITE);
         error.setGravity(Gravity.CENTER);
         error.setOnClickListener(view -> {
+            if (erome) {
+                finish();
+                return;
+            }
             stage.removeView(view);
             gecko = null;
             updateScreenMode();
@@ -275,7 +291,7 @@ public final class OfficialPlayerActivity extends Activity {
 
     private void updateScreenMode() {
         boolean active = immersive || fullscreen != null || geckoFullscreen;
-        toolbar.setVisibility(active || gecko != null ? View.GONE : View.VISIBLE);
+        toolbar.setVisibility(active || gecko != null || erome ? View.GONE : View.VISIBLE);
         exitFullscreen.setVisibility(active && gecko == null ? View.VISIBLE : View.GONE);
         if (active && gecko == null) exitFullscreen.bringToFront();
         WindowInsetsController controller = getWindow().getInsetsController();

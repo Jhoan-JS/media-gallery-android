@@ -130,6 +130,7 @@ final class WebNetwork {
                 CancellationSignal cancel) throws Exception {
         if (page < 0 || page >= WebPolicy.MAX_PAGES) throw new IllegalArgumentException("E_WEB_PAGE");
         String query = WebPolicy.query(site, tags);
+        String rating = site == WebSite.GELBOORU ? WebPolicy.gelbooruRating(query) : "";
         String parameters = "pid=" + page + "&limit=" + WebPolicy.PAGE_SIZE;
         // Gelbooru supports an empty tag query and already orders it newest-first.
         parameters += "&tags=" + encode(query);
@@ -145,7 +146,7 @@ final class WebNetwork {
         Set<Integer> encountered = new HashSet<>();
         for (int index = 0; index < rows.length(); index++) {
             JSONObject row = rows.optJSONObject(index);
-            if (row == null) continue;
+            if (row == null || !WebPolicy.matchesGelbooruRating(rating, row.optString("rating"))) continue;
             try {
                 Post post = new Post(site, row);
                 if (encountered.add(post.id)) posts.add(post);

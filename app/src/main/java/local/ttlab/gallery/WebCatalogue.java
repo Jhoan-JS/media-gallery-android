@@ -16,13 +16,15 @@ final class WebCatalogue {
 
     static String tagsForQuery(State origin, String query) {
         if (query == null) return "";
-        return ":".equals(query) && WebSource.GELBOORU.equals(origin.key)
-                ? origin.preferences.getString("web-home-tags", "") : query;
+        String base = WebTags.baseQuery(query);
+        return ":".equals(base) && WebSource.GELBOORU.equals(origin.key)
+                ? origin.preferences.getString("web-home-tags", "") : base;
     }
 
     static void fetchPage(State origin, String query, int page, CancellationSignal cancel) throws Exception {
         cancel.throwIfCanceled();
-        WebSource.Result result = ((WebSource) origin.source).search(tagsForQuery(origin, query), page, cancel);
+        String tags = (tagsForQuery(origin, query) + " " + WebTags.modifiers(query)).trim();
+        WebSource.Result result = ((WebSource) origin.source).search(tags, page, cancel);
         cancel.throwIfCanceled();
         origin.webCatalogue.store(query, page, result, origin.liveId != null);
     }

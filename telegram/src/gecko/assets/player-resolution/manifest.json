@@ -1,13 +1,18 @@
 {
   "manifest_version": 2,
   "name": "Video resolution",
-  "version": "1.9",
+  "version": "2.3",
   "browser_specific_settings": {"gecko": {"id": "player-focus@media-gallery.local"}},
   "permissions": ["geckoViewAddons", "nativeMessaging", "nativeMessagingFromContent"],
   "content_scripts": [{
     "matches": ["https://www.pornhub.com/*"],
     "css": ["player.css"],
     "js": ["resolution.js"],
+    "run_at": "document_end"
+  }, {
+    "matches": ["https://www.erome.com/a/*"],
+    "css": ["player.css"],
+    "js": ["erome.js"],
     "run_at": "document_end"
   }]
 }

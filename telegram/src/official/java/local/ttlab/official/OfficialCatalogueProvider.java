@@ -36,6 +36,7 @@ public final class OfficialCatalogueProvider extends ContentProvider {
     private static final String SITE = "https://www.pornhub.com";
     private static final int LAST_PAGE = 50;
     private final LruCache<String, Uri[]> thumbnails = new LruCache<>(1600);
+    private final LruCache<String, String> eromeCategories = new LruCache<>(4);
     private final ThreadPoolExecutor imageRequests = new ThreadPoolExecutor(3, 3, 15L,
             TimeUnit.SECONDS, new ArrayBlockingQueue<>(24));
 
@@ -67,15 +68,17 @@ public final class OfficialCatalogueProvider extends ContentProvider {
         String requestedCategory = uri.getQueryParameter("category");
         String category = requestedCategory == null ? "all" : requestedCategory;
         String pageNumber = uri.getQueryParameter("page");
-        if (!"/search".equals(uri.getPath()) || projection != null || selection != null || args != null
+        boolean erome = "/erome/search".equals(uri.getPath());
+        if ((!erome && !"/search".equals(uri.getPath())) || projection != null || selection != null || args != null
                 || order != null || term == null || term.length() > 120
                 || (!"relevance".equals(sort) && !"newest".equals(sort))
-                || !validCategory(category)
+                || !(erome ? EromeCatalogue.validCategory(category) : validCategory(category))
                 || pageNumber == null || !pageNumber.matches("[1-9][0-9]?")) {
             throw new IllegalArgumentException("E_OFFICIAL_QUERY");
         }
         int page = Integer.parseInt(pageNumber);
         if (page > LAST_PAGE) throw new IllegalArgumentException("E_OFFICIAL_QUERY");
+        if (erome) return erome(term, sort, category, page, cancellation);
         Uri.Builder url = Uri.parse(SITE + "/webmasters/search").buildUpon()
                 .appendQueryParameter("search", term).appendQueryParameter("page", pageNumber);
         if ("newest".equals(sort)) url.appendQueryParameter("ordering", "newest");
@@ -84,7 +87,7 @@ public final class OfficialCatalogueProvider extends ContentProvider {
         Bundle status = new Bundle();
         status.putString("category", category);
         try {
-            byte[] json = fetch(url.build(), "application/json", 600_000, cancellation);
+            byte[] json = fetch(url.build(), "application/json", 600_000, cancellation, "");
             JSONObject response = new JSONObject(new String(json, StandardCharsets.UTF_8));
             JSONArray videos = response.optJSONArray("videos");
             if (videos == null) {
@@ -97,7 +100,8 @@ public final class OfficialCatalogueProvider extends ContentProvider {
                 if (video == null) continue;
                 if (!"all".equals(category)) {
                     JSONArray labels = video.optJSONArray("categories");
-                    if (!category.equals(catalogueCategory(video.optString("segment"), hasTransgenderLabel(labels)))) continue;
+                    if (!category.equals(catalogueCategory(video.optString("segment"),
+                            hasCategoryLabel(labels, "transgender"), hasCategoryLabel(labels, "gay")))) continue;
                 }
                 String id = video.optString("video_id");
                 String title = video.optString("title").trim();
@@ -118,6 +122,59 @@ public final class OfficialCatalogueProvider extends ContentProvider {
         }
         result.setExtras(status);
         return result;
+    }
+
+    private Cursor erome(String term, String sort, String category, int page, CancellationSignal cancellation) {
+        boolean newest = "newest".equals(sort);
+        String path = term.isEmpty() ? (newest ? "/explore/new" : "/explore") : "/search";
+        Uri.Builder url = Uri.parse(EromeCatalogue.SITE + path).buildUpon();
+        if (!term.isEmpty()) {
+            url.appendQueryParameter("q", term);
+            if (newest) url.appendQueryParameter("o", "new");
+        }
+        if (page > 1) url.appendQueryParameter("page", Integer.toString(page));
+        Uri address = url.build();
+        MatrixCursor result = new MatrixCursor(COLUMNS);
+        Bundle status = new Bundle();
+        status.putString("category", category);
+        try {
+            String cookie = "all".equals(category) ? "" : eromeCategory(category, cancellation);
+            byte[] html = fetch(address, "text/html", 1_000_000, cancellation, cookie);
+            EromeCatalogue.Page feed = EromeCatalogue.parse(new String(html, StandardCharsets.UTF_8), address.toString(), page);
+            if (!category.equals(feed.category)) {
+                eromeCategories.remove(category);
+                throw new IOException("E_EROME_CATEGORY");
+            }
+            for (EromeCatalogue.Album album : feed.albums) {
+                if (!album.thumbnail.isEmpty()) thumbnails.put("erome/" + album.id, new Uri[]{Uri.parse(album.thumbnail)});
+                result.addRow(new Object[]{album.id, album.title, 0, ""});
+            }
+            status.putBoolean("more", page < LAST_PAGE && feed.more);
+        } catch (Exception failure) {
+            status.putBoolean("error", true);
+        }
+        result.setExtras(status);
+        return result;
+    }
+
+    private String eromeCategory(String category, CancellationSignal cancel) throws IOException {
+        String cached = eromeCategories.get(category);
+        if (cached != null) return cached;
+        HttpURLConnection connection = connection(EromeCatalogue.SITE + "/version/" + category);
+        connection.setRequestProperty("Referer", EromeCatalogue.SITE + "/explore");
+        if (cancel != null) cancel.setOnCancelListener(connection::disconnect);
+        try {
+            if (cancel != null) cancel.throwIfCanceled();
+            int code = connection.getResponseCode();
+            if (code != 302 && code != 303) throw new IOException("E_EROME_CATEGORY");
+            String cookie = EromeCatalogue.categoryCookie(connection.getHeaderFields());
+            if (cookie.isEmpty()) throw new IOException("E_EROME_CATEGORY");
+            eromeCategories.put(category, cookie);
+            return cookie;
+        } finally {
+            if (cancel != null) cancel.setOnCancelListener(null);
+            connection.disconnect();
+        }
     }
 
     static boolean hasNextPage(int received, int page) {
@@ -146,18 +203,19 @@ public final class OfficialCatalogueProvider extends ContentProvider {
                 || "transgender".equals(category);
     }
 
-    private static boolean hasTransgenderLabel(JSONArray labels) {
+    private static boolean hasCategoryLabel(JSONArray labels, String category) {
         if (labels == null) return false;
         for (int i = 0; i < labels.length(); i++) {
             JSONObject label = labels.optJSONObject(i);
-            if (label != null && "transgender".equalsIgnoreCase(label.optString("category").trim())) return true;
+            if (label != null && category.equalsIgnoreCase(label.optString("category").trim())) return true;
         }
         return false;
     }
 
-    static String catalogueCategory(String segment, boolean transgenderLabel) {
-        return transgenderLabel || "transgender".equalsIgnoreCase(segment) || "trans".equalsIgnoreCase(segment)
-                ? "transgender" : segment.toLowerCase(java.util.Locale.ROOT);
+    static String catalogueCategory(String segment, boolean transgenderLabel, boolean gayLabel) {
+        if (transgenderLabel || "transgender".equalsIgnoreCase(segment) || "trans".equalsIgnoreCase(segment)) return "transgender";
+        if (gayLabel) return "gay";
+        return segment.toLowerCase(java.util.Locale.ROOT);
     }
 
     static int duration(String value) {
@@ -180,8 +238,9 @@ public final class OfficialCatalogueProvider extends ContentProvider {
     @Override public AssetFileDescriptor openAssetFile(Uri uri, String mode) throws FileNotFoundException {
         verifyCaller();
         String id = uri.getQueryParameter("id");
-        Uri[] thumbnail = videoId(id) && "/thumbnail".equals(uri.getPath()) && "r".equals(mode)
-                ? thumbnails.get(id) : null;
+        boolean erome = "/erome/thumbnail".equals(uri.getPath());
+        Uri[] thumbnail = videoId(id) && (erome || "/thumbnail".equals(uri.getPath())) && "r".equals(mode)
+                ? thumbnails.get(erome ? "erome/" + id : id) : null;
         if (thumbnail == null) throw new FileNotFoundException("E_OFFICIAL_THUMBNAIL");
         ParcelFileDescriptor[] pipe;
         try {
@@ -193,7 +252,7 @@ public final class OfficialCatalogueProvider extends ContentProvider {
             imageRequests.execute(() -> {
                 try (ParcelFileDescriptor.AutoCloseOutputStream out =
                              new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
-                    out.write(fetchThumbnail(thumbnail));
+                    out.write(fetchThumbnail(thumbnail, erome));
                 } catch (IOException ignored) { }
             });
             return new AssetFileDescriptor(pipe[0], 0, AssetFileDescriptor.UNKNOWN_LENGTH);
@@ -204,26 +263,34 @@ public final class OfficialCatalogueProvider extends ContentProvider {
         }
     }
 
-    private static byte[] fetchThumbnail(Uri[] sources) throws IOException {
+    private static byte[] fetchThumbnail(Uri[] sources, boolean erome) throws IOException {
         Uri attempted = null;
         for (Uri source : sources) {
-            if (!secureThumbnail(source) || source.equals(attempted)) continue;
+            if (!(erome ? EromeCatalogue.thumbnail(source.toString()) : secureThumbnail(source)) || source.equals(attempted)) continue;
             attempted = source;
             try {
-                return fetch(source, "image/", 600_000, null);
+                return fetch(source, "image/", 600_000, null, "");
             } catch (IOException ignored) { }
         }
         throw new IOException("E_OFFICIAL_THUMBNAIL");
     }
 
-    private static byte[] fetch(Uri uri, String mime, int max, CancellationSignal cancel) throws IOException {
+    private static HttpURLConnection connection(String address) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+        connection.setInstanceFollowRedirects(false);
+        connection.setUseCaches(false);
+        connection.setConnectTimeout(7000);
+        connection.setReadTimeout(7000);
+        return connection;
+    }
+
+    private static byte[] fetch(Uri uri, String mime, int max, CancellationSignal cancel, String cookie) throws IOException {
         boolean allowCdnRedirect = "image/".equals(mime);
+        boolean erome = allowCdnRedirect && EromeCatalogue.thumbnail(uri.toString());
         for (int redirect = 0; redirect <= 2; redirect++) {
-            HttpURLConnection connection = (HttpURLConnection) new URL(uri.toString()).openConnection();
-            connection.setInstanceFollowRedirects(false);
-            connection.setUseCaches(false);
-            connection.setConnectTimeout(7000);
-            connection.setReadTimeout(7000);
+            HttpURLConnection connection = connection(uri.toString());
+            if (erome) connection.setRequestProperty("Referer", EromeCatalogue.SITE + "/");
+            if (!cookie.isEmpty()) connection.setRequestProperty("Cookie", cookie);
             if (cancel != null) cancel.setOnCancelListener(connection::disconnect);
             try {
                 if (cancel != null) cancel.throwIfCanceled();
@@ -232,7 +299,9 @@ public final class OfficialCatalogueProvider extends ContentProvider {
                     String location = connection.getHeaderField("Location");
                     if (location == null) throw new IOException("E_OFFICIAL_REDIRECT");
                     Uri next = Uri.parse(new URL(connection.getURL(), location).toString());
-                    if (!secureThumbnail(next)) throw new IOException("E_OFFICIAL_REDIRECT");
+                    if (!(erome ? EromeCatalogue.thumbnail(next.toString()) : secureThumbnail(next))) {
+                        throw new IOException("E_OFFICIAL_REDIRECT");
+                    }
                     uri = next;
                     continue;
                 }

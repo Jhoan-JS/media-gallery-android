@@ -157,7 +157,7 @@ final class Library {
     private static final String STATE_COLUMNS=","+stateValue("favorite")+","+stateValue("later")+","+stateValue("position_ms")+","+stateValue("duration_ms")+","+stateValue("completed")+","+stateValue("archived");
     private String where(MediaFilter f,List<String> args){
         f.check();String sql=" WHERE 1=1";
-        if(f.webQuery!=null){sql+=" AND EXISTS(SELECT 1 FROM web_results w WHERE w.id=media.id AND w.query=?)";args.add(f.webQuery);}
+        if(f.webQuery!=null&&!f.siteOrder()){sql+=" AND EXISTS(SELECT 1 FROM web_results w WHERE w.id=media.id AND w.query=?)";args.add(f.webQuery);}
         if(f.archive<2)sql+=" AND "+(f.archive==0?"NOT ":"")+"EXISTS(SELECT 1 FROM media_state s WHERE s.channel=media.channel AND s.id=media.id AND s.revision=media.revision AND s.archived=1)";
         if(f.recent)sql+=" AND EXISTS(SELECT 1 FROM recent_media r WHERE r.channel=media.channel AND r.id=media.id AND r.revision=media.revision)";
         if(f.albumId>0){sql+=" AND EXISTS(SELECT 1 FROM personal_members p JOIN personal_groups g ON g.group_id=p.group_id WHERE g.kind=0 AND p.group_id=? AND p.channel=media.channel AND p.id=media.id AND p.revision=media.revision)";args.add(""+f.albumId);}
@@ -181,6 +181,10 @@ final class Library {
         }return sql;
     }
     private String from(MediaFilter filter,List<String> args){
+        if(filter.siteOrder()){
+            args.add(filter.webQuery);
+            return " FROM media JOIN (SELECT id AS web_id,rowid AS web_rank FROM web_results WHERE query=?) site ON site.web_id=media.id"+where(filter,args);
+        }
         String predicate=where(filter,args);
         if(!filter.stacked)return " FROM media"+predicate;
         // Rank identities only, leaving large catalogue strings out of the window result.
@@ -219,10 +223,20 @@ final class Library {
         return rows;
     }
     Item get(int channel,int id){try(Cursor c=db.rawQuery("SELECT "+COLUMNS+","+VIEWED+" AS viewed"+STATE_COLUMNS+" FROM media WHERE channel=? AND id=?",new String[]{""+channel,""+id})){return c.moveToFirst()?Item.cursor(c):null;}}
+    private String orderValue(Item item, MediaFilter filter) {
+        if(filter.siteOrder()){
+            try(Cursor row=db.rawQuery("SELECT rowid FROM web_results WHERE query=? AND id=?",new String[]{filter.webQuery,""+item.id})){
+                return row.moveToFirst()?row.getString(0):null;
+            }
+        }
+        return filter.sort==6?""+personal.lastOpened(item):filter.sort==2||filter.sort==3?""+item.size:filter.sort==4?""+item.duration:filter.sort==5?item.name:""+item.date;
+    }
     Item neighbor(Item item,MediaFilter filter,int direction){
         if(item==null||(direction!=1&&direction!=-1))throw new IllegalArgumentException("Dirección inválida");
         List<String> args=new ArrayList<>();String sql=from(filter,args);List<String> columns=new ArrayList<>(),values=new ArrayList<>();
-        columns.add(filter.primary());values.add(filter.sort==6?""+personal.lastOpened(item):filter.sort==2||filter.sort==3?""+item.size:filter.sort==4?""+item.duration:filter.sort==5?item.name:""+item.date);
+        String primary = orderValue(item,filter);
+        if(primary==null)return null;
+        columns.add(filter.primary());values.add(primary);
         if(!filter.primary().equals("date")){columns.add("date");values.add(""+item.date);}columns.add("id");values.add(""+item.id);columns.add("channel");values.add(""+item.channel);
         StringBuilder predicate=new StringBuilder(" AND (");
         for(int n=0;n<columns.size();n++){if(n>0)predicate.append(" OR ");predicate.append('(');for(int j=0;j<n;j++){predicate.append(columns.get(j)).append("=? AND ");args.add(values.get(j));}boolean ascending=n==0?filter.ascending():columns.get(n).equals("channel")||(filter.sort==1&&columns.get(n).equals("id"));predicate.append(columns.get(n)).append((ascending==(direction>0))?">?":"<?").append(')');args.add(values.get(n));}predicate.append(')');
@@ -246,7 +260,9 @@ final class Library {
             else if(keepNearby)current=item; // A collapsed copy still has a position in the sort order.
             else return -1;
         }
-        List<String> columns=new ArrayList<>(),values=new ArrayList<>();columns.add(f.primary());values.add(f.sort==6?""+personal.lastOpened(current):f.sort==2||f.sort==3?""+current.size:f.sort==4?""+current.duration:f.sort==5?current.name:""+current.date);
+        String primary = orderValue(current,f);
+        if(primary==null)return -1;
+        List<String> columns=new ArrayList<>(),values=new ArrayList<>();columns.add(f.primary());values.add(primary);
         if(!f.primary().equals("date")){columns.add("date");values.add(""+current.date);}columns.add("id");values.add(""+current.id);columns.add("channel");values.add(""+current.channel);
         StringBuilder ranked=new StringBuilder(" AND (");
         for(int n=0;n<columns.size();n++){
@@ -271,7 +287,7 @@ final class Library {
     void offline(Item i,boolean value){db.execSQL("UPDATE media SET offline=? WHERE channel=? AND id=? AND revision=?",new Object[]{value?1:0,i.channel,i.id,i.revision});}
 
     DateSections dateSections(MediaFilter filter){
-        if(filter.sort>1)return DateSections.EMPTY;
+        if(filter.sort>1||filter.siteOrder())return DateSections.EMPTY;
         List<String> args=new ArrayList<>();String sql=from(filter,args);List<String> months=new ArrayList<>();List<Integer> counts=new ArrayList<>();
         try(Cursor c=db.rawQuery("SELECT CASE WHEN date<=0 THEN '0000-00' ELSE COALESCE(strftime('%Y-%m',date,'unixepoch','localtime'),'9999-99') END AS month,count(*)"+sql+" GROUP BY month ORDER BY MIN(date) "+(filter.sort==1?"ASC":"DESC"),args.toArray(new String[0]))){while(c.moveToNext()){months.add(c.getString(0));counts.add(c.getInt(1));}}
         int[] values=new int[counts.size()];for(int n=0;n<values.length;n++)values[n]=counts.get(n);return new DateSections(months.toArray(new String[0]),values);

@@ -49,6 +49,7 @@ public final class WebLibraryActivity extends SecureActivity {
     private boolean refreshEndpoint = true;
     private String query = "", homeTags = "", pendingQuery;
     private int type, shape, watched, tileSize, collection, revision, nextPage, sparsePages;
+    private int rating, siteOrder;
     private boolean gelbooru, active, enabled, editingTerms, viewing, rendering, retryFirst;
     private String pageError = "";
     private boolean checking = true, fitThumbnails;
@@ -69,6 +70,8 @@ public final class WebLibraryActivity extends SecureActivity {
         type = preference("web-filter-type", 2);
         shape = preference("web-filter-shape", 3);
         watched = preference("web-filter-watched", 2);
+        rating = gelbooru ? preference("web-filter-rating", 4) : 0;
+        siteOrder = preference("web-filter-site-order", 3);
         tileSize = preference("web-tile-size", getResources().getStringArray(R.array.browse_tile_sizes).length - 1);
         fitThumbnails = state.preferences.getBoolean("web-fit-thumbnails", false);
         UiSource.remember(this, state.key);
@@ -307,6 +310,10 @@ public final class WebLibraryActivity extends SecureActivity {
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
         fields.setPadding(dp(24), 0, dp(24), dp(12));
+        Spinner classification = gelbooru && collection == 0 ? MediaFilterDialog.choice(this, fields, getString(R.string.web_rating),
+                getResources().getStringArray(R.array.web_gelbooru_ratings), rating) : null;
+        Spinner ordering = collection == 0 ? MediaFilterDialog.choice(this, fields, getString(R.string.web_site_order),
+                getResources().getStringArray(R.array.web_site_orders), siteOrder) : null;
         Spinner kind = MediaFilterDialog.choice(this, fields, getString(R.string.browse_file_type),
                 new String[]{getString(R.string.browse_images_and_videos), getString(R.string.browse_images_only), getString(R.string.browse_videos_only)}, type);
         Spinner orientation = MediaFilterDialog.choice(this, fields, getString(R.string.browse_orientation),
@@ -321,7 +328,8 @@ public final class WebLibraryActivity extends SecureActivity {
         scroll.addView(fields);
         android.app.AlertDialog dialog = new SecureDialogs.Builder(this).setTitle(getString(R.string.browse_filters))
                 .setView(scroll).setNegativeButton(getString(R.string.browse_cancel), null)
-                .setNeutralButton(getString(R.string.browse_reset), (d, which) -> applyFilters(0, 0, 0))
+                .setNeutralButton(getString(R.string.browse_reset), (d, which) ->
+                        applyFilters(0, 0, 0, classification == null ? rating : 0, ordering == null ? siteOrder : 0))
                 .setPositiveButton(getString(R.string.browse_apply), null).create();
         trackPrivateDialog(dialog);
         dialog.show();
@@ -335,19 +343,30 @@ public final class WebLibraryActivity extends SecureActivity {
                 return;
             }
             dialog.dismiss();
-            applyFilters(selected, orientation.getSelectedItemPosition(), viewStatus);
+            applyFilters(selected, orientation.getSelectedItemPosition(), viewStatus,
+                    classification == null ? rating : classification.getSelectedItemPosition(),
+                    ordering == null ? siteOrder : ordering.getSelectedItemPosition());
         });
     }
 
-    private void applyFilters(int type, int shape, int watched) {
-        if (!ready() || !enabled || (this.type == type && this.shape == shape && this.watched == watched)) return;
+    private void applyFilters(int type, int shape, int watched, int rating, int siteOrder) {
+        boolean remoteChanged = this.rating != rating || this.siteOrder != siteOrder;
+        if (!ready() || !enabled || (!remoteChanged && this.type == type && this.shape == shape && this.watched == watched)) return;
         remember();
         this.type = type;
         this.shape = shape;
         this.watched = watched;
+        this.rating = rating;
+        this.siteOrder = siteOrder;
         sparsePages = 0;
         persist();
-        if (request == null) render(-1);
+        if (remoteChanged && collection == 0) {
+            cancelRequest();
+            clearPagination();
+            closeGrid();
+            if (gelbooru || !query.isEmpty()) fetch(true);
+            else render(-1);
+        } else if (request == null) render(-1);
         else paintControls();
     }
 
@@ -602,7 +621,10 @@ public final class WebLibraryActivity extends SecureActivity {
         else fetch(true);
     }
 
-    private String queryKey() { return gelbooru && query.isEmpty() ? ":" : query; }
+    private String queryKey() {
+        if (!gelbooru && query.isEmpty()) return "";
+        return WebTags.queryKey(gelbooru && query.isEmpty() ? ":" : query, rating, siteOrder);
+    }
 
     private void cancelRequest() {
         if (request == null) return;
@@ -779,7 +801,8 @@ public final class WebLibraryActivity extends SecureActivity {
         try {
             android.content.SharedPreferences.Editor edit = state.preferences.edit()
                     .putInt("web-filter-type", type).putInt("web-filter-shape", shape)
-                    .putInt("web-filter-watched", watched).putInt("web-tile-size", tileSize)
+                    .putInt("web-filter-watched", watched).putInt("web-filter-rating", rating)
+                    .putInt("web-filter-site-order", siteOrder).putInt("web-tile-size", tileSize)
                     .putBoolean("web-fit-thumbnails", fitThumbnails);
             if (!gelbooru) edit.putString("web-query", query);
             edit.apply();
@@ -788,8 +811,10 @@ public final class WebLibraryActivity extends SecureActivity {
 
     private void paintControls() {
         boolean idle = request == null && !rendering;
-        heading.setText(collection > 0 ? getString(COLLECTIONS[collection])
-                : query.isEmpty() ? gelbooru ? getString(R.string.browse_recent) : getString(R.string.browse_library) : getString(R.string.browse_results));
+        if (collection > 0) heading.setText(COLLECTIONS[collection]);
+        else if (!query.isEmpty()) heading.setText(R.string.browse_results);
+        else if (gelbooru && siteOrder > 0) heading.setText(getResources().getStringArray(R.array.web_site_orders)[siteOrder]);
+        else heading.setText(gelbooru ? R.string.browse_recent : R.string.browse_library);
         boolean available = enabled && !checking;
         search.setEnabled(available);
         savedSearches.setEnabled(available);
@@ -798,6 +823,7 @@ public final class WebLibraryActivity extends SecureActivity {
         ((View) connect.getParent()).setVisibility(enabled || checking ? View.GONE : View.VISIBLE);
         home.setVisibility(collection > 0 || !query.isEmpty() ? View.VISIBLE : View.GONE);
         int activeFilters = (type == 0 ? 0 : 1) + (shape == 0 ? 0 : 1) + (watched == 0 ? 0 : 1);
+        if (collection == 0) activeFilters += (rating == 0 ? 0 : 1) + (siteOrder == 0 ? 0 : 1);
         filters.setEnabled(available);
         filters.setImageTintList(ColorStateList.valueOf(getColor(!available ? R.color.gallery_outline
                 : activeFilters > 0 ? R.color.gallery_primary : R.color.gallery_foreground)));

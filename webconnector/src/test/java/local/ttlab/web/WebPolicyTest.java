@@ -5,6 +5,16 @@ import java.io.IOException;
 import org.junit.Test;
 
 public class WebPolicyTest {
+    @Test public void onlyAcceptsSupportedSiteFiltersAndPreservesRule34SafeSearch() {
+        assertEquals("rating:general sort:score:desc", WebPolicy.query(WebSite.GELBOORU, "rating:general sort:score:desc"));
+        assertEquals("sky sort:id:asc rating:safe", WebPolicy.query(WebSite.RULE34, "sky sort:id:asc"));
+        assertThrows(IllegalArgumentException.class, () -> WebPolicy.query(WebSite.GELBOORU, "sky rating:general rating:explicit"));
+        assertThrows(IllegalArgumentException.class, () -> WebPolicy.query(WebSite.GELBOORU, "sky sort:random"));
+        assertThrows(IllegalArgumentException.class, () -> WebPolicy.query(WebSite.RULE34, "sky rating:general"));
+        assertTrue(WebPolicy.matchesGelbooruRating("general", "g"));
+        assertFalse(WebPolicy.matchesGelbooruRating("general", "s"));
+    }
+
     @Test public void existingGalleryAccountIsValidatedBeforeSavingAConnection() throws Exception {
         String existing = WebNetwork.digest("gelbooru:321");
         assertEquals(existing, WebPolicy.bindAccount(WebSite.GELBOORU, "321", existing));

@@ -5,7 +5,25 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 final class WebTags {
+    static final int MAX_QUERY_KEY = 380;
+    private static final String[] RATINGS = {"", "rating:general", "rating:sensitive", "rating:questionable", "rating:explicit"};
+    private static final String[] ORDERS = {"", "sort:id:asc", "sort:score:desc", "sort:updated:desc"};
     private static final Pattern TERM = Pattern.compile("-?[\\p{L}\\p{N}_().+'!?-]{1,80}");
+
+    static String queryKey(String tags, int rating, int order) {
+        String modifiers = (RATINGS[rating] + " " + ORDERS[order]).trim();
+        return modifiers.isEmpty() ? tags : tags + "\n" + modifiers;
+    }
+
+    static String baseQuery(String key) {
+        int split = key.indexOf('\n');
+        return split < 0 ? key : key.substring(0, split);
+    }
+
+    static String modifiers(String key) {
+        int split = key.indexOf('\n');
+        return split < 0 ? "" : key.substring(split + 1);
+    }
 
     static String normalized(String text) {
         return text.trim().replaceAll("\\s+", " ");

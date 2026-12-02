@@ -68,6 +68,7 @@ if (project.hasProperty('webFixture')) {
     tasks.matching { it.name == 'mergeDebugAssets' }.configureEach { dependsOn syntheticFixture }
 }
 dependencies {
+    implementation 'org.jsoup:jsoup:1.24.1'
     implementation files(project.hasProperty('isolatedEngineAar')
             ? rootProject.file(project.property('isolatedEngineAar')) : 'engine/dist/tgengine.aar')
     if (!isolatedWorker) {

@@ -23,3 +23,46 @@ html.gallery-video-focused :is(
 ):not(:has(dialog, [aria-modal="true"], #ageDisclaimerOverlay, #modalWrapMTubes)) {
     display: none !important;
 }
+
+html.gallery-erome-album :is(
+    nav.navbar,
+    #main > .sp-mob,
+    #page > .page-content:has(> .album-title-page),
+    #page > .user-profile,
+    #albums,
+    .comments,
+    #page p:has(> .album-tag),
+    .gallery-erome-chat,
+    footer.footer,
+    #goTop
+):not(:has(dialog, [role="dialog"], [aria-modal="true"])) {
+    display: none !important;
+}
+
+html.gallery-erome-album :is(body, #app, #main, #page, #page > .page-content:has(.media-group)) {
+    background: black !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+}
+
+html.gallery-erome-album .media-group {
+    margin: 0 0 8px !important;
+}
+
+html.gallery-erome-album .media-group:has(.gallery-erome-video) > .video {
+    width: 100% !important;
+    height: auto !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+}
+
+.gallery-erome-video {
+    display: block;
+    width: 100%;
+    max-height: 100dvh;
+    object-fit: contain;
+    background: #000;
+}

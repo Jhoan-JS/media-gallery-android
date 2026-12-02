@@ -1,5 +1,27 @@
 <resources>
+    <string name="web_rating">Clasificación</string>
+    <string name="web_site_order">Ordenar por</string>
+    <string-array name="web_gelbooru_ratings">
+        <item>Todas</item><item>General</item><item>Sensible</item><item>Cuestionable</item><item>Explícito</item>
+    </string-array>
+    <string-array name="web_site_orders">
+        <item>Más recientes</item><item>Más antiguas</item><item>Mayor puntuación</item><item>Actualizadas recientemente</item>
+    </string-array>
     <string name="official_source_detail">Catálogo de videos · Reproductor oficial</string>
+    <string name="official_erome_source_detail">Álbumes públicos de fotos y videos</string>
+    <string name="official_erome_search_hint">Buscar álbumes</string>
+    <string name="official_erome_more">Cargar más álbumes</string>
+    <string name="official_erome_empty">No se encontraron álbumes públicos.</string>
+    <string name="official_erome_saved_empty">Mantén pulsado un álbum y elige Ver después para guardarlo aquí.</string>
+    <string name="official_erome_age">Erome es para adultos. Confirma que tienes al menos 18 años para abrir esta fuente.</string>
+    <string name="official_erome_age_confirm">Tengo al menos 18 años</string>
+    <string name="official_erome_categories_title">Categoría de álbumes</string>
+    <string-array name="official_erome_categories">
+        <item>Todas</item><item>Hetero</item><item>Trans</item><item>Gay</item><item>Hentai</item>
+    </string-array>
+    <string-array name="official_erome_filters">
+        <item>Popularidad o relevancia</item><item>Más recientes primero</item><item>@string/official_for_you</item>
+    </string-array>
     <string name="official_search_hint">Buscar videos</string>
     <string name="official_search">Buscar</string>
     <string name="official_more">Cargar más videos</string>

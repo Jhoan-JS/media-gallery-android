@@ -1,5 +1,27 @@
 <resources>
+    <string name="web_rating">Content rating</string>
+    <string name="web_site_order">Sort by</string>
+    <string-array name="web_gelbooru_ratings">
+        <item>All</item><item>General</item><item>Sensitive</item><item>Questionable</item><item>Explicit</item>
+    </string-array>
+    <string-array name="web_site_orders">
+        <item>Newest</item><item>Oldest</item><item>Highest score</item><item>Recently updated</item>
+    </string-array>
     <string name="official_source_detail">Video catalog · Official player</string>
+    <string name="official_erome_source_detail">Public photo and video albums</string>
+    <string name="official_erome_search_hint">Search albums</string>
+    <string name="official_erome_more">Load more albums</string>
+    <string name="official_erome_empty">No public albums found.</string>
+    <string name="official_erome_saved_empty">Touch and hold an album and choose Watch later to save it here.</string>
+    <string name="official_erome_age">Erome is for adults. Confirm that you are at least 18 to open this source.</string>
+    <string name="official_erome_age_confirm">I am at least 18</string>
+    <string name="official_erome_categories_title">Album category</string>
+    <string-array name="official_erome_categories">
+        <item>All</item><item>Straight</item><item>Trans</item><item>Gay</item><item>Hentai</item>
+    </string-array>
+    <string-array name="official_erome_filters">
+        <item>Popular or relevant</item><item>Newest first</item><item>@string/official_for_you</item>
+    </string-array>
     <string name="official_search_hint">Search videos</string>
     <string name="official_search">Search</string>
     <string name="official_more">Load more videos</string>

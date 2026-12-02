@@ -24,10 +24,11 @@ public final class OfficialCatalogueProviderTest {
     }
 
     @Test public void respectsTheProviderTransLabelEvenInTheStraightSegment() {
-        assertEquals("transgender", OfficialCatalogueProvider.catalogueCategory("straight", true));
-        assertEquals("transgender", OfficialCatalogueProvider.catalogueCategory("transgender", false));
-        assertEquals("straight", OfficialCatalogueProvider.catalogueCategory("straight", false));
-        assertEquals("gay", OfficialCatalogueProvider.catalogueCategory("GAY", false));
+        assertEquals("transgender", OfficialCatalogueProvider.catalogueCategory("straight", true, true));
+        assertEquals("transgender", OfficialCatalogueProvider.catalogueCategory("transgender", false, false));
+        assertEquals("straight", OfficialCatalogueProvider.catalogueCategory("straight", false, false));
+        assertEquals("gay", OfficialCatalogueProvider.catalogueCategory("GAY", false, false));
+        assertEquals("gay", OfficialCatalogueProvider.catalogueCategory("straight", false, true));
     }
 
     @Test public void aShortPageDoesNotEndPagination() {

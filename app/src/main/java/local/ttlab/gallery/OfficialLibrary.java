@@ -12,7 +12,6 @@ import java.util.LinkedHashMap;
 final class OfficialLibrary {
     static final int MAX_DURATION_MS = 86_400_000;
     private static final int LIMIT = 256;
-    private static final String KEY = "official-library";
     final LinkedHashMap<String, Video> saved = new LinkedHashMap<>();
     private final LinkedHashMap<String, Progress> progress = new LinkedHashMap<>();
     Place place;
@@ -37,7 +36,7 @@ final class OfficialLibrary {
             this.term = term.length() <= 120 ? term : "";
             this.order = "newest".equals(order) ? order : "relevance";
             this.durationFilter = Math.max(0, Math.min(2, durationFilter));
-            this.category = Math.max(0, Math.min(3, category));
+            this.category = Math.max(0, Math.min(4, category));
             this.anchor = validId(anchor) ? anchor : "";
             this.index = Math.max(0, Math.min(1499, index));
             this.offset = Math.max(-4096, Math.min(4096, offset));
@@ -51,9 +50,14 @@ final class OfficialLibrary {
         }
     }
 
-    private static final class Progress {
+    static final class Progress {
         final int position, duration;
-        Progress(int position, int duration) { this.position = position; this.duration = duration; }
+        final String media;
+        Progress(int position, int duration, String media) {
+            this.position = position;
+            this.duration = duration;
+            this.media = media;
+        }
     }
 
     static boolean validId(String id) { return id != null && id.matches("[A-Za-z0-9_-]{1,64}"); }
@@ -73,29 +77,35 @@ final class OfficialLibrary {
     }
 
     void record(String id, int position, int duration) {
+        record(id, position, duration, "");
+    }
+
+    Progress checkpoint(String id) { return progress.get(id); }
+
+    void record(String id, int position, int duration, String media) {
         if (!validId(id) || duration <= 0 || duration > MAX_DURATION_MS || position < 0 || position > duration) return;
         progress.remove(id);
         if (position < 5000 || position >= duration - 2000) return;
-        progress.put(id, new Progress(position, duration));
+        progress.put(id, new Progress(position, duration, validId(media) ? media : ""));
         if (progress.size() > LIMIT) progress.remove(progress.keySet().iterator().next());
     }
 
-    static OfficialLibrary read(Vault vault) throws Exception {
-        byte[] encoded = vault.secret(KEY);
+    static OfficialLibrary read(Vault vault, boolean erome) throws Exception {
+        byte[] encoded = vault.secret(erome ? "erome-library" : "official-library");
         try { return decode(encoded); }
         finally { if (encoded != null) Arrays.fill(encoded, (byte) 0); }
     }
 
-    void write(Vault vault) throws Exception {
+    void write(Vault vault, boolean erome) throws Exception {
         byte[] encoded = encode();
-        try { vault.secret(KEY, encoded); }
+        try { vault.secret(erome ? "erome-library" : "official-library", encoded); }
         finally { Arrays.fill(encoded, (byte) 0); }
     }
 
     byte[] encode() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
-            out.writeByte(1);
+            out.writeByte(2);
             out.writeBoolean(place != null);
             if (place != null) {
                 out.writeUTF(place.term);
@@ -118,6 +128,7 @@ final class OfficialLibrary {
                 out.writeUTF(row.getKey());
                 out.writeInt(row.getValue().position);
                 out.writeInt(row.getValue().duration);
+                out.writeUTF(row.getValue().media);
             }
         }
         return bytes.toByteArray();
@@ -127,7 +138,8 @@ final class OfficialLibrary {
         OfficialLibrary library = new OfficialLibrary();
         if (bytes == null || bytes.length > 256 * 1024) return library;
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
-            if (in.readUnsignedByte() != 1) return library;
+            int version = in.readUnsignedByte();
+            if (version != 1 && version != 2) return library;
             if (in.readBoolean()) {
                 library.place = new Place(in.readUTF(), in.readUTF(), in.readUnsignedByte(), in.readUnsignedByte(),
                         in.readUTF(), in.readUnsignedShort(), in.readShort(), in.readUnsignedByte());
@@ -137,7 +149,11 @@ final class OfficialLibrary {
             for (int i = 0; i < saved; i++) library.save(new Video(in.readUTF(), in.readUTF(), in.readInt(), ""));
             int tracked = in.readUnsignedShort();
             if (tracked > LIMIT) return new OfficialLibrary();
-            for (int i = 0; i < tracked; i++) library.record(in.readUTF(), in.readInt(), in.readInt());
+            for (int i = 0; i < tracked; i++) {
+                String id = in.readUTF();
+                int position = in.readInt(), duration = in.readInt();
+                library.record(id, position, duration, version == 2 ? in.readUTF() : "");
+            }
             return library;
         } catch (IOException malformed) {
             return new OfficialLibrary();

@@ -38,7 +38,10 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
     private boolean diagnostics;
     private boolean ready;
 
-    @Override public void start(Activity activity, String page, int expectedDurationMs, int resumeMs, Events events) {
+    @Override public void start(Activity activity, String page, int expectedDurationMs, int resumeMs,
+                                String resumeMedia, Events events) {
+        Uri requestedPage = Uri.parse(page);
+        boolean erome = "www.erome.com".equals(requestedPage.getHost());
         boolean debug = (activity.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         diagnostics = debug;
         if (runtime == null) {
@@ -75,12 +78,15 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
         view.setAutofillEnabled(false);
         playing.setNavigationDelegate(new GeckoSession.NavigationDelegate() {
             @Override public GeckoResult<AllowOrDeny> onLoadRequest(GeckoSession s, LoadRequest request) {
-                return page.equals(request.uri) ? GeckoResult.allow() : GeckoResult.deny();
+                return page.equals(request.uri) || (erome && sameVideoPage(requestedPage, request.uri))
+                        ? GeckoResult.allow() : GeckoResult.deny();
             }
 
             @Override public GeckoResult<AllowOrDeny> onSubframeLoadRequest(GeckoSession s, LoadRequest request) {
-                String scheme = Uri.parse(request.uri).getScheme();
-                return "https".equals(scheme) || "blob".equals(scheme)
+                Uri target = Uri.parse(request.uri);
+                String scheme = target.getScheme();
+                String host = target.getHost();
+                return ("https".equals(scheme) && (!erome || "www.erome.com".equals(host))) || "blob".equals(scheme)
                         || "about:blank".equals(request.uri) || "about:srcdoc".equals(request.uri)
                         ? GeckoResult.allow() : GeckoResult.deny();
             }
@@ -106,7 +112,8 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
         view.setSession(playing);
 
         WebExtensionController controller = runtime.getWebExtensionController();
-        String playback = new JSONObject(Map.of("expectedDurationMs", expectedDurationMs, "resumeMs", resumeMs)).toString();
+        String playback = new JSONObject(Map.of("expectedDurationMs", expectedDurationMs,
+                "resumeMs", resumeMs, "resumeMedia", resumeMedia)).toString();
         controller.list().then(extensions -> {
             for (WebExtension extension : extensions) {
                 if (BLOCKER.equals(extension.id) && extension.metaData.enabled) {
@@ -126,17 +133,27 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
             playing.getWebExtensionController().setMessageDelegate(observer, new WebExtension.MessageDelegate() {
                 @Override public GeckoResult<Object> onMessage(String channel, Object value,
                         WebExtension.MessageSender sender) {
-                    if (session != playing || !sender.isTopLevel() || !sameVideoPage(page, sender.url)
+                    if (session != playing || !sender.isTopLevel() || !sameVideoPage(requestedPage, sender.url)
                             || !(value instanceof JSONObject)) {
                         if (diagnostics) Log.d("GalleryGeckoPlayer", "control message did not match this page");
                         return GeckoResult.fromValue(null);
                     }
                     JSONObject message = (JSONObject) value;
+                    if (erome && message.optBoolean("unavailable")) {
+                        events.failed();
+                        return GeckoResult.fromValue(null);
+                    }
+                    if (diagnostics && erome && message.has("mediaError")) {
+                        Log.d("GalleryGeckoPlayer", "mediaError=" + message.optInt("mediaError"));
+                    }
                     reportResolution(message);
                     if (!ready && message.optBoolean("focused")) {
                         ready = true;
                         view.setAlpha(1f);
                         if (diagnostics) Log.d("GalleryGeckoPlayer", "player focused");
+                        if (diagnostics && erome) {
+                            Log.d("GalleryGeckoPlayer", "nativePlayers=" + message.optInt("nativePlayers"));
+                        }
                     }
                     int position = message.optInt("positionMs", -1);
                     int duration = message.optInt("durationMs", 0);
@@ -144,10 +161,12 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
                         observedDuration = duration;
                         Log.d("GalleryGeckoPlayer", "observedDuration=" + duration + " expected=" + expectedDurationMs);
                     }
-                    if (ready && expectedDurationMs > 0 && Math.abs((long) duration - expectedDurationMs) <= 2000
-                            && position >= 5000 && position <= duration) {
+                    String media = message.optString("media");
+                    boolean valid = erome ? media.matches("[A-Za-z0-9_-]{1,64}")
+                            : expectedDurationMs > 0 && Math.abs((long) duration - expectedDurationMs) <= 2000;
+                    if (ready && valid && duration <= 86_400_000 && position >= 5000 && position <= duration) {
                         if (diagnostics) Log.d("GalleryGeckoPlayer", "checkpoint=" + position + "ms");
-                        events.progress(position, duration);
+                        events.progress(position, duration, erome ? media : "");
                     }
                     return GeckoResult.fromValue(playback);
                 }
@@ -164,13 +183,16 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
 
     @Override public View view() { return view; }
 
-    private static boolean sameVideoPage(String expected, String url) {
+    private static boolean sameVideoPage(Uri expected, String url) {
         if (url == null) return false;
         Uri page = Uri.parse(url);
-        return "https".equals(page.getScheme()) && "www.pornhub.com".equals(page.getHost())
-                && page.getUserInfo() == null && (page.getPort() == -1 || page.getPort() == 443)
-                && "/view_video.php".equals(page.getPath()) && page.getQueryParameters("viewkey").size() == 1
-                && Uri.parse(expected).getQueryParameter("viewkey").equals(page.getQueryParameter("viewkey"));
+        if (!"https".equals(page.getScheme()) || !expected.getHost().equals(page.getHost())
+                || page.getUserInfo() != null || (page.getPort() != -1 && page.getPort() != 443)) return false;
+        if ("www.erome.com".equals(expected.getHost())) {
+            return expected.getEncodedPath().equals(page.getEncodedPath()) && page.getEncodedQuery() == null;
+        }
+        return "/view_video.php".equals(page.getPath()) && page.getQueryParameters("viewkey").size() == 1
+                && expected.getQueryParameter("viewkey").equals(page.getQueryParameter("viewkey"));
     }
 
     private void reportResolution(JSONObject message) {

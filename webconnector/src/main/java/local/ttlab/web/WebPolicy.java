@@ -12,6 +12,8 @@ final class WebPolicy {
     static final int THUMB = 131072;
     static final long MAX_MEDIA = 4L * 1024 * 1024 * 1024;
     private static final Pattern CONTENT_RANGE = Pattern.compile("bytes ([0-9]+)-([0-9]+)/([0-9]+)");
+    private static final Pattern RATING = Pattern.compile("rating:(general|sensitive|questionable|explicit)");
+    private static final Pattern ORDER = Pattern.compile("sort:(id:asc|score:desc|updated:desc)");
 
     static String bindAccount(WebSite site, String user, String expected) throws Exception {
         String account = WebNetwork.digest(site.id + ":" + user);
@@ -38,19 +40,48 @@ final class WebPolicy {
         if (input == null) throw new IllegalArgumentException("E_WEB_TAGS");
         String tags = input.trim();
         if (site == WebSite.GELBOORU && tags.isEmpty()) return "";
-        if (tags.length() > 320 || tags.isEmpty()) throw new IllegalArgumentException("E_WEB_TAGS");
+        if (tags.length() > 380 || tags.isEmpty()) throw new IllegalArgumentException("E_WEB_TAGS");
         String[] words = tags.split("\\s+");
-        if (words.length > 8) throw new IllegalArgumentException("E_WEB_TAGS");
+        if (words.length > 10) throw new IllegalArgumentException("E_WEB_TAGS");
+        StringBuilder terms = new StringBuilder();
+        boolean rating = false;
+        boolean order = false;
         boolean positive = false;
+        int count = 0;
         for (String token : words) {
-            if (!token.startsWith("-")) positive = true;
+            if (!rating && site == WebSite.GELBOORU && RATING.matcher(token).matches()) {
+                rating = true;
+                continue;
+            }
+            if (!order && ORDER.matcher(token).matches()) {
+                order = true;
+                continue;
+            }
             if (!token.matches("-?[\\p{L}\\p{N}_().+'!?-]{1,80}") || token.equals("-")) {
                 throw new IllegalArgumentException("E_WEB_TAGS");
             }
+            if (!token.startsWith("-")) positive = true;
+            if (count++ > 0) terms.append(' ');
+            terms.append(token);
         }
-        if (!positive) throw new IllegalArgumentException("E_WEB_TAGS");
+        if (count > 8 || terms.length() > 320 || (!positive && (count > 0 || site != WebSite.GELBOORU))) {
+            throw new IllegalArgumentException("E_WEB_TAGS");
+        }
         String query = String.join(" ", words);
         return site.requiredRatingTag.isEmpty() ? query : query + " " + site.requiredRatingTag;
+    }
+
+    static String gelbooruRating(String query) {
+        for (String token : query.split(" ")) {
+            Matcher rating = RATING.matcher(token);
+            if (rating.matches()) return rating.group(1);
+        }
+        return "";
+    }
+
+    static boolean matchesGelbooruRating(String requested, String received) {
+        return requested.isEmpty() || requested.equalsIgnoreCase(received)
+                || (received.length() == 1 && requested.regionMatches(true, 0, received, 0, 1));
     }
 
     static boolean gelbooruGate(URI destination) {
