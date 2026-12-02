@@ -26,4 +26,11 @@
     <string name="official_feed_clear">Borrar preferencias</string>
     <string name="official_feed_confirm">¿Borrar las preferencias aprendidas del feed?</string>
     <string name="official_feed_save_error">No se pudieron guardar las preferencias del feed.</string>
+    <string name="official_library_save_error">No se pudieron actualizar los videos guardados.</string>
+    <string name="official_saved_empty">Mantén pulsado un video y elige Ver después para guardarlo aquí.</string>
+    <string name="official_saved_limit">La lista Ver después está llena. Quita un video antes de añadir otro.</string>
+    <string name="official_saved_confirmation">Añadido a Ver después</string>
+    <string name="official_saved_removed">Quitado de Ver después</string>
+    <string name="official_restart">Reproducir desde el inicio</string>
+    <string name="official_resume_at">%1$s\nContinuar en %2$d:%3$02d</string>
 </resources>

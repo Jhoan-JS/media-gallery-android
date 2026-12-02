@@ -2,6 +2,7 @@ package local.ttlab.official;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -36,11 +37,12 @@ public final class OfficialPlayerActivity extends Activity {
     private WebChromeClient.CustomViewCallback fullscreenCallback;
     private String embed;
     private String watchPage;
+    private String videoId;
     private boolean immersive;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        String videoId = getIntent().getStringExtra("video");
+        videoId = getIntent().getStringExtra("video");
         if (!OfficialCatalogueProvider.allowedCaller(this, getCallingPackage())
                 || !OfficialCatalogueProvider.videoId(videoId)) {
             finish();
@@ -88,10 +90,20 @@ public final class OfficialPlayerActivity extends Activity {
             if (engineLoader != getClassLoader()) GeckoPayload.addResources(this);
             Class<?> engine = Class.forName("local.ttlab.official.GeckoVideoSurface", true, engineLoader);
             gecko = engine.asSubclass(OfficialVideoSurface.class).getDeclaredConstructor().newInstance();
-            gecko.start(this, watchPage, new OfficialVideoSurface.Events() {
+            int duration = getIntent().getIntExtra("duration_ms", 0);
+            int expected = duration > 0 && duration <= 86_400_000 ? duration : 0;
+            int saved = getIntent().getIntExtra("resume_ms", 0);
+            int resume = saved >= 5000 && saved < expected - 2000 ? saved : 0;
+            gecko.start(this, watchPage, expected, resume, new OfficialVideoSurface.Events() {
                 @Override public void fullscreen(boolean active) {
                     geckoFullscreen = active;
                     updateScreenMode();
+                }
+                @Override public void progress(int positionMs, int durationMs) {
+                    if (!isFinishing() && !isDestroyed()) {
+                        setResult(RESULT_OK, new Intent().putExtra("video", videoId)
+                                .putExtra("position_ms", positionMs).putExtra("duration_ms", durationMs));
+                    }
                 }
                 @Override public void failed() { showPlayerError(); }
             });

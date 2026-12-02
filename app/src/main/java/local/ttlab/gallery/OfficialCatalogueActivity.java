@@ -25,6 +25,7 @@ import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -36,6 +37,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+import local.ttlab.gallery.OfficialLibrary.Place;
+import local.ttlab.gallery.OfficialLibrary.Video;
 
 public final class OfficialCatalogueActivity extends SecureActivity {
     private static final String[] CATEGORIES = {"all", "straight", "gay", "transgender"};
@@ -46,6 +51,8 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     private static final String AUTHORITY = CONNECTOR + ".official.catalogue";
     private static final Uri BASE = Uri.parse("content://" + AUTHORITY);
     private static final String PLAYER = "local.ttlab.official.OfficialPlayerActivity";
+    private static final int PLAYBACK = 1;
+    private static final ExecutorService storage = Executors.newSingleThreadExecutor();
     private final List<Video> videos = new ArrayList<>();
     private final Set<String> seen = new HashSet<>();
     private final ExecutorService catalogue = Executors.newSingleThreadExecutor();
@@ -64,6 +71,8 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     private Button loadMore;
     private Button filters;
     private Button categoryButton;
+    private Button savedTab;
+    private LinearLayout searchRow, filterRow;
     private String term = "";
     private String order = "relevance";
     private int durationFilter;
@@ -77,6 +86,9 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     private int duplicatePages;
     private CancellationSignal request;
     private OfficialFeed feed = new OfficialFeed();
+    private OfficialLibrary library = new OfficialLibrary();
+    private Place restoring;
+    private boolean showingSaved;
 
     static void sourceLink(SecureActivity activity, LinearLayout rows, Runnable before) {
         GalleryWorkspace.link(activity, rows, "Pornhub", activity.getString(R.string.official_source_detail), () -> {
@@ -90,12 +102,16 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         if (state == null) return;
         LinearLayout page = GalleryWorkspace.page(this);
         LinearLayout header = GalleryWorkspace.toolbar(this, "Pornhub", null, null);
+        savedTab = GalleryUi.button(this, getString(R.string.lib_saved), false);
+        savedTab.setEnabled(false);
+        savedTab.setOnClickListener(view -> showSaved(!showingSaved));
+        header.addView(savedTab);
         Button close = GalleryUi.button(this, getString(R.string.lib_close), false);
         close.setOnClickListener(view -> finish());
         header.addView(close);
         page.addView(header);
 
-        LinearLayout search = new LinearLayout(this);
+        LinearLayout search = searchRow = new LinearLayout(this);
         search.setPadding(dp(12), 0, dp(12), 0);
         entry = new EditText(this);
         entry.setSingleLine(true);
@@ -116,7 +132,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         });
         page.addView(search);
 
-        LinearLayout filterRow = new LinearLayout(this);
+        filterRow = new LinearLayout(this);
         filterRow.setPadding(dp(12), 0, dp(12), 0);
         categoryButton = GalleryUi.button(this, categoryTitle(), false);
         categoryButton.setEnabled(false);
@@ -137,12 +153,20 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         grid.setPadding(dp(10), dp(4), dp(10), dp(6));
         tiles = new Tiles();
         grid.setAdapter(tiles);
-        grid.setOnItemClickListener((parent, view, position, id) -> play(tiles.getItem(position)));
+        grid.setOnItemClickListener((parent, view, position, id) -> play(tiles.getItem(position), true));
+        grid.setOnItemLongClickListener((parent, view, position, id) -> {
+            videoActions(tiles.getItem(position));
+            return true;
+        });
         grid.setOnScrollListener(new AbsListView.OnScrollListener() {
-            @Override public void onScrollStateChanged(AbsListView view, int state) { }
+            @Override public void onScrollStateChanged(AbsListView view, int state) {
+                if (state == SCROLL_STATE_TOUCH_SCROLL) restoring = null;
+                if (state == SCROLL_STATE_IDLE) rememberPlace();
+            }
             @Override public void onScroll(AbsListView view, int first, int visible, int total) {
                 scheduleImages(0);
-                if (!failed && total > 0 && visible > 0 && first > 0 && first + visible >= total - 6) {
+                if (!showingSaved && restoring == null && !failed
+                        && total > 0 && visible > 0 && first > 0 && first + visible >= total - 6) {
                     grid.post(OfficialCatalogueActivity.this::load);
                 }
             }
@@ -162,7 +186,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     }
 
     private void submit() {
-        if (!GalleryWorkspace.usable(this)) return;
+        if (!GalleryWorkspace.usable(this) || !categoryReady) return;
         term = entry.getText().toString().trim();
         if (feed.enabled && !term.isEmpty()) {
             feed.learn(term, 2);
@@ -184,12 +208,14 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         retryImagesAt.clear();
         more = true;
         failed = false;
+        restoring = null;
         rebuild(false);
+        rememberPlace(new Place(term, order, durationFilter, category, "", 0, 0, 1));
         load();
     }
 
     private void showFilters() {
-        if (!GalleryWorkspace.usable(this)) return;
+        if (!GalleryWorkspace.usable(this) || !categoryReady) return;
         String[] labels = getResources().getStringArray(R.array.official_filter_options);
         new SecureDialogs.Builder(this).setTitle(R.string.lib_filters).setItems(labels, (dialog, choice) -> {
             if (choice == labels.length - 1) {
@@ -204,7 +230,9 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                 }
             } else {
                 durationFilter = choice - 2;
+                restoring = null;
                 rebuild(false);
+                rememberPlace(new Place(term, order, durationFilter, category, "", 0, 0, 1));
             }
             updateFooter();
         }).show();
@@ -287,7 +315,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         if (readingCategory) return;
         readingCategory = true;
         State origin = state;
-        origin.database.execute(() -> {
+        storage.execute(() -> {
             int saved = 0;
             try {
                 byte[] value = origin.securityVault.secret(CATEGORY_SETTING);
@@ -300,21 +328,34 @@ public final class OfficialCatalogueActivity extends SecureActivity {
             try { restoredFeed = OfficialFeed.decode(origin.securityVault.secret(FEED_SETTING)); }
             catch (Exception ignored) { }
             OfficialFeed savedFeed = restoredFeed;
+            OfficialLibrary book = new OfficialLibrary();
+            try { book = OfficialLibrary.read(origin.securityVault); }
+            catch (Exception ignored) { }
+            OfficialLibrary restoredLibrary = book;
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                category = restored;
-                feed = savedFeed;
                 readingCategory = false;
+                if (!GalleryWorkspace.usable(this)) return;
+                feed = savedFeed;
+                library = restoredLibrary;
+                restoring = library.place;
+                category = restoring == null ? restored : restoring.category;
+                if (restoring != null) {
+                    term = restoring.term;
+                    order = restoring.order;
+                    durationFilter = restoring.durationFilter;
+                    entry.setText(term);
+                }
                 categoryReady = true;
                 categoryButton.setText(categoryTitle());
                 categoryButton.setEnabled(true);
+                savedTab.setEnabled(true);
                 load();
             });
         });
     }
 
     private void load() {
-        if (!GalleryWorkspace.usable(this) || !categoryReady || request != null || !more) return;
+        if (!GalleryWorkspace.usable(this) || !categoryReady || showingSaved || request != null || !more) return;
         if (!connectorReady()) {
             failed = true;
             updateFooter();
@@ -380,11 +421,19 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                 && getPackageManager().checkSignatures(getPackageName(), CONNECTOR) == PackageManager.SIGNATURE_MATCH;
     }
 
-    private void play(Video video) {
+    private void play(Video video, boolean continueFromLastTime) {
         if (!GalleryWorkspace.usable(this)) return;
-        Intent intent = new Intent().setComponent(new ComponentName(CONNECTOR, PLAYER)).putExtra("video", video.id);
+        if (!connectorReady()) {
+            status.setText(R.string.official_connector_required);
+            status.setVisibility(View.VISIBLE);
+            return;
+        }
+        int duration = video.seconds * 1000;
+        int resume = continueFromLastTime ? library.resume(video.id, duration) : 0;
+        Intent intent = new Intent().setComponent(new ComponentName(CONNECTOR, PLAYER))
+                .putExtra("video", video.id).putExtra("duration_ms", duration).putExtra("resume_ms", resume);
         try {
-            startActivityForResult(intent, 1);
+            startActivityForResult(intent, PLAYBACK);
             if (feed.enabled) {
                 feed.learn(video.topics.isEmpty() ? video.title : video.topics, 1);
                 saveFeed();
@@ -394,35 +443,198 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         }
     }
 
+    @Override protected void onActivityResult(int requestCode, int result, Intent data) {
+        super.onActivityResult(requestCode, result, data);
+        if (requestCode != PLAYBACK || result != RESULT_OK || data == null || state == null) return;
+        String id = data.getStringExtra("video");
+        int position = data.getIntExtra("position_ms", -1);
+        int duration = data.getIntExtra("duration_ms", 0);
+        if (!OfficialLibrary.validId(id) || duration <= 0 || duration > OfficialLibrary.MAX_DURATION_MS
+                || position < 0 || position > duration) return;
+        library.record(id, position, duration);
+        persist(current -> current.record(id, position, duration), false);
+        if (tiles != null) rebuild(true);
+    }
+
+    private void videoActions(Video video) {
+        if (!GalleryWorkspace.usable(this)) return;
+        boolean alreadySaved = library.saved.containsKey(video.id);
+        int action = alreadySaved ? R.string.lib_remove_watch_later : R.string.view_watch_later;
+        boolean canRestart = library.resume(video.id, video.seconds * 1000) > 0;
+        String[] options = canRestart ? new String[]{getString(action), getString(R.string.official_restart)}
+                : new String[]{getString(action)};
+        new SecureDialogs.Builder(this).setTitle(video.title).setItems(options, (dialog, selected) -> {
+            if (selected == 1) {
+                play(video, false);
+                return;
+            }
+            if (alreadySaved) {
+                library.saved.remove(video.id);
+                persist(current -> current.saved.remove(video.id), true);
+            } else if (library.save(video)) {
+                persist(current -> current.save(video), true);
+            } else {
+                Toast.makeText(this, R.string.official_saved_limit, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (showingSaved) {
+                rebuild(true);
+                updateFooter();
+            }
+            Toast.makeText(this, alreadySaved ? R.string.official_saved_removed : R.string.official_saved_confirmation,
+                    Toast.LENGTH_SHORT).show();
+        }).show();
+    }
+
+    private void showSaved(boolean show) {
+        if (!GalleryWorkspace.usable(this) || !categoryReady || show == showingSaved) return;
+        if (show) {
+            rememberPlace();
+            if (cancel()) resumePage = true;
+            restoring = null;
+        }
+        showingSaved = show;
+        savedTab.setText(show ? R.string.browse_library : R.string.lib_saved);
+        searchRow.setVisibility(show ? View.GONE : View.VISIBLE);
+        filterRow.setVisibility(show ? View.GONE : View.VISIBLE);
+        if (!show) restoring = library.place;
+        rebuild(false);
+        updateFooter();
+        updateWorkspaceBack();
+        if (!show) startCatalogue();
+    }
+
+    private void rememberPlace() {
+        if (!categoryReady || showingSaved || restoring != null || grid == null || state == null || !State.unlocked) return;
+        int first = grid.getFirstVisiblePosition();
+        View child = grid.getChildAt(0);
+        String anchor = child != null && first < tiles.getCount() ? tiles.getItem(first).id : "";
+        int offset = child == null ? 0 : child.getTop() - grid.getPaddingTop();
+        rememberPlace(new Place(term, order, durationFilter, category, anchor, first, offset, nextPage - 1));
+    }
+
+    private void rememberPlace(Place place) {
+        if (place.same(library.place)) return;
+        library.place = place;
+        persist(current -> current.place = place, false);
+    }
+
+    private void persist(Consumer<OfficialLibrary> update, boolean notifyFailure) {
+        State origin = state;
+        storage.execute(() -> {
+            try {
+                if (State.maintenance) return;
+                OfficialLibrary current = OfficialLibrary.read(origin.securityVault);
+                update.accept(current);
+                current.write(origin.securityVault);
+            } catch (Exception failure) {
+                if (notifyFailure) runOnUiThread(() -> {
+                    if (GalleryWorkspace.usable(this)) {
+                        Toast.makeText(this, R.string.official_library_save_error, Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+    }
+
     private void rebuild(boolean keepPosition) {
         int first = grid.getFirstVisiblePosition();
         View child = grid.getChildAt(0);
         int top = child == null ? 0 : child.getTop();
         tiles.rows.clear();
-        for (Video video : videos) {
+        if (showingSaved) {
+            tiles.rows.addAll(library.saved.values());
+            java.util.Collections.reverse(tiles.rows);
+        } else for (Video video : videos) {
             if (durationFilter == 0 || (durationFilter == 1 && video.seconds > 0 && video.seconds <= 600)
                     || (durationFilter == 2 && video.seconds > 600)) {
                 tiles.rows.add(video);
             }
         }
         tiles.notifyDataSetChanged();
-        if (keepPosition && child != null && tiles.getCount() > 0) grid.setSelectionFromTop(first, top);
+        if (restoring != null) restorePlace();
+        else if (keepPosition && child != null && tiles.getCount() > 0) GalleryUi.restoreGrid(grid, first, top);
         else grid.setSelection(0);
         scheduleImages(0);
     }
 
+    private void restorePlace() {
+        Place place = restoring;
+        if (!place.anchor.isEmpty() && more && nextPage <= place.page) {
+            grid.post(this::load);
+            return;
+        }
+        int index = -1;
+        if (!place.anchor.isEmpty()) {
+            for (int i = 0; i < tiles.getCount(); i++) {
+                if (place.anchor.equals(tiles.getItem(i).id)) {
+                    index = i;
+                    break;
+                }
+            }
+        }
+        if (tiles.getCount() == 0) {
+            restoring = null;
+            return;
+        }
+        int position = index >= 0 ? index : Math.min(place.index, tiles.getCount() - 1);
+        int top = place.offset + grid.getPaddingTop();
+        GalleryUi.restoreGrid(grid, position, top);
+        grid.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                grid.getViewTreeObserver().removeOnPreDrawListener(this);
+                grid.post(() -> settleViewport(place, position, top));
+                return true;
+            }
+        });
+    }
+
+    private void settleViewport(Place place, int position, int top) {
+        if (restoring != place || showingSaved || isDestroyed()) return;
+        View first = grid.getChildAt(0);
+        if (first == null) {
+            restoring = null;
+            return;
+        }
+        int columns = Math.max(1, grid.getNumColumns());
+        int initial = grid.getFirstVisiblePosition();
+        int initialTop = first.getTop();
+        int rowHeight = first.getHeight() + grid.getVerticalSpacing();
+        int pixels = (position / columns - initial / columns) * rowHeight + initialTop - top;
+        if (pixels != 0) grid.scrollListBy(pixels);
+        View after = grid.getChildAt(0);
+        if (pixels == 0 || after == null || (initial == grid.getFirstVisiblePosition() && initialTop == after.getTop())) {
+            restoring = null;
+        } else {
+            grid.postOnAnimation(() -> settleViewport(place, position, top));
+        }
+    }
+
     private void updateFooter() {
-        int message = request != null ? R.string.lib_loading
+        int message = showingSaved ? (tiles.getCount() == 0 ? R.string.official_saved_empty : 0)
+                : request != null ? R.string.lib_loading
                 : failed ? R.string.lib_search_error : tiles.getCount() == 0 ? R.string.official_empty : 0;
         status.setVisibility(message == 0 ? View.GONE : View.VISIBLE);
         if (message != 0) status.setText(message);
-        loadMore.setVisibility(more && request == null ? View.VISIBLE : View.GONE);
+        loadMore.setVisibility(!showingSaved && more && request == null ? View.VISIBLE : View.GONE);
         loadMore.setText(failed ? R.string.lib_retry : R.string.official_more);
     }
 
     @Override protected void onResume() {
         super.onResume();
         startCatalogue();
+    }
+
+    @Override protected void onPause() {
+        rememberPlace();
+        super.onPause();
+    }
+
+    @Override boolean hasWorkspaceBack() { return showingSaved; }
+
+    @Override boolean handleWorkspaceBack() {
+        showSaved(false);
+        return true;
     }
 
     @Override void onUnlocked() {
@@ -455,19 +667,6 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         super.onDestroy();
     }
 
-    private static final class Video {
-        final String id;
-        final String title;
-        final int seconds;
-        final String topics;
-        Video(String id, String title, int seconds, String topics) {
-            this.id = id;
-            this.title = title;
-            this.seconds = seconds;
-            this.topics = topics == null ? "" : topics;
-        }
-    }
-
     private final class Tiles extends BaseAdapter {
         final List<Video> rows = new ArrayList<>();
         @Override public int getCount() { return rows.size(); }
@@ -488,7 +687,10 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                 tile.addView(title, new LinearLayout.LayoutParams(-1, dp(42)));
             }
             Video video = getItem(position);
-            ((TextView) tile.getChildAt(1)).setText(video.title);
+            TextView title = (TextView) tile.getChildAt(1);
+            int resume = library.resume(video.id, video.seconds * 1000) / 1000;
+            title.setText(resume > 0 ? getString(R.string.official_resume_at, video.title, resume / 60, resume % 60)
+                    : video.title);
             ImageView image = (ImageView) tile.getChildAt(0);
             image.setTag(video.id);
             Bitmap thumbnail = thumbnails.get(video.id);

@@ -15,6 +15,13 @@
     <string name="official_feed_clear">Clear preferences</string>
     <string name="official_feed_confirm">Clear your learned feed preferences?</string>
     <string name="official_feed_save_error">Could not save your feed preferences.</string>
+    <string name="official_library_save_error">Could not update your saved videos.</string>
+    <string name="official_saved_empty">Touch and hold a video and choose Watch later to save it here.</string>
+    <string name="official_saved_limit">Your Watch later list is full. Remove a video before adding another.</string>
+    <string name="official_saved_confirmation">Added to Watch later</string>
+    <string name="official_saved_removed">Removed from Watch later</string>
+    <string name="official_restart">Play from the beginning</string>
+    <string name="official_resume_at">%1$s\nContinue at %2$d:%3$02d</string>
     <string-array name="official_categories">
         <item>All</item><item>Straight</item><item>Gay</item><item>Trans</item>
     </string-array>

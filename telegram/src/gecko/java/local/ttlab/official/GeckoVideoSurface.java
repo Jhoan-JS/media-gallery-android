@@ -13,6 +13,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Map;
 import org.json.JSONObject;
 import org.mozilla.geckoview.AllowOrDeny;
 import org.mozilla.geckoview.GeckoResult;
@@ -33,10 +34,11 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
     private GeckoSession session;
     private GeckoView view;
     private String resolution;
+    private int observedDuration;
     private boolean diagnostics;
     private boolean ready;
 
-    @Override public void start(Activity activity, String page, Events events) {
+    @Override public void start(Activity activity, String page, int expectedDurationMs, int resumeMs, Events events) {
         boolean debug = (activity.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         diagnostics = debug;
         if (runtime == null) {
@@ -104,6 +106,7 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
         view.setSession(playing);
 
         WebExtensionController controller = runtime.getWebExtensionController();
+        String playback = new JSONObject(Map.of("expectedDurationMs", expectedDurationMs, "resumeMs", resumeMs)).toString();
         controller.list().then(extensions -> {
             for (WebExtension extension : extensions) {
                 if (BLOCKER.equals(extension.id) && extension.metaData.enabled) {
@@ -119,6 +122,7 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
         }).then(extension -> controller.ensureBuiltIn("resource://android/assets/player-resolution/", OBSERVER))
                 .then(observer -> controller.setAllowedInPrivateBrowsing(observer, true)).accept(observer -> {
             if (session != playing) return;
+            if (diagnostics) Log.d("GalleryGeckoPlayer", "observer=" + observer.metaData.version);
             playing.getWebExtensionController().setMessageDelegate(observer, new WebExtension.MessageDelegate() {
                 @Override public GeckoResult<Object> onMessage(String channel, Object value,
                         WebExtension.MessageSender sender) {
@@ -134,7 +138,18 @@ public final class GeckoVideoSurface implements OfficialVideoSurface {
                         view.setAlpha(1f);
                         if (diagnostics) Log.d("GalleryGeckoPlayer", "player focused");
                     }
-                    return GeckoResult.fromValue(null);
+                    int position = message.optInt("positionMs", -1);
+                    int duration = message.optInt("durationMs", 0);
+                    if (diagnostics && duration != observedDuration) {
+                        observedDuration = duration;
+                        Log.d("GalleryGeckoPlayer", "observedDuration=" + duration + " expected=" + expectedDurationMs);
+                    }
+                    if (ready && expectedDurationMs > 0 && Math.abs((long) duration - expectedDurationMs) <= 2000
+                            && position >= 5000 && position <= duration) {
+                        if (diagnostics) Log.d("GalleryGeckoPlayer", "checkpoint=" + position + "ms");
+                        events.progress(position, duration);
+                    }
+                    return GeckoResult.fromValue(playback);
                 }
             }, "resolution");
             playing.loadUri(page);
