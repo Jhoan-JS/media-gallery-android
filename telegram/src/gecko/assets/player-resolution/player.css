@@ -1,0 +1,25 @@
+html.gallery-video-focused {
+    overflow: hidden !important;
+    background: black !important;
+}
+
+/* Limit this to page chrome and leave the site's dialogs in the document. */
+html.gallery-video-focused :is(
+    #mobileHeader,
+    #headerWrapper,
+    body > .bottomNav,
+    #videoShow .abovePlayerButtonsWrapper,
+    #videoShow .scrollableTitleWrapper,
+    #videoShow .tabWrapper,
+    #videoShow .mostPopularComment,
+    #videoShow .relatedAddition,
+    #videoShow .recommendedAddition,
+    #videoShow .js-commentReplacement,
+    .js-relatedVideos,
+    .js-recommendedVideos,
+    #under-player-comments,
+    #under-player-playlists,
+    footer.js-mainFooter
+):not(:has(dialog, [aria-modal="true"], #ageDisclaimerOverlay, #modalWrapMTubes)) {
+    display: none !important;
+}

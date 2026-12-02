@@ -1,0 +1,29 @@
+plugins { id 'com.android.application' version '9.3.3' }
+
+android {
+    namespace 'local.ttlab.official.geckopayload'
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
+    defaultConfig {
+        applicationId 'local.ttlab.official.geckopayload'
+        minSdk 31
+        targetSdk 36
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    sourceSets.main {
+        java.srcDirs = ['java']
+        assets.srcDirs = ['assets', providers.gradleProperty('signedBlockerAssets').get()]
+        manifest.srcFile 'AndroidManifest.xml'
+    }
+    androidResources.additionalParameters.addAll(['--package-id', '0x80'])
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}
+
+dependencies {
+    compileOnly files(providers.gradleProperty('playerInterfaceJar').get())
+    implementation 'org.mozilla.geckoview:geckoview-arm64-v8a:161.0.20261118180411'
+}

@@ -6,6 +6,13 @@
     <permission android:name="local.ttlab.permission.TELEGRAM_WEB" android:protectionLevel="signature" />
     <queries><package android:name="${galleryPackage}" /></queries>
     <application android:label="${connectorLabel}" android:theme="@style/ConnectorTheme" android:allowBackup="false" android:fullBackupContent="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
+        <provider android:name="local.ttlab.official.OfficialCatalogueProvider"
+            android:authorities="${applicationId}.official.catalogue" android:exported="true"
+            android:permission="local.ttlab.permission.TELEGRAM_WEB" android:process=":officialVideo"
+            android:grantUriPermissions="false"/>
+        <activity android:name="local.ttlab.official.OfficialPlayerActivity" android:exported="true"
+            android:permission="local.ttlab.permission.TELEGRAM_WEB" android:process=":officialVideo"
+            android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>

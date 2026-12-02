@@ -1,0 +1,29 @@
+<resources>
+    <string name="official_source_detail">Video catalog · Official player</string>
+    <string name="official_search_hint">Search videos</string>
+    <string name="official_search">Search</string>
+    <string name="official_more">Load more videos</string>
+    <string name="official_empty">No videos match these filters.</string>
+    <string name="official_connector_required">Install the matching Sources Connector to use this library.</string>
+    <string name="official_category">Category · %1$s</string>
+    <string name="official_categories_title">Video category</string>
+    <string name="official_category_save_error">Could not save this category.</string>
+    <string name="official_for_you">For you</string>
+    <string name="official_for_you_description">Rank the home feed using topics from searches and videos you open. Your preferences stay encrypted on this device.</string>
+    <string name="official_feed_on">Turn on</string>
+    <string name="official_feed_off">Turn off</string>
+    <string name="official_feed_clear">Clear preferences</string>
+    <string name="official_feed_confirm">Clear your learned feed preferences?</string>
+    <string name="official_feed_save_error">Could not save your feed preferences.</string>
+    <string-array name="official_categories">
+        <item>All</item><item>Straight</item><item>Gay</item><item>Trans</item>
+    </string-array>
+    <string-array name="official_filter_options">
+        <item>Sort by relevance</item>
+        <item>Newest first</item>
+        <item>Any duration</item>
+        <item>Up to 10 minutes</item>
+        <item>Over 10 minutes</item>
+        <item>@string/official_for_you</item>
+    </string-array>
+</resources>

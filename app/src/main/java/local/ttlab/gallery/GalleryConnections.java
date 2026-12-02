@@ -23,6 +23,7 @@ final class GalleryConnections {
                 if (origin.key.equals(key)) continue;
                 GalleryWorkspace.link(activity, rows, UiSource.label(activity, key), sourceDetail(activity, key), () -> select.accept(key));
             }
+            OfficialCatalogueActivity.sourceLink(activity, rows, () -> {});
             if (!local) origin.database.execute(() -> {
                 String result;
                 try {

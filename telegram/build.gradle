@@ -34,12 +34,13 @@ android {
             main.aidl.srcDir rootProject.file('isolated/aidl')
             main.manifest.srcFile 'src/isolated/AndroidManifest.xml'
         }
+        main.java.srcDir 'src/official/java'
         if (!isolatedWorker) {
             debug.java.srcDir new File(webSources, 'debug/java')
             if (project.hasProperty('webFixture')) debug.assets.srcDir fixtureAssets
             release.java.srcDir new File(webSources, 'release/java')
+            test.java.srcDir new File(webSources, 'test/java')
         }
-        test.java.srcDir new File(webSources, 'test/java')
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_11; targetCompatibility JavaVersion.VERSION_11 }
 }

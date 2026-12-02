@@ -6,6 +6,13 @@
     <queries><package android:name="${galleryPackage}"/></queries>
     <application android:allowBackup="false" android:usesCleartextTraffic="false"
         android:appComponentFactory="local.ttlab.isolated.IsolatedApplicationFactory">
+        <provider android:name="local.ttlab.official.OfficialCatalogueProvider"
+            android:authorities="${applicationId}.official.catalogue" android:exported="true"
+            android:permission="local.ttlab.permission.SOURCE_SOCKETS" android:process=":officialVideo"
+            android:grantUriPermissions="false"/>
+        <activity android:name="local.ttlab.official.OfficialPlayerActivity" android:exported="true"
+            android:permission="local.ttlab.permission.SOURCE_SOCKETS" android:process=":officialVideo"
+            android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
         <service android:name="local.ttlab.isolated.SourceWorkerService" android:exported="true"
             android:externalService="true" android:isolatedProcess="true"/>
         <service android:name="local.ttlab.isolated.SocketBrokerService" android:exported="true"

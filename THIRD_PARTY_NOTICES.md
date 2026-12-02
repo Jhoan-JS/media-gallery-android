@@ -10,6 +10,8 @@ The supplied third-party license texts and copyright notices are retained unchan
 | AndroidX SQLite | 2.2.0 | Apache-2.0; Maven metadata |
 | AndroidX Media3 | 1.11.1 | Apache-2.0; included in app/src/main/assets/licenses/media3.txt |
 | ONNX Runtime Android | 1.28.0 | MIT; LICENSE-RUNTIME.txt included with model assets |
+| GeckoView for the embedded player | 161.0.20261118180411 | [MPL-2.0](https://www.mozilla.org/MPL/2.0/) |
+| uBlock Origin for the embedded player | 1.77.4 | [GPL-3.0](https://github.com/gorhill/uBlock/blob/master/LICENSE.txt); the signed extension is obtained separately for the build |
 | gotd/td and Go modules | go.mod and go.sum | Complete notices in telegram/engine/THIRD_PARTY_NOTICES.txt |
 | Kotlin standard library and JetBrains annotations | 2.2.10 / 13.0 | Apache-2.0; resolved Maven metadata in the runtime inventory |
 | Guava and its support artifacts | 33.3.1-android / 1.0.2 | Apache-2.0; resolved Maven metadata in the runtime inventory |

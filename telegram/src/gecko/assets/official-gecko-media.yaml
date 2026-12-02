@@ -1,0 +1,12 @@
+# Use Android's NDK codecs through Gecko's decoder process when the renderer is isolated.
+# https://bugzilla.mozilla.org/show_bug.cgi?id=1988531
+prefs:
+  media.android-media-codec.enabled: false
+  media.android-media-codec.preferred: false
+  media.ffvpx-hw.enabled: true
+  media.rdd-process.enabled: true
+  media.rdd-ffvpx.enabled: true
+  media.rdd-opus.enabled: true
+  media.rdd-vorbis.enabled: true
+  media.rdd-vpx.enabled: true
+  media.rdd-wav.enabled: true

@@ -1,0 +1,29 @@
+<resources>
+    <string name="official_source_detail">Catálogo de videos · Reproductor oficial</string>
+    <string name="official_search_hint">Buscar videos</string>
+    <string name="official_search">Buscar</string>
+    <string name="official_more">Cargar más videos</string>
+    <string name="official_empty">No hay videos que coincidan con los filtros.</string>
+    <string name="official_connector_required">Instala el Conector de fuentes correspondiente para usar esta biblioteca.</string>
+    <string name="official_category">Categoría · %1$s</string>
+    <string name="official_categories_title">Categoría de videos</string>
+    <string name="official_category_save_error">No se pudo guardar esta categoría.</string>
+    <string-array name="official_categories">
+        <item>Todas</item><item>Hetero</item><item>Gay</item><item>Trans</item>
+    </string-array>
+    <string-array name="official_filter_options">
+        <item>Ordenar por relevancia</item>
+        <item>Más recientes primero</item>
+        <item>Cualquier duración</item>
+        <item>Hasta 10 minutos</item>
+        <item>Más de 10 minutos</item>
+        <item>@string/official_for_you</item>
+    </string-array>
+    <string name="official_for_you">Para ti</string>
+    <string name="official_for_you_description">Ordena el inicio con temas de tus búsquedas y los videos que abres. Tus preferencias quedan cifradas en este dispositivo.</string>
+    <string name="official_feed_on">Activar</string>
+    <string name="official_feed_off">Desactivar</string>
+    <string name="official_feed_clear">Borrar preferencias</string>
+    <string name="official_feed_confirm">¿Borrar las preferencias aprendidas del feed?</string>
+    <string name="official_feed_save_error">No se pudieron guardar las preferencias del feed.</string>
+</resources>

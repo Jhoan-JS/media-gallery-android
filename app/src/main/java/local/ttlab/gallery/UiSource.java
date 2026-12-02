@@ -61,6 +61,7 @@ final class UiSource {
                 select(activity, key, GalleryWorkspace.LIBRARY, changed);
             });
         }
+        OfficialCatalogueActivity.sourceLink(activity, panel, dialog::dismiss);
         Button close = GalleryUi.button(activity, activity.getString(R.string.lib_close), false);
         close.setOnClickListener(view -> dialog.dismiss());
         panel.addView(close, new LinearLayout.LayoutParams(-1, activity.dp(48)));
