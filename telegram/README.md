@@ -1,9 +1,9 @@
 # Connect Telegram
 
-In the [current release][release], install Gallery 2.34 and Sources
-Connector 3.3 in the same Android user. You'll need an ARM64 device
-running Android 12L or later. Use the two APKs from the same release so
-their signatures match.
+Download the **MediaGallery** and **ConectorFuentes** APKs from the **Assets**
+section of the same [GitHub release][release] so their signatures match.
+Install both in the same Android user on an ARM64 device running Android 12L
+or later.
 
 1. Unlock Gallery and go to **Sources → Telegram → Set up connection → Open connector**.
 2. Enter your own **API ID** and **API hash** from [my.telegram.org](https://my.telegram.org).
@@ -42,4 +42,4 @@ Go dependencies are pinned in [go.mod](engine/go.mod) and
 [go.sum](engine/go.sum). Their terms are in the
 [Go notices](engine/THIRD_PARTY_NOTICES.txt).
 
-[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/tag/gallery-v2.34-sources-v3.3
+[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/latest

@@ -10,12 +10,11 @@ ones you want to keep offline, then find them again by chat, album, or tag.
 
 ## Get started
 
-The [current GitHub release][release] has Gallery **2.34** and Sources Connector
-**3.3** for **ARM64 phones and tablets on Android 12L or later**. Gallery
+Gallery runs on **ARM64 phones and tablets on Android 12L or later**. It
 follows your device language in English or Spanish. The steps below use the
 English labels. On a Spanish device, the Sources tab is labeled **Fuentes**.
 
-1. Download [Gallery](https://github.com/Jhoan-JS/media-gallery-android/releases/download/gallery-v2.34-sources-v3.3/MediaGallery-2.34-arm64-v8a.apk). For online sources, also download and install [Conector de fuentes](https://github.com/Jhoan-JS/media-gallery-android/releases/download/gallery-v2.34-sources-v3.3/ConectorFuentes-3.3-arm64-v8a.apk) first. You can check both files against [SHA256SUMS.txt](https://github.com/Jhoan-JS/media-gallery-android/releases/download/gallery-v2.34-sources-v3.3/SHA256SUMS.txt).
+1. Open the [latest GitHub release][release] and download the **MediaGallery** APK under **Assets**. For online sources, also download and install the **ConectorFuentes** APK from the same release first. Both APKs can be checked against `SHA256SUMS.txt` in the release assets.
 2. Install the gallery in the same Android user as the connector. Open the gallery and set a PIN.
 3. For files on your phone, choose **On this device → Import files**. For an online library, open **Sources** and choose **Set up connection** under the source you want.
 
@@ -63,4 +62,4 @@ the separately distributed connector. See [license scope](LICENSE_STATUS.md)
 and the [third-party notices](THIRD_PARTY_NOTICES.md). This project is
 independent of Tato and Telegram.
 
-[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/tag/gallery-v2.34-sources-v3.3
+[release]: https://github.com/Jhoan-JS/media-gallery-android/releases/latest
