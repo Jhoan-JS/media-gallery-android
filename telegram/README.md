@@ -1,7 +1,8 @@
 # Connect Telegram
 
-Download the **MediaGallery** and **ConectorFuentes** APKs from the **Assets**
-section of the same [GitHub release][release] so their signatures match.
+Download **Gallery Lite** or **Gallery Full** from the [latest Gallery release][release].
+Follow that release's notes to download the compatible **Sources Connector**.
+The connector may be linked from an earlier release rather than listed under **Assets**.
 Install both in the same Android user on an ARM64 device running Android 12L
 or later.
 
