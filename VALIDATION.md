@@ -4,6 +4,18 @@ The checks here apply to the listed versions. Emulator tests use synthetic
 media and test accounts or no account, depending on the check. Live service
 behavior and performance on a phone need their own checks.
 
+## Gallery 2.42 Lite and Full
+
+Both production APKs passed the Gallery unit tests and release lint.
+Both carry the same package, version code, and signing certificate. The Lite
+APK omits the visual model files and native ONNX libraries. Full carries the
+same model payload as 2.41. Neither APK requests Android Internet permission.
+
+In an offline ARM64-capable emulator, updating from 2.41 to Lite and switching
+between Lite and Full in both directions kept the existing PIN and a playable
+imported MP4. Both editions reached the provider in the same installed Sources
+Connector 3.11. This check used the local IPC and a synthetic video.
+
 ## Gallery 2.34 localization
 
 The Gallery release build and Lint passed. The Gallery, Telegram, and Web

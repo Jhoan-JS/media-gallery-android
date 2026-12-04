@@ -1,0 +1,45 @@
+name: Bug report
+description: Report an installation, source, playback, or library problem.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security issues, use the private reporting link. Keep account details,
+        keys, private links, backups, and personal media out of public issues.
+  - type: input
+    id: versions
+    attributes:
+      label: App versions
+      placeholder: Gallery 2.42 Lite, Sources Connector 3.11
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Android version and device
+      placeholder: Android 15, Pixel 7
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Source
+      options:
+        - Local files
+        - Telegram
+        - Tato
+        - Gelbooru
+        - Rule34.xxx
+        - Pornhub
+        - Erome
+        - None or multiple sources
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: What happened?
+      description: Include the steps, what you expected, and the visible error if there was one. A synthetic file is enough to demonstrate a playback issue.
+    validations:
+      required: true
