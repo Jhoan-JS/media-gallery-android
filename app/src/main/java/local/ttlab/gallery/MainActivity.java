@@ -157,7 +157,7 @@ public final class MainActivity extends SecureActivity {
                 if (UiSource.isLocal(this)) startActivity(sourceIntent(LocalImportActivity.class));
                 return;
             case "visual":
-                if (!UiSource.isLocal(this)) startActivity(sourceIntent(VisualActivity.class));
+                if (!BuildConfig.LITE_EDITION && !UiSource.isLocal(this)) startActivity(sourceIntent(VisualActivity.class));
                 return;
             default:
                 restoreLibraryFilter();
@@ -365,8 +365,10 @@ public final class MainActivity extends SecureActivity {
                 if (channelId == 0) { navigate("channels"); loadChannels(); }
                 else showSyncDetail(channelId);
             });
-            labels.add(getString(R.string.lib_visual_analysis));
-            actions.add(() -> navigate("visual"));
+            if (!BuildConfig.LITE_EDITION) {
+                labels.add(getString(R.string.lib_visual_analysis));
+                actions.add(() -> navigate("visual"));
+            }
         }
         if (!channelsMode) {
             if (advanced.collection > 0 || advanced.recent || advanced.archive == 1 || advanced.albumId > 0 || advanced.tagId > 0) {
@@ -844,7 +846,18 @@ public final class MainActivity extends SecureActivity {
     private void open(Item item){rememberViewport();if(adapter!=null)adapter.suspend();MediaFilter visible=adapter==null?currentFilter():adapter.snapshot();startActivityForResult(sourceIntent(visible.stacked&&item.stackCount>1?StackActivity.class:ViewerActivity.class).putExtra("channel",item.channel).putExtra("id",item.id).putExtra("revision",item.revision).putExtra("viewer-filter",visible.bundle()),74);}
     private boolean personalCurrent(State origin,long expected,int context){return state==origin&&context==personalContext&&state.unlocked&&!isFinishing()&&!isDestroyed()&&biometricCurrent(expected);}
     private void actions(Item item){
-        final State origin=state;final long expected=unlockEpoch();final int context=personalContext;origin.database.execute(()->{boolean saved=origin.library.offline(item);Library.Flags marks=origin.library.flags(item);runOnUiThread(()->{if(!personalCurrent(origin,expected,context))return;new SecureDialogs.Builder(this).setTitle(item.label(this)).setItems(new String[]{getString(R.string.lib_open),saved?getString(R.string.lib_remove_download):getString(R.string.lib_save_offline),UiSource.isTato(this)?getString(R.string.lib_find_similar):getString(R.string.lib_visual_info),getString(R.string.lib_enable_duplicate_filter),marks.favorite?getString(R.string.lib_remove_favorites):getString(R.string.lib_add_favorites),marks.later?getString(R.string.lib_remove_watch_later):getString(R.string.lib_watch_later),getString(R.string.lib_albums),getString(R.string.lib_tags)},(dialog,choice)->{
+        final State origin=state;final long expected=unlockEpoch();final int context=personalContext;origin.database.execute(()->{boolean saved=origin.library.offline(item);Library.Flags marks=origin.library.flags(item);runOnUiThread(()->{if(!personalCurrent(origin,expected,context))return;
+            List<String> labels = new ArrayList<>(java.util.Arrays.asList(
+                    getString(R.string.lib_open),
+                    getString(saved ? R.string.lib_remove_download : R.string.lib_save_offline),
+                    getString(UiSource.isTato(this) ? R.string.lib_find_similar : R.string.lib_visual_info),
+                    getString(R.string.lib_enable_duplicate_filter),
+                    getString(marks.favorite ? R.string.lib_remove_favorites : R.string.lib_add_favorites),
+                    getString(marks.later ? R.string.lib_remove_watch_later : R.string.lib_watch_later),
+                    getString(R.string.lib_albums), getString(R.string.lib_tags)));
+            if (BuildConfig.LITE_EDITION) labels.remove(2);
+            new SecureDialogs.Builder(this).setTitle(item.label(this)).setItems(labels.toArray(new String[0]),(dialog,index)->{
+            int choice = BuildConfig.LITE_EDITION && index >= 2 ? index + 1 : index;
             if(choice==6||choice==7){PersonalUi.memberships(this,origin,Collections.singletonList(item),choice==6?0:1,this::refresh);}else if(choice==4||choice==5){origin.database.execute(()->{try{PersonalLibrary.Change change=origin.library.personal.change(Collections.singletonList(item),choice==4?(marks.favorite?"unfavorite":"favorite"):(marks.later?"unlater":"later"));runOnUiThread(()->{if(personalCurrent(origin,expected,context)){undo.show(origin,change,getString(R.string.lib_mark_saved),expanded?16:72,this::refresh);refresh();}});}catch(Exception failed){runOnUiThread(()->Toast.makeText(this,getString(R.string.lib_save_mark_error),Toast.LENGTH_SHORT).show());}});}else if(choice==0)open(item);else if(choice==2)startActivity(sourceIntent(VisualActivity.class).putExtra("channel",item.channel).putExtra("id",item.id));else if(choice==3){duplicates=true;savePreferences();updateFilterLabel();refresh();}else if(saved){new SecureDialogs.Builder(this).setTitle(getString(R.string.lib_remove_download_question)).setMessage(getString(R.string.lib_remove_download_info)).setNegativeButton(getString(R.string.lib_keep),null).setPositiveButton(getString(R.string.lib_remove),(d,w)->origin.database.execute(()->{try{origin.media.removeDownload(item);origin.library.offline(item,false);runOnUiThread(this::refresh);}catch(Exception error){runOnUiThread(()->Toast.makeText(this,getString(R.string.lib_remove_download_error),Toast.LENGTH_SHORT).show());}})).show();}else DownloadService.start(this,origin.key,item);
         }).show();});});
     }

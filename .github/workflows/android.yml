@@ -1,0 +1,51 @@
+name: Android
+
+on:
+  push:
+    branches: [main, gallery/web-source]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gallery:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: '9.1.0'
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - name: Install the Android SDK packages
+        run: |
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-36' 'build-tools;36.0.0'
+          exit $LASTEXITCODE
+      - name: Build and test Gallery Lite
+        run: ./build.ps1 -GalleryOnly
+      - name: Test the embedded viewer script
+        run: |
+          $tests = (Get-ChildItem telegram/src/gecko/test -Filter '*.test.cjs').FullName
+          node --test @tests
+          exit $LASTEXITCODE
+      - name: Check the APK and the public source tree
+        run: |
+          $apk = 'app/build/outputs/apk/debug/app-debug.apk'
+          $aapt = "$env:ANDROID_HOME/build-tools/36.0.0/aapt2.exe"
+          $permissions = & $aapt dump permissions $apk
+          if ($LASTEXITCODE -or ($permissions -match 'android\.permission\.INTERNET')) {
+            throw 'Gallery has an unexpected manifest'
+          }
+          python tools/check_publication.py
+          exit $LASTEXITCODE

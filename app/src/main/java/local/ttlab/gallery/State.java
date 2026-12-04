@@ -30,7 +30,7 @@ final class State {
             @Override synchronized int rangeSize(){return CHUNK;}
         };
         else source="tato".equals(key)?new Source(c,vault,library):new TelegramSource(c,vault,library);
-        visual="tato".equals(key)?new VisualIndex(c,library,vault):null;
+        visual=!BuildConfig.LITE_EDITION&&"tato".equals(key)?new VisualIndex(c,library,vault):null;
         media=new MediaCache(c,vault,source,library,liveId!=null);media.visual=visual;
         if(SourceId.local(key)){LocalFiles.prepare(this);database.execute(()->{try{LocalFiles.cleanup(this);}catch(Exception pending){/* Keep the journal to retry on the next import. */}});}
     }

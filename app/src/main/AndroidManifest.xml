@@ -32,7 +32,7 @@
         <activity android:name=".ViewerActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity android:name=".CombinedSearchActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity android:name=".LocalImportActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
-        <activity android:name=".VisualActivity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
+        <activity android:name=".VisualActivity" android:enabled="${galleryVisualEnabled}" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity android:name=".StorageActivity" android:exported="false"/>
         <activity android:name=".DownloadsActivity" android:exported="false"/>
         <activity android:name=".StackActivity" android:exported="false"/>

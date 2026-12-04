@@ -1,5 +1,6 @@
 <resources>
     <string name="gallery_app_name">Tato Galería</string>
+    <string name="gallery_app_lite_name">Tato Galería Lite</string>
     <string name="gallery_lab_name">Tato Lab · Verificación</string>
     <string name="untitled_video">Video sin nombre</string>
     <string name="untitled_image">Imagen sin nombre</string>

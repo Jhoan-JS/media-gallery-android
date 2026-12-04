@@ -1,5 +1,23 @@
 # Build from source
 
+## Quick build
+
+On Windows, install JDK 21, Gradle 9.1.0, Android SDK 36 and Build Tools 36.0.0.
+Set `JAVA_HOME` and `ANDROID_HOME` and put Gradle on your PATH. From the
+repository root, run:
+
+~~~powershell
+./build.ps1 -GalleryOnly
+~~~
+
+This creates a disposable debug signer, runs the Gallery tests, and writes the
+ARM64 Lite APK to `app/build/outputs/apk/debug/app-debug.apk`. You can import
+local files without any service accounts or connector. Use a separate emulator
+or Android user for testing.
+
+The [Android workflow](https://github.com/Jhoan-JS/media-gallery-android/actions/workflows/android.yml)
+runs this build, the viewer script tests, and the public source check.
+
 ## Tools
 
 The scripts run in Windows PowerShell. Install these tools and set
@@ -42,8 +60,8 @@ gradle :app:assembleDebug :telegram:assembleDebug -PuiQaAbi=x86_64
 ~~~
 
 These builds require Android 12 or later (API 31). Use ARM64 or x86_64.
-The published Gallery 2.34 and Sources Connector 3.3 pair requires Android
-12L or later on ARM64.
+The published Gallery requires Android 12 or later on ARM64. The Sources
+Connector needs Android 12L or later.
 
 | Component | APK output directory |
 | --- | --- |
@@ -70,6 +88,23 @@ The script downloads the pinned weights, verifies the hashes, and generates
 topic vectors. The models are built into the APK and run on the phone.
 Browsing, playback, and organization also work in a build without these
 models. Visual search currently applies to the Tato library.
+
+## Full and Lite editions
+
+Full includes local visual analysis when you prepare the models above. Build the
+ARM64 Gallery with `gradle :app:assembleRelease -PisolatedClient`. Use a
+separate build output when preparing both editions.
+
+~~~powershell
+gradle :app:assembleRelease -PisolatedClient -PliteEdition
+~~~
+
+Lite leaves out the visual models and their native inference runtime. It still
+imports and plays local media and can connect to the same Sources Connector.
+Both editions use the same Android package. When signed with the same
+certificate, you can switch editions by installing one over the other at the
+same version or a newer one. Keep the existing installation to retain its
+library and source authorization.
 
 ## Isolated sources
 

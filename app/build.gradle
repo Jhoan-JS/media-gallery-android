@@ -1,6 +1,7 @@
 plugins { id 'com.android.application' }
 apply from: rootProject.file('signing.gradle')
 def isolatedClient = project.hasProperty('isolatedClient')
+def liteEdition = project.hasProperty('liteEdition')
 def galleryId = (project.findProperty('qaApplicationId') ?: 'local.ttlab.gallery').toString()
 def isolatedHost = (project.findProperty('qaIsolatedHost') ?: 'org.im.ttalk.lab').toString()
 def tgId = isolatedClient ? galleryId : (project.findProperty('qaTelegramApplicationId') ?: 'local.ttlab.telegram').toString()
@@ -10,18 +11,23 @@ android {
     compileSdk 36
     defaultConfig {
         applicationId galleryId
-        manifestPlaceholders = [galleryLabel: project.hasProperty('qaApplicationId') ? '@string/gallery_lab_name' : '@string/gallery_app_name']
+        manifestPlaceholders = [
+                galleryLabel: project.hasProperty('qaApplicationId') ? '@string/gallery_lab_name'
+                        : liteEdition ? '@string/gallery_app_lite_name' : '@string/gallery_app_name',
+                galleryVisualEnabled: (!liteEdition).toString()
+        ]
         manifestPlaceholders.fixtureAuthority = (project.findProperty('qaApplicationId') ?: 'local.ttlab.gallery').toString()+'.fixture.telegram'
         manifestPlaceholders.telegramPackage = tgId
         manifestPlaceholders.telegramAuthority = tgAuthority
         manifestPlaceholders.isolatedHost = isolatedHost
         minSdk 31
         targetSdk 36
-        versionCode isolatedClient ? 43 : 30
-        versionName isolatedClient ? '2.41' : '2.28'
+        versionCode isolatedClient ? 44 : 30
+        versionName isolatedClient ? '2.42' : '2.28'
         buildConfigField 'String','TELEGRAM_PACKAGE','"'+tgId+'"'
         buildConfigField 'String','TELEGRAM_AUTHORITY','"'+tgAuthority+'"'
         buildConfigField 'boolean','ISOLATED_CLIENT',isolatedClient.toString()
+        buildConfigField 'boolean','LITE_EDITION',liteEdition.toString()
         buildConfigField 'String','ISOLATED_HOST','"'+isolatedHost+'"'
         ndk { abiFilters (project.findProperty('uiQaAbi') ?: 'arm64-v8a').toString() }
         testInstrumentationRunner 'local.ttlab.gallery.GalleryChecks'
@@ -40,7 +46,13 @@ android {
         }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_11; targetCompatibility JavaVersion.VERSION_11 }
-    androidResources { noCompress += ['tflite','onnx','f32'] }
+    androidResources {
+        noCompress += ['tflite','onnx','f32']
+        if (liteEdition) ignoreAssetsPatterns.addAll(['vision.onnx', 'text.onnx', 'projection.f32', 'topics.bin', 'wordpiece.txt'])
+    }
+    if (liteEdition) {
+        packaging.jniLibs.excludes.addAll(['**/libonnxruntime.so', '**/libonnxruntime4j_jni.so'])
+    }
 }
 dependencies {
     if (isolatedClient) implementation project(':connector-ui')
