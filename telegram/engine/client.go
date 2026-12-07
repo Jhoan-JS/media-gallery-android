@@ -20,27 +20,29 @@ import (
 
 // Client owns one session. Close cancels outstanding RPCs and discards RAM state.
 type Client struct {
-	mu          sync.Mutex
-	start       sync.Once
-	close       sync.Once
-	ctx         context.Context
-	cancel      context.CancelFunc
-	ready       chan struct{}
-	done        chan struct{}
-	native      *telegram.Client
-	api         *tg.Client
-	storage     *sessionStore
-	userID      int64
-	identity    int64
-	displayName string
-	username    string
-	selfHash    int64
-	state       string
-	phone       string
-	codeHash    string
-	pools       map[int]telegram.CloseInvoker
-	sponsored   map[string][]byte
-	verified    map[string]verifiedMedia
+	mu                   sync.Mutex
+	start                sync.Once
+	close                sync.Once
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	ready                chan struct{}
+	done                 chan struct{}
+	native               *telegram.Client
+	api                  *tg.Client
+	storage              *sessionStore
+	userID               int64
+	identity             int64
+	displayName          string
+	username             string
+	selfHash             int64
+	state                string
+	phone                string
+	codeHash             string
+	pools                map[int]telegram.CloseInvoker
+	sponsored            map[string][]byte
+	verified             map[string]verifiedMedia
+	restrictionPlatforms map[string]bool
+	restrictionRefresh   time.Time
 }
 type verifiedMedia struct {
 	Locator locator
@@ -145,6 +147,8 @@ func (c *Client) statusJSON() any {
 }
 func (c *Client) failure(e error) error {
 	if auth.IsUnauthorized(e) {
+		c.restrictionPlatforms = nil
+		c.restrictionRefresh = time.Time{}
 		c.userID = 0
 		c.state = "phone"
 		c.phone = ""
@@ -409,16 +413,24 @@ func samePeer(p peer, v tg.PeerClass) bool {
 	}
 	return false
 }
-func protected(p peer, chats []tg.ChatClass) bool {
+func (c *Client) protected(ctx context.Context, p peer, chats []tg.ChatClass) bool {
 	for _, v := range chats {
 		switch q := v.(type) {
 		case *tg.Channel:
 			if p.Kind == "channel" && p.ID == strconv.FormatInt(q.ID, 10) {
-				return q.Noforwards || q.Restricted
+				return c.channelUnavailable(ctx, q)
 			}
 		case *tg.Chat:
 			if p.Kind == "group" && p.ID == strconv.FormatInt(q.ID, 10) {
 				return q.Noforwards
+			}
+		case *tg.ChannelForbidden:
+			if p.Kind == "channel" && p.ID == strconv.FormatInt(q.ID, 10) {
+				return true
+			}
+		case *tg.ChatForbidden:
+			if p.Kind == "group" && p.ID == strconv.FormatInt(q.ID, 10) {
+				return true
 			}
 		}
 	}

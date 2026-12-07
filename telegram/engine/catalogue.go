@@ -91,7 +91,7 @@ func (c *Client) chats(ctx context.Context, r request) (any, error) {
 			if a.Min {
 				p.Hash = ""
 			}
-			rows["channel:"+p.ID] = chatRow{Peer: p, Title: a.Title, Supergroup: a.Megagroup, Unavailable: a.Noforwards || a.Restricted}
+			rows["channel:"+p.ID] = chatRow{Peer: p, Title: a.Title, Supergroup: a.Megagroup, Unavailable: c.channelUnavailable(ctx, a)}
 			eligible["channel:"+p.ID] = !a.Left && !a.Min
 		case *tg.ChannelForbidden:
 			p := peer{Kind: "channel", ID: strconv.FormatInt(a.ID, 10), Hash: strconv.FormatInt(a.AccessHash, 10)}
@@ -177,10 +177,10 @@ func (c *Client) page(ctx context.Context, r request) (any, error) {
 	if !ok {
 		return nil, errors.New("UNSUPPORTED_RESPONSE")
 	}
-	if protected(r.Peer, m.GetChats()) {
+	if c.protected(ctx, r.Peer, m.GetChats()) {
 		return nil, errors.New("PROTECTED_CONTENT")
 	}
-	return cataloguePage(r.Peer, m.GetMessages(), r.Limit), nil
+	return c.cataloguePage(ctx, r.Peer, m.GetMessages(), r.Limit), nil
 }
 func (c *Client) locate(ctx context.Context, r request) (*item, error) {
 	var id int
@@ -212,12 +212,12 @@ func (c *Client) message(ctx context.Context, p peer, id int) (*item, error) {
 	if !ok {
 		return nil, errors.New("UNSUPPORTED_RESPONSE")
 	}
-	if protected(p, m.GetChats()) {
+	if c.protected(ctx, p, m.GetChats()) {
 		return nil, errors.New("PROTECTED_CONTENT")
 	}
 	for _, v := range m.GetMessages() {
 		if msg, ok := v.(*tg.Message); ok && msg.ID == id && samePeer(p, msg.PeerID) {
-			if it := messageItem(p, msg); it != nil {
+			if it := c.messageItem(ctx, p, msg); it != nil {
 				return it, nil
 			}
 		}

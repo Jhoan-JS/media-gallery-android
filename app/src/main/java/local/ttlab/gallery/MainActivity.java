@@ -90,7 +90,7 @@ public final class MainActivity extends SecureActivity {
         overflow.setOnClickListener(view -> showOverflow());
         tools.addView(overflow);
         page.addView(tools);
-        sponsored=new SponsoredBanner(this);page.addView(sponsored,new LinearLayout.LayoutParams(-1,-2));
+        sponsored=null;
         body=new FrameLayout(this);grid=new GalleryGridView(this);grid.setNumColumns(columns);grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);grid.setHorizontalSpacing(dp(5));grid.setVerticalSpacing(dp(5));grid.setClipToPadding(false);grid.setPadding(dp(12),0,dp(12),dp(16));grid.setSaveEnabled(false);grid.setFastScrollAlwaysVisible(false);body.addView(grid,new FrameLayout.LayoutParams(-1,-1));
         channelView=new ListView(this);channelView.setTag("chat-folders-rows");channelView.setDivider(new android.graphics.drawable.ColorDrawable(color(R.color.gallery_outline)));channelView.setDividerHeight(1);channelView.setPadding(dp(16),0,dp(16),dp(16));channelView.setClipToPadding(false);body.addView(channelView,new FrameLayout.LayoutParams(-1,-1));channelView.setVisibility(View.GONE);
         emptyPanel = new LinearLayout(this);

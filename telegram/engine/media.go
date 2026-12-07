@@ -1,6 +1,7 @@
 package tgengine
 
 import (
+	"context"
 	"fmt"
 	"github.com/gotd/td/tg"
 	"sort"
@@ -63,8 +64,11 @@ func thumbVariant(v []photoVariant) *photoVariant {
 	}
 	return fallback
 }
-func messageItem(p peer, m *tg.Message) *item {
-	if m == nil || m.ID <= 0 || m.Noforwards || m.TTLPeriod > 0 || len(m.RestrictionReason) > 0 {
+func (c *Client) messageItem(ctx context.Context, p peer, m *tg.Message) *item {
+	if m == nil || m.ID <= 0 || m.Noforwards || m.TTLPeriod > 0 {
+		return nil
+	}
+	if len(m.RestrictionReason) > 0 && (p.Kind == "user" || c.restrictionApplies(ctx, m.RestrictionReason)) {
 		return nil
 	}
 	l := locator{Peer: p, MessageID: m.ID}
@@ -202,7 +206,7 @@ func mediaExtension(mime string) string {
 	}
 	return ".bin"
 }
-func cataloguePage(p peer, m []tg.MessageClass, limit int) pageResult {
+func (c *Client) cataloguePage(ctx context.Context, p peer, m []tg.MessageClass, limit int) pageResult {
 	out := pageResult{Items: []item{}, Next: -1}
 	sort.SliceStable(m, func(i, j int) bool { return m[i].GetID() > m[j].GetID() })
 	for _, v := range m {
@@ -215,7 +219,7 @@ func cataloguePage(p peer, m []tg.MessageClass, limit int) pageResult {
 		}
 		out.Next = id
 		if msg, ok := v.(*tg.Message); ok {
-			if it := messageItem(p, msg); it != nil {
+			if it := c.messageItem(ctx, p, msg); it != nil {
 				out.Items = append(out.Items, *it)
 				if len(out.Items) == limit {
 					break

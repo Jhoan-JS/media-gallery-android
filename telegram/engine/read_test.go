@@ -110,7 +110,7 @@ func TestLocateRestoresOnlyTheSameUnprotectedMedia(t *testing.T) {
 	p := peer{Kind: "group", ID: "1"}
 	doc := &tg.Document{ID: 2, AccessHash: 3, DCID: 1, Size: 3, MimeType: "video/mp4", FileReference: []byte{8, 9}}
 	msg := &tg.Message{ID: 7, PeerID: &tg.PeerChat{ChatID: 1}, Media: &tg.MessageMediaDocument{Document: doc}}
-	original := messageItem(p, msg)
+	original := (&Client{}).messageItem(context.Background(), p, msg)
 	c := &Client{api: tg.NewClient(messageInvoker{message: msg})}
 	r := request{Op: "locate", Peer: p, ID: []byte("7"), Revision: original.Revision}
 	restored, err := c.locate(context.Background(), r)
@@ -145,7 +145,7 @@ func TestDownloadRefreshesOnlyOriginalMessageAndKeepsRevision(t *testing.T) {
 	p := peer{Kind: "group", ID: "1"}
 	doc := &tg.Document{ID: 2, AccessHash: 3, DCID: 1, Size: 3, MimeType: "image/png", FileReference: []byte{8, 9}}
 	msg := &tg.Message{ID: 7, PeerID: &tg.PeerChat{ChatID: 1}, Media: &tg.MessageMediaDocument{Document: doc}}
-	old := messageItem(p, msg).Locator
+	old := (&Client{}).messageItem(context.Background(), p, msg).Locator
 	old.Reference = []byte{1}
 	f := &retryFileInvoker{fileInvoker: fileInvoker{data: []byte{1, 2, 3}}, fail: tgerr.New(400, "FILE_REFERENCE_EXPIRED")}
 	c := &Client{api: tg.NewClient(messageInvoker{message: msg}), pools: map[int]telegram.CloseInvoker{1: f}, verified: map[string]verifiedMedia{}}
