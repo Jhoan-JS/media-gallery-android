@@ -10,6 +10,6 @@ public final class GalleryApplication extends Application implements Application
  private void refreshNotificationChannels(){SyncService.refreshChannel(this);DownloadService.refreshChannel(this);}
  @Override public void onActivityStarted(Activity a){visible++;}
  @Override public void onActivityStopped(Activity a){visible=Math.max(0,visible-1);if(visible==0&&!a.isChangingConfigurations())lockGallery();}
- private void lockGallery(){State.unlocked=false;StrictVault.lock();}
+ private void lockGallery(){State.unlocked=false;DesktopSharing.end();StrictVault.lock();}
  public void onActivityCreated(Activity a,Bundle b){}public void onActivityResumed(Activity a){}public void onActivityPaused(Activity a){}public void onActivitySaveInstanceState(Activity a,Bundle b){}public void onActivityDestroyed(Activity a){}
 }

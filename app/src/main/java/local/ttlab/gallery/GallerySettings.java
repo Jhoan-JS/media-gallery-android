@@ -30,6 +30,13 @@ final class GallerySettings {
         });
         preferences.accept(rows);
         GalleryWorkspace.sectionLabel(activity, rows, activity.getString(R.string.vault_settings_privacy));
+        if (DesktopSharing.settingsAvailable(activity)) {
+            GalleryWorkspace.link(activity, rows, activity.getString(DesktopSharing.active() ? R.string.desktop_stop : R.string.desktop_title),
+                    activity.getString(R.string.desktop_summary), () -> {
+                        dialog.dismiss();
+                        DesktopSharing.prompt(activity);
+                    });
+        }
         if(!StrictVault.protectedMode())GalleryWorkspace.link(activity, rows, activity.getString(R.string.vault_settings_biometrics), activity.getString(R.string.vault_settings_biometrics_optional), () -> {
             dialog.dismiss();
             BiometricUnlock.showSettings(activity);
@@ -39,9 +46,11 @@ final class GallerySettings {
                 () -> { dialog.dismiss(); StrictBiometric.settings(activity); });
         GalleryWorkspace.link(activity, rows, activity.getString(R.string.vault_strict_title),
                 StrictVault.protectedMode() ? activity.getString(R.string.vault_settings_strict_enabled) : activity.getString(R.string.vault_settings_strict_disabled),
-                () -> { dialog.dismiss(); StrictUnlock.settings(activity); });
-        GalleryWorkspace.link(activity, rows, activity.getString(R.string.vault_backup_title), activity.getString(R.string.vault_backup_export_restore), () ->
-                activity.startActivity(activity.sourceIntent(RecoveryActivity.class)));
+                () -> { dialog.dismiss(); DesktopSharing.end(); StrictUnlock.settings(activity); });
+        GalleryWorkspace.link(activity, rows, activity.getString(R.string.vault_backup_title), activity.getString(R.string.vault_backup_export_restore), () -> {
+            DesktopSharing.end();
+            activity.startActivity(activity.sourceIntent(RecoveryActivity.class));
+        });
         GalleryWorkspace.link(activity, rows, activity.getString(R.string.vault_settings_protection), activity.getString(R.string.vault_settings_protection_summary), help);
         GalleryWorkspace.link(activity, rows, activity.getString(R.string.vault_settings_lock_library),
                 StrictVault.protectedMode() ? activity.getString(R.string.vault_settings_lock_phrase) : activity.getString(R.string.vault_settings_lock_pin), () -> {

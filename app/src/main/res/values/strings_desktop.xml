@@ -1,0 +1,14 @@
+<resources>
+    <string name="desktop_title">Desktop mode</string>
+    <string name="desktop_summary">Share the current library on a scrcpy display</string>
+    <string name="desktop_start">Share library</string>
+    <string name="desktop_stop">Stop sharing</string>
+    <string name="desktop_confirm">Enter the code shown on the scrcpy display to share %1$s for up to 30 minutes. The computer can record what you show. Sharing ends when you lock Gallery, close the display, or choose Stop sharing.</string>
+    <string name="desktop_code">Code on the monitor</string>
+    <string name="desktop_show_code">Enter this code on your phone</string>
+    <string name="desktop_code_invalid">The code expired or did not match. Open Desktop mode to start again.</string>
+    <string name="desktop_connect_display">Open a virtual display in scrcpy first using --new-display.</string>
+    <string name="desktop_one_display">Close the other scrcpy displays and try again.</string>
+    <string name="desktop_display_unavailable">Android could not open Gallery on this display.</string>
+    <string name="desktop_no_media">No files in this view</string>
+</resources>

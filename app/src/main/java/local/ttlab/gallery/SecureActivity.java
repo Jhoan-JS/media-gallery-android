@@ -21,16 +21,64 @@ abstract class SecureActivity extends Activity {
     }
     void content(View view){frame=new FrameLayout(this);frame.addView(view);super.setContentView(frame);}
     @Override protected void onResume(){super.onResume();resumed=true;if(state==null||frame==null)return;
+        if (DesktopSharing.requested(this)) {
+            if (!DesktopSharing.allowed(this)) {
+                DesktopSharing.end(this);
+                endDesktopPresentation();
+                return;
+            }
+            DesktopSharing.track(this);
+        }
         updateWorkspaceBack();
         if(!Profiles.active(this)){state.unlocked=false;cover();StrictVault.lock();new SecureDialogs.Builder(this).setTitle(getString(R.string.vault_profile_unauthorized)).setMessage(getString(R.string.vault_profile_active_required)).setCancelable(false).setPositiveButton(getString(R.string.vault_close),(d,w)->finish()).show();return;}
         try{if(this instanceof RecoveryActivity&&state.securityVault.secret("pin")==null&&state.library.count(0,"",0,false)==0)return;}catch(Exception unavailable){cover();return;}
         if(!state.unlocked)lock();else uncover();
+        updateDesktopPresentation();
     }
-    @Override protected void onPause(){resumed=false;pinEpoch++;cancelBiometric();if(frame!=null)cover();for(android.app.Dialog dialog:new java.util.ArrayList<>(ownedDialogs))if(dialog.isShowing())dialog.dismiss();ownedDialogs.clear();privateDialog=null;pinDialog=null;if(state!=null)state.paused=SystemClock.elapsedRealtime();super.onPause();}
+    @Override protected void onPause(){protectDesktopWindow();resumed=false;pinEpoch++;cancelBiometric();if(frame!=null)cover();for(android.app.Dialog dialog:new java.util.ArrayList<>(ownedDialogs))if(dialog.isShowing())dialog.dismiss();ownedDialogs.clear();privateDialog=null;pinDialog=null;if(state!=null)state.paused=SystemClock.elapsedRealtime();super.onPause();}
+    @Override public void onWindowFocusChanged(boolean focused){
+        super.onWindowFocusChanged(focused);
+        updateDesktopPresentation();
+    }
+    @Override public void onConfigurationChanged(android.content.res.Configuration configuration){
+        protectDesktopWindow();
+        super.onConfigurationChanged(configuration);
+        updateDesktopPresentation();
+    }
+    private void updateDesktopPresentation(){
+        if(!DesktopSharing.requested(this))return;
+        if(!resumed||!hasWindowFocus()||isFinishing()){
+            protectDesktopWindow();
+            return;
+        }
+        if(!DesktopSharing.allowed(this)){
+            DesktopSharing.end(this);
+            endDesktopPresentation();
+            return;
+        }
+        if(android.os.Build.VERSION.SDK_INT>=33)setRecentsScreenshotEnabled(false);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+    final void protectDesktopWindow(){
+        if(DesktopSharing.requested(this))getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+    final void endDesktopPresentation(){
+        protectDesktopWindow();
+        onDesktopPresentationEnded();
+        if(frame!=null)cover();
+        finish();
+    }
+    void onDesktopPresentationEnded(){}
     void onCovered(){}
     private void cover(){onCovered();if(curtain==null){frame.getChildAt(0).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);curtain=new View(this);curtain.setBackgroundColor(0xff101717);curtain.setClickable(true);frame.addView(curtain,new FrameLayout.LayoutParams(-1,-1));}}
     private void uncover(){if(curtain!=null){frame.removeView(curtain);curtain=null;}if(frame!=null&&frame.getChildCount()>0)frame.getChildAt(0).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);}
     void lock(){
+        if(DesktopSharing.requested(this)){
+            DesktopSharing.end(this);
+            endDesktopPresentation();
+            return;
+        }
+        DesktopSharing.end();
         if(state==null||frame==null)return;
         if(StrictVault.protectedMode()){state.unlocked=false;cover();StrictVault.lock();return;}
         if(state.unlocked){pinEpoch++;biometricOffered=false;}state.unlocked=false;cover();if(pinDialog!=null&&pinDialog.isShowing())return;for(android.app.Dialog dialog:new java.util.ArrayList<>(ownedDialogs))if(dialog.isShowing())dialog.dismiss();ownedDialogs.clear();
@@ -111,7 +159,7 @@ abstract class SecureActivity extends Activity {
     @Override public void onBackPressed(){
         if(!hasWorkspaceBack()||!handleWorkspaceBack())super.onBackPressed();
     }
-    @Override protected void onDestroy(){removeWorkspaceBack();pinEpoch++;cancelBiometric();if(pinDialog!=null)pinDialog.dismiss();if(privateDialog!=null)privateDialog.dismiss();super.onDestroy();}
+    @Override protected void onDestroy(){DesktopSharing.detach(this);if(this instanceof DesktopLibraryActivity&&isFinishing())DesktopSharing.end(this);removeWorkspaceBack();pinEpoch++;cancelBiometric();if(pinDialog!=null)pinDialog.dismiss();if(privateDialog!=null)privateDialog.dismiss();super.onDestroy();}
     int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     TextView text(String value,int size,int color){TextView view=new TextView(this);view.setText(value);view.setTextSize(size);view.setTextColor(color);return view;}
 }

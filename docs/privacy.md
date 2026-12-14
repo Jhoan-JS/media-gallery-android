@@ -8,6 +8,11 @@ Keystore. Imports create an encrypted copy and leave the original file
 where you picked it. Gallery disables Android app backups and uses
 `FLAG_SECURE` on private screens.
 
+[Desktop mode](desktop.md) allows a temporary screen-sharing session for one
+library on a scrcpy display. It requires confirmation on the phone and is
+unavailable in strict mode. The computer can record anything shown there.
+PIN, connection setup, and settings windows keep their capture protection.
+
 In standard mode, the PIN and optional biometrics lock the interface.
 Gallery can still access the storage key to finish downloads after you
 leave the screen. The system lock and the integrity of Android matter.
