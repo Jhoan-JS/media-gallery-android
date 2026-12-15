@@ -4,6 +4,36 @@ The checks here apply to the listed versions. Emulator tests use synthetic
 media and test accounts or no account, depending on the check. Live service
 behavior and performance on a phone need their own checks.
 
+## Recovery and connector changes after 2.44
+
+Local checks on December 15, 2026 used a debug test app on an x86_64
+Android API 37 emulator with 16 KiB pages and airplane mode enabled.
+
+- The 119 Gallery tests passed in both Lite and Full configurations.
+  All 33 Telegram module tests passed, including the 17 shared Web tests.
+  The Web module also passed those 17 independently. The five viewer
+  script tests, Go module verification, Go tests and Go vet passed.
+- Release Lint completed with warnings in both Gallery configurations
+  and both connector modules. The player uses the platform back callback
+  on API 33 and newer. The legacy override is retained for API 31 and 32
+  with a method-specific Lint suppression.
+- The local ARM64 Lite release build was unsigned and lacked the Internet
+  permission. The connector Java checks used an existing engine AAR.
+- Recovery checked local media, Telegram, Tato, Rule34, Gelbooru and a
+  simulated pending Gelbooru restore from 2.44. Separate processes exported,
+  staged, published and opened each library in strict mode. The tests
+  checked the PIN, media bytes, custom cover, pinned chat, saved searches
+  and video progress where applicable.
+- A separate test app exercised the export writer against the Android
+  Downloads picker. A successful export changed the draft extension to
+  `.ttbackup`. A second export with the same name left a draft and the
+  original file retained its SHA-256 digest.
+
+No production signing, live accounts, migration between physical devices,
+real biometric enrollment or scrcpy session was part of these checks.
+Telegram cancellation tests exercised the Java queue and Go client separately.
+Playback after cancellation through a live connector still needs device QA.
+
 ## Gallery 2.42 Lite and Full
 
 Both production APKs passed the Gallery unit tests and release lint.

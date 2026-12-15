@@ -1,0 +1,20 @@
+<resources>
+    <string name="web_search_title">Saved searches</string>
+    <string name="web_search_close">Close</string>
+    <string name="web_search_tip">Save these tags to search for them again with one tap.</string>
+    <string name="web_search_empty">Enter tags to save your first search.</string>
+    <string name="web_search_remove_menu">Remove…</string>
+    <string name="web_search_current">Save current search</string>
+    <string name="web_search_name">Search name</string>
+    <string name="web_search_save_title">Save search</string>
+    <string name="web_search_cancel">Cancel</string>
+    <string name="web_search_save">Save</string>
+    <string name="web_search_missing">Enter a name for this search.</string>
+    <string name="web_search_duplicate">A search with this name already exists.</string>
+    <string name="web_search_failed">Could not save the search.</string>
+    <string name="web_search_saved">Search saved</string>
+    <string name="web_search_pick">Remove saved search</string>
+    <string name="web_search_confirm">Remove this search?</string>
+    <string name="web_search_remove">Remove</string>
+    <string name="web_search_remove_failed">Could not remove the search.</string>
+</resources>

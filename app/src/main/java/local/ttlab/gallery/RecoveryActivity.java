@@ -32,16 +32,24 @@ public final class RecoveryActivity extends SecureActivity {
         Button back=GalleryUi.button(this,getString(R.string.vault_back),false);back.setOnClickListener(v->{if(!busy)finish();});header.addView(back,new LinearLayout.LayoutParams(-2,-2));
         TextView title=GalleryUi.text(this,getString(R.string.vault_backup_heading, UiSource.label(this, state.key)),26,getColor(R.color.gallery_foreground));title.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));title.setAccessibilityHeading(true);LinearLayout.LayoutParams titleSize=new LinearLayout.LayoutParams(0,-2,1);titleSize.setMargins(dp(16),0,0,0);header.addView(title,titleSize);shell.addView(header);
         LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);layout.setPadding(dp(24),dp(12),dp(24),dp(32));
-        layout.addView(copy("tato".equals(state.key)?getString(R.string.vault_backup_tato_description):SourceId.local(state.key)?getString(R.string.vault_backup_local_description):getString(R.string.vault_backup_source_description, UiSource.label(this, state.key)),16,false));
-        TextView organization=copy(SourceId.local(state.key)?getString(R.string.vault_backup_local_organization):getString(R.string.vault_backup_chat_organization),14,true);
-        organization.setPadding(0,dp(8),0,0);layout.addView(organization);
-        TextView cache=copy(getString(R.string.vault_backup_cache),14,true);cache.setPadding(0,dp(8),0,0);layout.addView(cache);
+        boolean tato = "tato".equals(state.key), local = SourceId.local(state.key), web = SourceId.web(state.key);
+        String description = tato ? getString(R.string.vault_backup_tato_description)
+                : local ? getString(R.string.vault_backup_local_description)
+                : web ? getString(WebSource.GELBOORU.equals(state.key) ? R.string.vault_backup_scope_web : R.string.vault_backup_scope_rule)
+                : getString(R.string.vault_backup_source_description, UiSource.label(this, state.key));
+        layout.addView(copy(description,16,false));
+        if (!web) {
+            addNote(layout, local ? R.string.vault_backup_local_organization : R.string.vault_backup_chat_organization);
+            if (tato) addNote(layout, R.string.vault_backup_scope_video_sites);
+            addNote(layout, R.string.vault_backup_cache);
+        }
         layout.addView(section(getString(R.string.vault_backup_phrase)));
         password=field(getString(R.string.vault_backup_minimum_length));layout.addView(password,new LinearLayout.LayoutParams(-1,-2));
         TextView confirmLabel=copy(getString(R.string.vault_backup_confirm_phrase),14,true);confirmLabel.setPadding(0,dp(16),0,dp(8));layout.addView(confirmLabel);
         confirmation=field(getString(R.string.vault_backup_repeat_phrase));layout.addView(confirmation,new LinearLayout.LayoutParams(-1,-2));
         TextView help=copy(getString(R.string.vault_backup_phrase_help),14,true);help.setPadding(0,dp(12),0,dp(24));layout.addView(help);
         export=GalleryUi.button(this,getString(R.string.vault_backup_create),true);export.setOnClickListener(v->choose(false));layout.addView(export,new LinearLayout.LayoutParams(-1,-2));
+        addNote(layout, R.string.vault_backup_export_draft_help);
         layout.addView(section(getString(R.string.vault_backup_restore_library)));
         TextView restoreHelp=copy("tato".equals(state.key)?getString(R.string.vault_backup_restore_tato_help):getString(R.string.vault_backup_restore_source_help, UiSource.label(this, state.key)),14,true);restoreHelp.setPadding(0,0,0,dp(16));layout.addView(restoreHelp);
         restore=GalleryUi.button(this,getString(R.string.vault_backup_restore),false);restore.setOnClickListener(v->choose(true));layout.addView(restore,new LinearLayout.LayoutParams(-1,-2));
@@ -51,6 +59,11 @@ public final class RecoveryActivity extends SecureActivity {
     }
 
     private TextView copy(String value,int size,boolean muted){TextView view=GalleryUi.text(this,value,size,getColor(muted?R.color.gallery_muted:R.color.gallery_foreground));view.setLineSpacing(dp(4),1);return view;}
+    private void addNote(LinearLayout layout, int resource) {
+        TextView note = copy(getString(resource),14,true);
+        note.setPadding(0,dp(8),0,0);
+        layout.addView(note);
+    }
     private TextView section(String value){TextView view=copy(value,18,false);view.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));view.setPadding(0,dp(28),0,dp(12));view.setAccessibilityHeading(true);return view;}
     private EditText field(String hint){EditText field=new EditText(this);field.setHint(hint);field.setSingleLine(true);field.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);field.setSaveEnabled(false);field.setTextSize(16);field.setTextColor(getColor(R.color.gallery_foreground));field.setHintTextColor(getColor(R.color.gallery_muted));field.setMinimumHeight(dp(56));field.setPadding(dp(16),dp(12),dp(16),dp(12));android.graphics.drawable.GradientDrawable normal=GalleryUi.background(getColor(R.color.gallery_surface_container),dp(12)),focused=GalleryUi.background(getColor(R.color.gallery_surface_container),dp(12));focused.setStroke(dp(2),getColor(R.color.gallery_primary));android.graphics.drawable.StateListDrawable background=new android.graphics.drawable.StateListDrawable();background.addState(new int[]{android.R.attr.state_focused},focused);background.addState(new int[]{},normal);field.setBackground(background);return field;}
 
@@ -85,7 +98,11 @@ public final class RecoveryActivity extends SecureActivity {
     private void picker() {
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
         Intent intent=new Intent(pendingMode==CREATE?Intent.ACTION_CREATE_DOCUMENT:Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream").putExtra(Intent.EXTRA_LOCAL_ONLY,true);
-        if(pendingMode==CREATE)intent.putExtra(Intent.EXTRA_TITLE,"tato-galeria-"+state.key+"-respaldo.ttbackup");
+        if (pendingMode == CREATE) {
+            String date = java.time.LocalDateTime.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("uuuuMMdd-HHmmss", java.util.Locale.ROOT));
+            intent.putExtra(Intent.EXTRA_TITLE, "tato-galeria-" + state.key + "-" + date + SafBackupExport.DRAFT_SUFFIX);
+        }
         try{if(StrictVault.protectedMode())StrictDocumentActivity.select(this,intent,pendingMode);else startActivityForResult(intent,pendingMode);}
         catch(Exception e){wipePending();status.setText(getString(R.string.vault_no_document_picker));}
     }
@@ -121,13 +138,16 @@ public final class RecoveryActivity extends SecureActivity {
         if(!state.unlocked&&!(pendingMode==OPEN&&empty()))return;
         if(!Profiles.active(this)){wipePending();finish();return;}
         final Uri uri=pendingUri;final int mode=pendingMode;final char[] phrase=pendingPassword;pendingUri=null;pendingPassword=null;
-        busy=true;cancelled=false;buttons();status.setText(getString(R.string.vault_backup_processing));
+        busy=true;cancelled=false;lastProgress="";buttons();status.setText(getString(R.string.vault_backup_processing));
         state.database.execute(()->{
             boolean ready=false;
             try {
                 GalleryBackup.Progress progress=(message,count)->{if(cancelled||!resumed)throw new IOException("Operación cancelada al salir de la pantalla");lastProgress=message;if(count%64==0)runOnUiThread(()->{if(!isDestroyed())status.setText(getString(R.string.vault_backup_progress_count, message, count));});};
                 if(mode==CREATE) {
-                    try(OutputStream output=getContentResolver().openOutputStream(uri,"wt")){if(output==null)throw new IOException("No se pudo abrir el destino");GalleryBackup.export(this,state,output,phrase,progress);output.flush();}
+                    SafBackupExport.write(getContentResolver(), uri, () -> {
+                        if (cancelled || !resumed) throw new IOException("Operación cancelada al salir de la pantalla");
+                        GalleryBackup.checkExport(state);
+                    }, output -> GalleryBackup.export(this, state, output, phrase, progress));
                 } else {
                     try(InputStream input=getContentResolver().openInputStream(uri)){if(input==null)throw new IOException("No se pudo abrir el respaldo");GalleryBackup.stage(this,state,input,phrase,progress);ready=true;}
                 }
@@ -135,14 +155,20 @@ public final class RecoveryActivity extends SecureActivity {
                 runOnUiThread(()->{if(isDestroyed())return;busy=false;buttons();if(restartReady)restart();else status.setText(getString(R.string.vault_backup_complete, lastProgress));});
             }catch(Exception failure){
                 final boolean staged=ready;
-                runOnUiThread(()->{if(isDestroyed())return;busy=false;buttons();if(staged)restart();else status.setText(cancelled?getString(R.string.vault_backup_cancelled):getString(R.string.vault_backup_error));});
+                final int message;
+                if (mode != CREATE) message = cancelled ? R.string.vault_backup_cancelled : R.string.vault_backup_error;
+                else if (cancelled) message = R.string.vault_backup_export_cancelled;
+                else if (failure instanceof SafBackupExport.InvalidDestination) message = R.string.vault_backup_export_destination;
+                else if (failure instanceof SafBackupExport.PublishFailed) message = R.string.vault_backup_export_publish_failed;
+                else message = R.string.vault_backup_export_incomplete;
+                runOnUiThread(()->{if(isDestroyed())return;busy=false;buttons();if(staged)restart();else status.setText(message);});
             }finally{Arrays.fill(phrase,'\0');}
         });
     }
 
     private void restart() {
         String pin="tato".equals(state.key)?getString(R.string.vault_backup_use_original_pin):getString(R.string.vault_backup_current_pin_kept);
-        status.setText(getString(R.string.vault_backup_restore_verified, UiSource.label(this, state.key), pin));
+        status.setText(getString(R.string.vault_backup_restore_prepared, UiSource.label(this, state.key), pin));
         new SecureDialogs.Builder(this).setTitle(getString(R.string.vault_backup_restore_ready)).setMessage(getString(R.string.vault_backup_restore_finish, lastProgress, pin)).setCancelable(false).setPositiveButton(getString(R.string.vault_backup_close_to_finish),(d,w)->{finishAffinity();android.os.Process.killProcess(android.os.Process.myPid());}).show();
     }
 

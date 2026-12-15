@@ -1,0 +1,72 @@
+name: Recovery and connectors
+
+on:
+  push:
+    branches: [main, gallery/web-source]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  connectors:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: '9.1.0'
+          cache-read-only: true
+      - name: Install Android packages
+        run: |
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          exit $LASTEXITCODE
+      - name: Verify Go modules, test and build the Telegram engine
+        run: ./telegram/build-engine.ps1
+      - name: Test and lint Full and both source modules
+        run: |
+          gradle -PisolatedClient :app:testDebugUnitTest :app:lintRelease :telegram:testDebugUnitTest :telegram:lintRelease :webconnector:testDebugUnitTest :webconnector:lintRelease
+          exit $LASTEXITCODE
+
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: '9.1.0'
+          cache-read-only: true
+      - name: Build Lite and recovery test APKs
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'emulator' 'system-images;android-35;default;x86_64'
+          mkdir -p .qa
+          keytool -genkeypair -keystore .qa/debug.keystore -storepass android -keypass android -alias androiddebugkey -dname 'CN=Disposable Android Debug' -keyalg RSA -keysize 2048 -validity 1
+          gradle -PisolatedClient -PliteEdition -PuiQaAbi=x86_64 -PqaApplicationId=local.ttlab.gallery.recoveryqa :app:assembleDebug :app:assembleDebugAndroidTest :app:lintRelease
+      - name: Test export, restore, restart and strict unlock
+        run: |
+          echo no | avdmanager create avd --name recovery --package 'system-images;android-35;default;x86_64'
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -avd recovery -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu software &
+          trap 'adb -s emulator-5554 emu kill || true' EXIT
+          timeout 300 adb -s emulator-5554 wait-for-device
+          timeout 300 bash -c 'until adb -s emulator-5554 shell getprop sys.boot_completed | grep -q 1; do sleep 3; done'
+          adb -s emulator-5554 shell cmd connectivity airplane-mode enable
+          pwsh -NoProfile -File tools/check_recovery.ps1 -Serial emulator-5554

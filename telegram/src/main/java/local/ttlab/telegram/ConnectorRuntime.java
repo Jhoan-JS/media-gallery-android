@@ -21,6 +21,8 @@ final class ConnectorRuntime {
     final ConnectorDb db;
     private final ExecutorService engine=Executors.newSingleThreadExecutor();
     private ConnectorTransport client;
+    // Accessed only by the engine thread, for the lifetime of one queued task.
+    private ConnectorCall activeCall;
     private ConnectorRuntime(Context context)throws Exception {
         this.context=context.getApplicationContext();store=new SecureStore(this.context);db=new ConnectorDb(this.context,store);
     }
@@ -57,7 +59,7 @@ final class ConnectorRuntime {
         }catch(LinkageError unavailable){throw new IllegalStateException("E_TELEGRAM_ENGINE_UNAVAILABLE");}
     }
     JSONObject request(JSONObject request)throws Exception {
-        String response=client().request(request.toString());
+        String response=client().request(request.toString(),activeCall);
         if(response==null||response.length()>8*1024*1024)throw new IllegalStateException("E_TELEGRAM_PROTOCOL");
         return new JSONObject(response);
     }
@@ -97,7 +99,7 @@ final class ConnectorRuntime {
     JSONObject password(byte[] password)throws Exception {
         CallerGate.foreground(context);
         try {
-            JSONObject result=new JSONObject(client().password(password));
+            JSONObject result=new JSONObject(client().password(password,activeCall));
             if(result.optBoolean("authorized"))db.bind(result.getString("account"));return result;
         }finally{Arrays.fill(password,(byte)0);}
     }
@@ -112,7 +114,7 @@ final class ConnectorRuntime {
         return db.media(account,channel,id,revision,false);
     }
     byte[] read(ConnectorDb.Media media,long offset,int length,boolean thumbnail)throws Exception {
-        byte[] bytes=client().read(new JSONObject().put("locator",media.locator).put("offset",offset).put("length",length).toString());
+        byte[] bytes=client().read(new JSONObject().put("locator",media.locator).put("offset",offset).put("length",length).toString(),activeCall);
         if(bytes==null||bytes.length==0||bytes.length>BridgePolicy.MAX_RANGE||bytes.length!=length) {
             if(bytes!=null)Arrays.fill(bytes,(byte)0);throw new java.io.IOException("E_TRANSFER_INCOMPLETE");
         }return bytes;
@@ -124,12 +126,17 @@ final class ConnectorRuntime {
     }
     <T> T execute(CancellationSignal cancellation,Callable<T> work)throws Exception {
         if(cancellation!=null)cancellation.throwIfCanceled();
-        Future<T> future=engine.submit(work);
-        if(cancellation!=null)cancellation.setOnCancelListener(()->future.cancel(true));
+        ConnectorCall call=new ConnectorCall(cancellation != null);
+        Future<T> future=engine.submit(()->{
+            activeCall=call;
+            try {call.checkCancelled();return work.call();}
+            finally {activeCall=null;}
+        });
+        if(cancellation!=null)cancellation.setOnCancelListener(()->call.cancel(future));
         try {return future.get(50,TimeUnit.SECONDS);}
-        catch(TimeoutException timeout){future.cancel(true);throw new IllegalStateException("E_TELEGRAM_TIMEOUT");}
+        catch(TimeoutException timeout){call.cancel(future);throw new IllegalStateException("E_TELEGRAM_TIMEOUT");}
         catch(CancellationException cancelled){throw new IllegalStateException("E_TELEGRAM_CANCELLED");}
-        catch(InterruptedException interrupted){future.cancel(true);Thread.currentThread().interrupt();throw new IllegalStateException("E_TELEGRAM_CANCELLED");}
+        catch(InterruptedException interrupted){call.cancel(future);Thread.currentThread().interrupt();throw new IllegalStateException("E_TELEGRAM_CANCELLED");}
         catch(ExecutionException failed){Throwable cause=failed.getCause();if(cause instanceof Exception)throw (Exception)cause;throw new IllegalStateException("E_TELEGRAM_ENGINE_UNAVAILABLE");}
         finally{if(cancellation!=null)cancellation.setOnCancelListener(null);}
     }

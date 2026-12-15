@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vault_backup_scope_video_sites">Includes your saved videos, place in the catalog, and playback progress for Erome and Pornhub. Sign-in sessions stay on this device.</string>
+    <string name="vault_backup_scope_rule">Includes saved searches, catalog entries and available previews, including results you did not mark as favorites.</string>
+    <string name="vault_backup_scope_web">Includes saved searches and startup tags. Temporary search results and their cache stay out of the backup.</string>
+    <string name="vault_backup_export_draft_help">Keep the .partial ending if you change the file name. The app gives it a .ttbackup ending after the export completes.</string>
+    <string name="vault_backup_export_cancelled">Export canceled. You can discard the .partial file if one was created.</string>
+    <string name="vault_backup_export_destination">Choose a new, empty .partial file in internal storage or Downloads. The destination must allow the app to rename it.</string>
+    <string name="vault_backup_export_publish_failed">The app could not give the file its final name. Choose a different name or folder and try again. You can discard the .partial file if it remains.</string>
+    <string name="vault_backup_export_incomplete">The export could not finish. Check the free space and pause any downloads or syncing before trying again. You can discard the .partial file if one was created.</string>
+    <string name="vault_backup_restore_prepared">The %1$s backup is verified and ready to apply when you reopen the app. %2$s</string>
+</resources>

@@ -4,7 +4,7 @@
     <permission android:name="local.ttlab.permission.WEB" android:protectionLevel="signature"/>
     <queries><package android:name="local.ttlab.gallery"/></queries>
     <application android:label="@string/web_connector_app_name" android:theme="@android:style/Theme.Material.NoActionBar"
-        android:allowBackup="false" android:fullBackupContent="false" android:usesCleartextTraffic="false">
+        android:allowBackup="false" android:dataExtractionRules="@xml/private_data_rules" android:fullBackupContent="false" android:usesCleartextTraffic="false">
         <activity android:name=".SettingsActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

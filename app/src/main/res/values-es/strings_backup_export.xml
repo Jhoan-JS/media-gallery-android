@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="vault_backup_scope_video_sites">Incluye tus videos guardados, tu lugar en el catálogo y el progreso de reproducción de Erome y Pornhub. Las sesiones permanecen en este dispositivo.</string>
+    <string name="vault_backup_scope_rule">Incluye búsquedas guardadas, entradas del catálogo y vistas previas disponibles, incluso de resultados que no marcaste como favoritos.</string>
+    <string name="vault_backup_scope_web">Incluye las búsquedas guardadas y las etiquetas de inicio. Los resultados temporales y su caché quedan fuera del respaldo.</string>
+    <string name="vault_backup_export_draft_help">Si cambias el nombre del archivo, conserva la terminación .partial. La aplicación la cambia a .ttbackup cuando completa la exportación.</string>
+    <string name="vault_backup_export_cancelled">Exportación cancelada. Si se creó un archivo .partial, puedes descartarlo.</string>
+    <string name="vault_backup_export_destination">Elige un archivo .partial nuevo y vacío en el almacenamiento interno o en Descargas. El destino debe permitir que la aplicación lo renombre.</string>
+    <string name="vault_backup_export_publish_failed">La aplicación no pudo darle al archivo su nombre definitivo. Elige otro nombre u otra carpeta e inténtalo de nuevo. Si quedó un archivo .partial, puedes descartarlo.</string>
+    <string name="vault_backup_export_incomplete">La exportación no se completó. Comprueba el espacio libre y pausa las descargas o la sincronización antes de volver a intentarlo. Si se creó un archivo .partial, puedes descartarlo.</string>
+    <string name="vault_backup_restore_prepared">El respaldo de %1$s está verificado y se aplicará al volver a abrir la aplicación. %2$s</string>
+</resources>

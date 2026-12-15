@@ -7,6 +7,7 @@ import android.os.RemoteException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import local.ttlab.isolated.ISessionStore;
 import local.ttlab.isolated.ITelegramSession;
@@ -20,6 +21,7 @@ final class ConnectorTransport {
     private final SourceWorkerConnection connection;
     private final ITelegramSession session;
     private final SessionStorage storage;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     private ConnectorTransport(SourceWorkerConnection connection, ITelegramSession session, SessionStorage storage) {
         this.connection = connection;
@@ -47,19 +49,28 @@ final class ConnectorTransport {
         return storage.active && connection.isAlive() && session.asBinder().isBinderAlive();
     }
 
-    String request(String request) throws Exception { return json(() -> session.request(request)); }
-    String password(byte[] password) throws Exception { return json(() -> session.password(password)); }
-    byte[] read(String request) throws Exception { return receive(() -> session.readMedia(request), BridgePolicy.MAX_RANGE); }
+    String request(String request, ConnectorCall call) throws Exception { return json(call, () -> session.request(request)); }
+    String password(byte[] password, ConnectorCall call) throws Exception { return json(call, () -> session.password(password)); }
+    byte[] read(String request, ConnectorCall call) throws Exception {
+        return receive(call, () -> session.readMedia(request), BridgePolicy.MAX_RANGE);
+    }
 
     void close() {
+        if (!closed.compareAndSet(false, true)) return;
         storage.stop();
         try { session.close(); } catch (RemoteException disconnected) { /* The worker lost this session. */ }
     }
 
-    private String json(Reply reply) throws Exception {
-        byte[] data = receive(reply, MAX_JSON);
+    private String json(ConnectorCall call, Reply reply) throws Exception {
+        byte[] data = receive(call, reply, MAX_JSON);
         try { return new String(data, StandardCharsets.UTF_8); }
         finally { Arrays.fill(data, (byte) 0); }
+    }
+
+    private byte[] receive(ConnectorCall call, Reply reply, int limit) throws Exception {
+        // Interrupting a Java thread cannot cancel an in-flight, synchronous Binder call.
+        // The existing one-way close cancels Go's context, and the next task reopens the saved session.
+        return call.withAbort(this::close, () -> receive(reply, limit));
     }
 
     private byte[] receive(Reply reply, int limit) throws Exception {

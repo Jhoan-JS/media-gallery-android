@@ -67,12 +67,32 @@ guide](build.md#optional-visual-models) for model setup.
 
 ## Encrypted backups
 
-Use **Settings → Encrypted backup** to export to local storage. Backups use
+Use **Settings → Encrypted backup** in each library to export to local storage.
+Choose a new file in Downloads or internal storage. Keep the `.partial`
+suffix if you change its name. Gallery renames the file to `.ttbackup`
+after it finishes writing and syncing the encrypted archive. A cancelled
+export or a name conflict may leave a draft. Keep your previous working
+backup until you verify the new one.
+
+Backups use
 AES-GCM and a separate passphrase derived with PBKDF2-HMAC-SHA256 (210,000
 iterations with a random salt). They include organization, selected covers,
 chat folders, and pinned chats. Keep the backup and its passphrase
 somewhere you can reach if you lose your phone.
 
+- A Tato backup also includes the saved video lists, browsing position and
+  playback progress for Erome and Pornhub. It carries the original PIN
+  verifier. Restore it before setting a PIN on a fresh installation.
+- Restore local files, Telegram and web libraries after you unlock the
+  destination PIN. Those backups leave that PIN in place.
+- Web backups include named searches and startup tags. Gelbooru keeps
+  browsing results in memory. Rule34 backups can include catalog entries
+  and available previews even when you have not marked them as favorites.
+  If the destination already has conflicting searches or startup tags,
+  Gallery stops the restore and keeps the destination unchanged.
+
 On restore, Gallery checks the archive and encrypts the restored data with
-keys on the destination. Set up source authorization again on that device.
+keys on the destination. Close and reopen Gallery to apply the prepared
+restore. Use the updated app to open backups with saved web settings or
+video lists. Set up source authorization again on that device.
 The import leaves your original files where they were.

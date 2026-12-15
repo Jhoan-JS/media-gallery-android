@@ -5,6 +5,7 @@ import android.database.Cursor;
 import android.graphics.BitmapFactory;
 import android.system.Os;
 import android.system.OsConstants;
+import net.zetetic.database.sqlcipher.SQLiteDatabase;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -14,7 +15,7 @@ import java.util.Arrays;
 /** Logical portable records only; all staging stays inside encrypted app-private storage. */
 final class GalleryBackup {
     interface Progress {void update(String message,long count)throws IOException;}
-    static final int LOGICAL_VERSION=8;
+    static final int LOGICAL_VERSION=9;
     private static final String CHANNELS="id,title,cursor,complete,newest,scan_cursor,scan_floor,scan_top,scanning";
     private static final byte[] READY="TTLAB-RESTORE-READY-2".getBytes(StandardCharsets.US_ASCII);
     private static final long MAX_MEDIA=2000000,MAX_CHANNELS=100000,MAX_MEDIA_BYTES=Integer.MAX_VALUE;
@@ -27,14 +28,17 @@ final class GalleryBackup {
             try {
                 long channels=count(state.library,"channels"),media=count(state.library,"media"),collections=count(state.library,"saved_collections");limits(channels,media);if(collections>100)throw new IOException("Demasiadas colecciones");long[] personal=PersonalBackup.counts(state.library);
                 int[] presentation=PresentationBackup.counts(state.library,media,channels);
+                PortableSettings settings=PortableSettings.capture(state);
                 long[] chunks={0},incomplete={0},missingThumb={0};
                 BackupArchive.write(output,passphrase,writer->{
                     writer.put("manifest",encode(d->{
-                        d.writeInt(LOGICAL_VERSION);string(d,state.key);d.writeLong(channels);d.writeLong(media);
+                        d.writeInt(settings.flags()==0 ? 8 : LOGICAL_VERSION);string(d,state.key);d.writeLong(channels);d.writeLong(media);
                         d.writeInt(Source.CHUNK);d.writeLong(collections);PersonalBackup.manifest(d,state.library,personal);
                         for(int value:presentation)d.writeInt(value);
+                        if(settings.flags()!=0)d.writeInt(settings.flags());
                     }));
                     if("tato".equals(state.key))writer.put("pin",pin);
+                    settings.write(writer);
                     try{byte[] account=state.vault.secret("source-account");if(account!=null)writer.put("source",account);}catch(Exception e){throw new IOException("No se pudo conservar la cuenta de origen",e);}
                     for(SavedCollection collection:state.library.collections()){checkExport(state);writer.put("collection/"+collection.id,encode(d->{d.writeInt((int)collection.id);string(d,collection.name);string(d,SavedCollection.encode(collection.filter));d.writeLong(collection.updated);}));}
                     try(Cursor c=state.library.db.rawQuery("SELECT "+CHANNELS+",remote_key FROM channels ORDER BY id",(String[])null)) {
@@ -42,7 +46,8 @@ final class GalleryBackup {
                     }
                     try(Cursor c=state.library.db.rawQuery("SELECT "+Library.COLUMNS+",offline FROM media ORDER BY channel,id",(String[])null)) {
                         while(c.moveToNext()) {
-                            checkExport(state);Item item=Item.cursor(c);checkMediaSize(state.key,item.size);boolean offline=c.getInt(11)!=0;
+                            checkExport(state);Item item=Item.cursor(c);boolean offline=c.getInt(11)!=0;
+                            checkItem(state.key,item.channel,item.size,item.revision,offline);
                             if(SourceId.local(state.key)&&!offline)throw new IOException("Falta una copia importada completa.");
                             writer.put("item/"+item.key(),encode(d->{d.writeInt(item.id);d.writeInt(item.channel);string(d,item.name);string(d,item.mime);d.writeLong(item.size);d.writeLong(item.date);d.writeInt(item.width);d.writeInt(item.height);d.writeInt(item.duration);string(d,item.revision);string(d,item.contentKey);d.writeInt(offline?1:0);}));
                             byte[] thumb=owned(state.vault,"thumb/"+item.cacheKey());
@@ -101,6 +106,7 @@ final class GalleryBackup {
             imported.db.execSQL("CREATE TABLE restore_media(channel INTEGER,id INTEGER,expected INTEGER,received INTEGER NOT NULL DEFAULT 0,wanted INTEGER,thumb INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(channel,id))");
             long[] expected={-1,-1,0},seen={0,0,0,0,0};int[] logicalVersion={0};boolean[] pin={false},account={false};PersonalBackup[] personal={null};
             PresentationBackup[] presentation={null};
+            PortableSettings settings=new PortableSettings(state.key);
             imported.db.beginTransaction();
             try {
                 BackupArchive.read(input,passphrase,(name,bytes)->{
@@ -112,7 +118,7 @@ final class GalleryBackup {
                             if(seen[2]!=1)throw new IOException("El manifiesto debe ser el primer registro");
                             DataInputStream d=data(bytes);logicalVersion[0]=d.readInt();String source;
                             if(logicalVersion[0]==2)source="tato";
-                            else if(logicalVersion[0]>=3&&logicalVersion[0]<=LOGICAL_VERSION)source=string(d,16);
+                            else if(logicalVersion[0]>=3&&logicalVersion[0]<=LOGICAL_VERSION)source=string(d,64);
                             else throw new IOException("Versión lógica desconocida");
                             if(!state.key.equals(source))throw new IOException("Este respaldo pertenece a otra fuente. Cambia a "+SourceId.label(source)+" antes de restaurarlo");
                             expected[0]=d.readLong();expected[1]=d.readLong();limits(expected[0],expected[1]);
@@ -120,11 +126,13 @@ final class GalleryBackup {
                             if(logicalVersion[0]>=6){expected[2]=d.readLong();if(expected[2]<0||expected[2]>100)throw new IOException("Recuento de colecciones inválido");}
                             if(logicalVersion[0]>=7)personal[0]=PersonalBackup.manifest(imported,d,expected[1]);
                             if(logicalVersion[0]>=8)presentation[0]=PresentationBackup.readManifest(imported,d,expected[1],expected[0]);
+                            if(logicalVersion[0]>=9)settings.expect(d.readInt());
                             end(d);return;
                         }
                         if(expected[0]<0)throw new IOException("Falta el manifiesto");
                         if(name.equals("pin")) {if(!"tato".equals(state.key))throw new IOException("Un respaldo de Telegram no puede cambiar el PIN común");if(bytes.length!=48)throw new IOException("Verificador de PIN inválido");vault.secret("pin",bytes);pin[0]=true;return;}
                         if(name.equals("source")){if(SourceId.local(state.key)||bytes.length!=64||!new String(bytes,StandardCharsets.US_ASCII).matches("[0-9a-f]{64}"))throw new IOException("Identidad de origen inválida");byte[] pinned=state.vault.secret("source-account");if(pinned!=null&&!Arrays.equals(pinned,bytes))throw new IOException("El respaldo pertenece a otra cuenta de esta fuente");vault.secret("source-account",bytes);account[0]=true;return;}
+                        if(settings.accept(name,bytes))return;
                         String[] parts=name.split("/");
                         if(personal[0]!=null&&personal[0].accept(name,bytes))return;
                         if(presentation[0]!=null&&presentation[0].accept(name,bytes))return;
@@ -138,10 +146,10 @@ final class GalleryBackup {
                         }
                         if(parts[0].equals("item")&&parts.length==3) {
                             DataInputStream d=data(bytes);int id=d.readInt(),channel=d.readInt();String title=string(d,65536),mime=string(d,256);long size=d.readLong(),date=d.readLong();int width=d.readInt(),height=d.readInt(),duration=d.readInt();String revision=string(d,16384),content=string(d,1024);int wanted=d.readInt();end(d);
-                            checkMediaSize(state.key,size);
+                            checkItem(state.key,channel,size,revision,wanted==1);
                             if(SourceId.local(state.key)&&(channel!=1||wanted!=1||revision.isEmpty()||!content.matches("[0-9a-f]{64}")))throw new IOException("Registro de archivo propio inválido");
                             if(id<=0||channel<=0||!name.equals("item/"+channel+"/"+id)||date<0||width<0||height<0||width>100000||height>100000||duration<0||!flag(wanted)||!(mime.startsWith("image/")||mime.startsWith("video/")))throw new IOException("Archivo de catálogo inválido");
-                            if(++seen[1]>expected[1]||!exists(imported,"SELECT 1 FROM channels WHERE id=?",new String[]{""+channel}))throw new IOException("Referencia de canal inválida");
+                            if(++seen[1]>expected[1]||(!SourceId.web(state.key)&&!exists(imported,"SELECT 1 FROM channels WHERE id=?",new String[]{""+channel})))throw new IOException("Referencia de canal inválida");
                             imported.put(java.util.Collections.singletonList(new Item(id,channel,title,mime,size,date,width,height,duration,revision,content)));
                             imported.db.execSQL("INSERT INTO restore_media(channel,id,expected,wanted) VALUES(?,?,?,?)",new Object[]{channel,id,(size+Source.CHUNK-1)/Source.CHUNK,wanted});return;
                         }
@@ -174,6 +182,7 @@ final class GalleryBackup {
                 if(("tato".equals(state.key)&&!pin[0])||expected[0]!=seen[0]||expected[1]!=seen[1]||expected[2]!=seen[4])throw new IOException("Respaldo lógico incompleto");
                 if("telegram".equals(state.key)&&(expected[0]>0||expected[1]>0)&&!account[0])throw new IOException("Falta la cuenta autorizada del respaldo Telegram");
                 if(exists(imported,"SELECT 1 FROM media_state s LEFT JOIN media m ON m.channel=s.channel AND m.id=s.id WHERE m.id IS NULL OR m.revision<>s.revision OR (m.mime NOT LIKE 'video/%' AND (s.position_ms<>0 OR s.duration_ms<>0 OR s.completed<>0)) LIMIT 1",(String[])null))throw new IOException("Estado sin archivo o revisión correspondiente");
+                settings.install(state,vault);
                 if(personal[0]!=null)personal[0].finish();else PersonalBackup.collections(imported);
                 if(presentation[0]!=null)presentation[0].finish();
                 long incomplete=scalar(imported,"SELECT count(*) FROM restore_media WHERE wanted=1 AND received<>expected");
@@ -187,6 +196,10 @@ final class GalleryBackup {
                         UiSource.label(context, state.key), incomplete, withoutThumb, pinSummary),seen[1]);
                 imported.db.setTransactionSuccessful();
             } finally {imported.db.endTransaction();}
+            // Scan the whole database on the restore worker, never during activity startup.
+            try(Cursor row=imported.db.rawQuery("PRAGMA quick_check(1)",(String[])null)){
+                if(!row.moveToFirst()||!"ok".equals(row.getString(0)))throw new IOException("Catálogo restaurado inválido");
+            }
             checkpoint(imported);imported.db.close();library=null;
             syncFile(new File(stage,"database.db"));syncDirectory(new File(stage,"vault/cache"));syncDirectory(new File(stage,"vault/offline"));syncDirectory(new File(stage,"vault"));syncDirectory(stage);
             assertEmpty(state);vault.secret("restore-ready",readyMarker(state.key));syncDirectory(new File(stage,"vault"));syncDirectory(stage);syncDirectory(context.getNoBackupFilesDir());ready=true;
@@ -199,22 +212,43 @@ final class GalleryBackup {
 
     /** Runs before State opens live files. Every rename can be resumed after process death. */
     static synchronized void finishRestore(Context context)throws IOException {
-        finishRestore(context,"tato");finishRestore(context,"telegram");finishRestore(context,"local");
+        for(String source:UiSource.SOURCES)finishRestore(context,source);
     }
 
     private static void finishRestore(Context context,String source)throws IOException {
         String directory=stageDirectory(source),vaultDirectory=SourceId.vault(source),suffix=SourceId.suffix(source);
-        File stage=new File(context.getNoBackupFilesDir(),directory);if(!stage.exists())return;
+        File stage=new File(context.getNoBackupFilesDir(),directory);
         File stagedVault=new File(stage,"vault"),liveVault=new File(context.getNoBackupFilesDir(),vaultDirectory),oldVault=new File(context.getNoBackupFilesDir(),"restore-old-vault"+suffix);
         File stagedDb=new File(stage,"database.db"),liveDb=context.getDatabasePath(SourceId.database(source)),oldDb=context.getDatabasePath("restore-old"+suffix+".db");
         try {
             File marker=new File(stagedVault,"restore-ready.secret");boolean markerLive=false;
             if(!marker.exists()){marker=new File(liveVault,"restore-ready.secret");markerLive=true;}
-            if(!marker.exists())return;
+            if(!marker.exists()){
+                // Before the ready marker no live file has moved. After it is
+                // removed the replacement must still open before retiring the old store.
+                if(oldVault.exists()||oldDb.exists()){
+                    verifyPublished(context,source,liveVault,liveDb);
+                    retire(context,oldVault,oldDb);
+                }
+                if(stage.exists())erase(stage);
+                return;
+            }
+            if(!stage.isDirectory())throw new IOException("Falta la etapa de restauración");
             Vault authorized=new Vault(context,markerLive?vaultDirectory:directory+"/vault");
             byte[] markerValue=authorized.secret("restore-ready");
             if(!Arrays.equals(readyMarker(source),markerValue)&&!("tato".equals(source)&&Arrays.equals(READY,markerValue)))throw new IOException("Marcador de restauración inválido");
-            if(stagedDb.exists()&&stagedVault.exists()&&!oldDb.exists()&&!oldVault.exists())assertEmpty(context,source);
+            if(stagedDb.exists()&&stagedVault.exists()&&!oldDb.exists()&&!oldVault.exists()){
+                assertEmpty(context,source);
+                // A prepared 2.44 web backup may have waited across upgrades.
+                // Its staging vault has no preferences. Preserve the live destination before any rename.
+                if(SourceId.web(source)&&!new File(stagedVault,"ui-state.secret").exists()){
+                    byte[] current=new Vault(context,vaultDirectory).secret("ui-state");
+                    if(current!=null)try {
+                        authorized.secret("ui-state",current);
+                        syncDirectory(stagedVault);
+                    } finally {Arrays.fill(current,(byte)0);}
+                }
+            }
             if(stagedDb.exists()) {
                 if(liveDb.exists()) {if(oldDb.exists())throw new IOException("Conflicto de restauración: se conservan ambos almacenes");move(liveDb,oldDb);}
                 for(String sidecarSuffix:new String[]{"-wal","-shm","-journal"}) {File sidecar=new File(liveDb.getPath()+sidecarSuffix);if(sidecar.exists())move(sidecar,new File(oldDb.getPath()+sidecarSuffix));}
@@ -222,14 +256,41 @@ final class GalleryBackup {
             if(stagedVault.exists()&&liveVault.exists()) {if(oldVault.exists())throw new IOException("Conflicto de almacenes cifrados");move(liveVault,oldVault);}
             if(stagedDb.exists())move(stagedDb,liveDb);
             if(stagedVault.exists())move(stagedVault,liveVault);
-            if(!liveDb.isFile()||!new File(liveVault,"database.key").isFile())throw new IOException("Publicación de restauración incompleta");
+            verifyPublished(context,source,liveVault,liveDb);
             syncDirectory(liveDb.getParentFile());syncDirectory(context.getNoBackupFilesDir());
             File completed=new File(liveVault,"restore-ready.secret");if(completed.exists()&&!completed.delete())throw new IOException("No se pudo finalizar el marcador de restauración");
-            syncDirectory(liveVault);erase(stage);syncDirectory(context.getNoBackupFilesDir());State.maintenance=false;
+            syncDirectory(liveVault);
+            retire(context,oldVault,oldDb);
+            erase(stage);syncDirectory(context.getNoBackupFilesDir());State.maintenance=false;
         }catch(IOException e){throw e;}catch(Exception e){throw new IOException("No se pudo completar la restauración; los archivos se conservan",e);}
     }
 
+    private static void verifyPublished(Context context,String source,File liveVault,File liveDb)throws Exception {
+        if(!liveDb.isFile()||liveDb.length()==0||!new File(liveVault,"database.key").isFile())
+            throw new IOException("Publicación de restauración incompleta");
+        Vault vault=new Vault(context,SourceId.vault(source));
+        byte[] key=vault.databaseKey();
+        // State has not opened its Library yet. Never create, repair or delete a DB during this check.
+        try {
+            System.loadLibrary("sqlcipher");
+            try(SQLiteDatabase db=SQLiteDatabase.openDatabase(liveDb.getPath(),key,null,
+                        SQLiteDatabase.OPEN_READONLY,(corrupt,error) -> { throw error; },null);
+                Cursor row=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media'",(String[])null)){
+                if(!row.moveToFirst())throw new IOException("Catálogo restaurado inválido");
+            }
+        } finally {Arrays.fill(key,(byte)0);}
+    }
+
+    private static void retire(Context context,File oldVault,File oldDb)throws IOException {
+        for(String suffix:new String[]{"-wal","-shm","-journal"})erase(new File(oldDb.getPath()+suffix));
+        erase(oldDb);
+        syncDirectory(oldDb.getParentFile());
+        erase(oldVault);
+        syncDirectory(context.getNoBackupFilesDir());
+    }
+
     private static void enter(State state,boolean restore)throws IOException {
+        if(state.liveId!=null)throw new IOException("Cierra primero la sesión web temporal");
         synchronized(State.class){if(state.maintenance)throw new IOException("Ya hay una operación de mantenimiento");state.maintenance=true;}
         try {if(SyncService.running||DownloadService.running||count(state.library,"downloads")!=0)throw new IOException("Termina o cancela las descargas y pausa la sincronización antes de continuar");if(restore)assertEmpty(state);else checkExport(state);}
         catch(Exception e){state.maintenance=false;if(e instanceof IOException)throw (IOException)e;throw new IOException("No se pudo preparar la operación",e);}
@@ -250,13 +311,22 @@ final class GalleryBackup {
         return count(library,"media")==0&&count(library,"channels")==0&&count(library,"downloads")==0
             &&count(library,"saved_collections")==0&&PersonalBackup.empty(library)&&PresentationBackup.empty(library);
     }
-    static boolean hasReady(Context c){for(String source:new String[]{"tato","telegram","local"})if(new File(c.getNoBackupFilesDir(),stageDirectory(source)+"/vault/restore-ready.secret").exists()||new File(c.getNoBackupFilesDir(),SourceId.vault(source)+"/restore-ready.secret").exists())return true;return false;}
+    static boolean hasReady(Context c){for(String source:UiSource.SOURCES)if(new File(c.getNoBackupFilesDir(),stageDirectory(source)+"/vault/restore-ready.secret").exists()||new File(c.getNoBackupFilesDir(),SourceId.vault(source)+"/restore-ready.secret").exists())return true;return false;}
     private static String stageDirectory(String source){return "restore-stage"+SourceId.suffix(source);}
     private static byte[] readyMarker(String source){return ("TTLAB-RESTORE-READY-3/"+SourceId.require(source)).getBytes(StandardCharsets.US_ASCII);}
     private static byte[] owned(Vault vault,String id)throws IOException {try{return vault.file(id).isFile()?vault.get(id):null;}catch(Exception e){throw new IOException("No se pudo verificar un archivo cifrado guardado",e);}}
     private static int expected(Item item,int index)throws IOException {if(index<0||(long)index*Source.CHUNK>=item.size)throw new IOException("Índice de bloque inválido");return (int)Math.min(Source.CHUNK,item.size-(long)index*Source.CHUNK);}
     private static int number(String text)throws IOException {try{int value=Integer.parseInt(text);if(value<0||!Integer.toString(value).equals(text))throw new NumberFormatException();return value;}catch(NumberFormatException e){throw new IOException("Identidad de registro inválida",e);}}
     private static void limits(long channels,long media)throws IOException {if(channels<0||channels>MAX_CHANNELS||media<0||media>MAX_MEDIA)throw new IOException("El catálogo supera los límites del respaldo");}
+    static void checkItem(String source,int channel,long size,String revision,boolean offline)throws IOException {
+        if(SourceId.web(source)){
+            // The provider reports metadata before resolving the stream length.
+            if(channel!=1||offline||size<0||!revision.matches("[0-9a-f]{64}"))
+                throw new IOException("Publicación web inválida");
+            if(size==0)return;
+        }
+        checkMediaSize(source,size);
+    }
     static void checkMediaSize(String source,long size)throws IOException {long maximum="tato".equals(SourceId.require(source))?MAX_MEDIA_BYTES:4L*1024*1024*1024;if(size<1||size>maximum)throw new IOException("Tamaño de archivo de respaldo inválido");}
     private static void checkState(int id,int channel,String revision,long favorite,long later,long archived,long position,long duration,long completed,long updated)throws IOException {
         if(id<=0||channel<=0||revision==null||revision.indexOf('\0')>=0||revision.getBytes(StandardCharsets.UTF_8).length>16384||(favorite!=0&&favorite!=1)||(later!=0&&later!=1)||(archived!=0&&archived!=1)||(completed!=0&&completed!=1)||position<0||duration<0||position>duration||duration>Integer.MAX_VALUE||updated<0)throw new IOException("Marcas o progreso de respaldo inválidos");

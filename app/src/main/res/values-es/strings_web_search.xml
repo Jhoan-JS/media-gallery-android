@@ -1,0 +1,20 @@
+<resources>
+    <string name="web_search_title">Búsquedas guardadas</string>
+    <string name="web_search_close">Cerrar</string>
+    <string name="web_search_tip">Guarda estas etiquetas para volver a buscarlas en un toque.</string>
+    <string name="web_search_empty">Escribe etiquetas para guardar tu primera búsqueda.</string>
+    <string name="web_search_remove_menu">Quitar…</string>
+    <string name="web_search_current">Guardar actual</string>
+    <string name="web_search_name">Nombre de la búsqueda</string>
+    <string name="web_search_save_title">Guardar búsqueda</string>
+    <string name="web_search_cancel">Cancelar</string>
+    <string name="web_search_save">Guardar</string>
+    <string name="web_search_missing">Escribe un nombre para reconocer esta búsqueda.</string>
+    <string name="web_search_duplicate">Ya hay una búsqueda con ese nombre.</string>
+    <string name="web_search_failed">No se pudo guardar la búsqueda.</string>
+    <string name="web_search_saved">Búsqueda guardada</string>
+    <string name="web_search_pick">Quitar búsqueda guardada</string>
+    <string name="web_search_confirm">¿Quitar esta búsqueda?</string>
+    <string name="web_search_remove">Quitar</string>
+    <string name="web_search_remove_failed">No se pudo quitar la búsqueda.</string>
+</resources>

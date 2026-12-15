@@ -4,7 +4,7 @@
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS"/>
     <permission android:name="local.ttlab.permission.SOURCE_SOCKETS" android:protectionLevel="signature"/>
     <queries><package android:name="${galleryPackage}"/></queries>
-    <application android:allowBackup="false" android:usesCleartextTraffic="false"
+    <application android:allowBackup="false" android:dataExtractionRules="@xml/private_data_rules" android:usesCleartextTraffic="false"
         android:appComponentFactory="local.ttlab.isolated.IsolatedApplicationFactory">
         <provider android:name="local.ttlab.official.OfficialCatalogueProvider"
             android:authorities="${applicationId}.official.catalogue" android:exported="true"

@@ -5,7 +5,7 @@
     <permission android:name="local.ttlab.permission.TELEGRAM" android:protectionLevel="signature" />
     <permission android:name="local.ttlab.permission.TELEGRAM_WEB" android:protectionLevel="signature" />
     <queries><package android:name="${galleryPackage}" /></queries>
-    <application android:label="${connectorLabel}" android:theme="@style/ConnectorTheme" android:allowBackup="false" android:fullBackupContent="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
+    <application android:label="${connectorLabel}" android:theme="@style/ConnectorTheme" android:allowBackup="false" android:dataExtractionRules="@xml/private_data_rules" android:fullBackupContent="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
         <provider android:name="local.ttlab.official.OfficialCatalogueProvider"
             android:authorities="${applicationId}.official.catalogue" android:exported="true"
             android:permission="local.ttlab.permission.TELEGRAM_WEB" android:process=":officialVideo"

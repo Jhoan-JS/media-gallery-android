@@ -473,6 +473,10 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         }
         try {
             startActivityForResult(intent, PLAYBACK);
+            if (!continueFromLastTime) {
+                library.restart(video.id);
+                persist(current -> current.restart(video.id), false);
+            }
             if (feed.enabled) {
                 feed.learn(video.topics.isEmpty() ? video.title : video.topics, 1);
                 saveFeed();

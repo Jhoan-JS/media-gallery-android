@@ -8,6 +8,24 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 public final class OfficialLibraryTest {
+    @Test public void restartClearsOnlyTheSelectedCheckpointEvenBeforeTheNextProgressEvent() throws Exception {
+        OfficialLibrary videos = new OfficialLibrary();
+        videos.record("a", 20000, 60000);
+        videos.record("b", 25000, 60000);
+        videos.restart("a");
+        OfficialLibrary restored = OfficialLibrary.decodeChecked(videos.encode());
+        assertNull(restored.checkpoint("a"));
+        assertEquals(25000, restored.resume("b", 60000));
+    }
+
+    @Test public void portableDecoderRejectsTruncatedAndTrailingBytes() throws Exception {
+        byte[] data = new OfficialLibrary().encode();
+        for (int length : new int[]{data.length - 1, data.length + 1}) {
+            org.junit.Assert.assertThrows(java.io.IOException.class, () ->
+                    OfficialLibrary.decodeChecked(java.util.Arrays.copyOf(data, length)));
+        }
+    }
+
     @Test public void preservesVersionOneProgressAndStoresTheIdentityOfAnAlbumClip() throws Exception {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {

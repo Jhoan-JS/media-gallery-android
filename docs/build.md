@@ -18,6 +18,23 @@ or Android user for testing.
 The [Android workflow](https://github.com/Jhoan-JS/media-gallery-android/actions/workflows/android.yml)
 runs this build, the viewer script tests, and the public source check.
 
+## Recovery regression checks
+
+After the quick build, start a disposable x86_64 Android emulator and use
+its serial number in the second command. The test uses a separate package
+and synthetic libraries. It needs no source accounts.
+
+~~~powershell
+gradle -PisolatedClient -PliteEdition -PuiQaAbi=x86_64 '-PqaApplicationId=local.ttlab.gallery.recoveryqa' :app:assembleDebug :app:assembleDebugAndroidTest
+./tools/check_recovery.ps1 -Serial emulator-5554 -Adb "$env:ANDROID_HOME/platform-tools/adb.exe"
+~~~
+
+Each phase runs in a new process to exercise publication and strict unlock
+after a restart. The checks include a pending Gelbooru restore from the
+previous format, saved searches, an imported PNG, chat pins, covers and
+saved video progress. The source and destination use separate directories
+on the same emulator. Test migration between devices separately.
+
 ## Tools
 
 The scripts run in Windows PowerShell. Install these tools and set

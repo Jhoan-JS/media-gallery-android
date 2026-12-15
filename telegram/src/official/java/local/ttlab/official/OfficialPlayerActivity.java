@@ -337,6 +337,8 @@ public final class OfficialPlayerActivity extends Activity {
         else updateScreenMode();
     }
 
+    // API 31–32 have no OnBackInvokedDispatcher. API 33+ registers exitPlayer in onCreate.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Override public void onBackPressed() {
         exitPlayer();
     }

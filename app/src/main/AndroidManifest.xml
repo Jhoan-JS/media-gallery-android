@@ -22,7 +22,7 @@
         <provider android:authorities="${telegramPackage}.web.bridge"/>
         <provider android:authorities="com.android.externalstorage.documents;com.android.providers.downloads.documents;com.android.providers.media.documents"/>
     </queries>
-    <application android:name=".GalleryApplication" android:label="${galleryLabel}" android:theme="@style/GalleryTheme" android:allowBackup="false" android:fullBackupContent="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
+    <application android:name=".GalleryApplication" android:label="${galleryLabel}" android:theme="@style/GalleryTheme" android:allowBackup="false" android:dataExtractionRules="@xml/private_data_rules" android:fullBackupContent="false" android:usesCleartextTraffic="false" android:supportsRtl="true">
         <activity android:name=".ConnectorAuthActivity" android:exported="true" android:permission="local.ttlab.permission.AUTHENTICATE" android:excludeFromRecents="true"/>
         <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>

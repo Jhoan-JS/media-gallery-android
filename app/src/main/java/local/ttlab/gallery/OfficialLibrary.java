@@ -80,6 +80,8 @@ final class OfficialLibrary {
         record(id, position, duration, "");
     }
 
+    void restart(String id) { progress.remove(id); }
+
     Progress checkpoint(String id) { return progress.get(id); }
 
     void record(String id, int position, int duration, String media) {
@@ -135,28 +137,33 @@ final class OfficialLibrary {
     }
 
     static OfficialLibrary decode(byte[] bytes) {
+        try { return decodeChecked(bytes); }
+        catch (IOException malformed) { return new OfficialLibrary(); }
+    }
+
+    static OfficialLibrary decodeChecked(byte[] bytes) throws IOException {
         OfficialLibrary library = new OfficialLibrary();
-        if (bytes == null || bytes.length > 256 * 1024) return library;
+        if (bytes == null || bytes.length > 256 * 1024) throw new IOException("Invalid library length");
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
             int version = in.readUnsignedByte();
-            if (version != 1 && version != 2) return library;
+            if (version != 1 && version != 2) throw new IOException("Unknown library format");
             if (in.readBoolean()) {
                 library.place = new Place(in.readUTF(), in.readUTF(), in.readUnsignedByte(), in.readUnsignedByte(),
                         in.readUTF(), in.readUnsignedShort(), in.readShort(), in.readUnsignedByte());
             }
             int saved = in.readUnsignedShort();
-            if (saved > LIMIT) return new OfficialLibrary();
+            if (saved > LIMIT) throw new IOException("Invalid video count");
             for (int i = 0; i < saved; i++) library.save(new Video(in.readUTF(), in.readUTF(), in.readInt(), ""));
             int tracked = in.readUnsignedShort();
-            if (tracked > LIMIT) return new OfficialLibrary();
+            if (tracked > LIMIT) throw new IOException("Invalid progress count");
             for (int i = 0; i < tracked; i++) {
                 String id = in.readUTF();
                 int position = in.readInt(), duration = in.readInt();
                 library.record(id, position, duration, version == 2 ? in.readUTF() : "");
             }
+            if (library.saved.size() != saved || library.progress.size() != tracked || in.read() != -1)
+                throw new IOException("Invalid saved video records");
             return library;
-        } catch (IOException malformed) {
-            return new OfficialLibrary();
         }
     }
 }
