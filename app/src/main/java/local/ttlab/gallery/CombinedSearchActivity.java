@@ -79,7 +79,7 @@ public final class CombinedSearchActivity extends SecureActivity {
         search.setImeOptions(EditorInfo.IME_ACTION_SEARCH|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         search.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);search.setSaveEnabled(false);
         search.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4096)});
-        search.setText(state.preferences.getString("query",""));
+        search.setText(state.preferences.getString(DesktopNavigation.key(DesktopSharing.isDesktop(this),"query"),""));
         searchBox.addView(search,new LinearLayout.LayoutParams(0,-2,1));
         View clear=GalleryUi.icon(this,R.drawable.ic_gallery_close,getString(R.string.lib_clear_search));
         clear.setOnClickListener(v->search.setText(""));searchBox.addView(clear);root.addView(searchBox);
@@ -208,7 +208,7 @@ public final class CombinedSearchActivity extends SecureActivity {
     private void open(CombinedSearch.Row row){
         if(loading||!visible||!State.unlocked||!biometricCurrent(unlockEpoch()))return;
         MediaFilter filter=new MediaFilter();filter.query=search.getText().toString().trim();
-        Intent viewer=new Intent(this,ViewerActivity.class).putExtra("source",row.source)
+        Intent viewer=sourceIntent(ViewerActivity.class).putExtra("source",row.source)
             .putExtra("channel",row.item.channel).putExtra("id",row.item.id).putExtra("viewer-filter",filter.bundle());
         startActivity(viewer);
     }

@@ -10,14 +10,19 @@ import android.widget.*;
 import android.text.InputType;
 
 abstract class SecureActivity extends Activity {
+    boolean desktopForwarded;
+    private boolean desktopRoot;
     State state;private FrameLayout frame;private View curtain;private AlertDialog pinDialog,privateDialog;private volatile boolean resumed;private volatile long pinEpoch;
     private android.os.CancellationSignal biometricSignal;private boolean biometricOffered;private final java.util.List<android.app.Dialog> ownedDialogs=new java.util.ArrayList<>();
     private android.window.OnBackInvokedCallback workspaceBackCallback;
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);getWindow().setHideOverlayWindows(true);
         getWindow().getDecorView().setOnApplyWindowInsetsListener((view,insets)->{android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars());view.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;});
+        desktopRoot=DesktopSharing.requested(this)&&isTaskRoot();
+        if(DesktopSharing.requested(this) && (StrictVault.locked() || !DesktopSharing.active())){finish();return;}
         if(StrictVault.locked()){super.setContentView(StrictUnlock.screen(this));return;}
-        try{String key=b!=null?b.getString("source",UiSource.key(this)):getIntent().getStringExtra("source");state=State.resolve(this,key==null?UiSource.key(this):key,getIntent().getStringExtra("web-live"));getIntent().putExtra("source",state.key);}catch(Exception error){if(getIntent().hasExtra("web-live")){finish();return;}TextView message=new TextView(this);message.setText(getString(R.string.vault_storage_error));super.setContentView(message);}
+        try{String key=b!=null?b.getString("source",UiSource.key(this)):getIntent().getStringExtra("source");state=State.resolve(this,key==null?UiSource.key(this):key,getIntent().getStringExtra("web-live"));getIntent().putExtra("source",state.key);
+            if(DesktopSharing.requested(this) && !DesktopSharing.allowed(this)){state=null;finish();return;}}catch(Exception error){if(getIntent().hasExtra("web-live")){finish();return;}TextView message=new TextView(this);message.setText(getString(R.string.vault_storage_error));super.setContentView(message);}
     }
     void content(View view){frame=new FrameLayout(this);frame.addView(view);super.setContentView(frame);}
     @Override protected void onResume(){super.onResume();resumed=true;if(state==null||frame==null)return;
@@ -47,7 +52,7 @@ abstract class SecureActivity extends Activity {
     }
     private void updateDesktopPresentation(){
         if(!DesktopSharing.requested(this))return;
-        if(!resumed||!hasWindowFocus()||isFinishing()){
+        if(!resumed||isFinishing()){
             protectDesktopWindow();
             return;
         }
@@ -64,6 +69,10 @@ abstract class SecureActivity extends Activity {
     }
     final void endDesktopPresentation(){
         protectDesktopWindow();
+        for(android.app.Dialog dialog:new java.util.ArrayList<>(ownedDialogs)) {
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            if(dialog.isShowing())dialog.dismiss();
+        }
         onDesktopPresentationEnded();
         if(frame!=null)cover();
         finish();
@@ -134,11 +143,11 @@ abstract class SecureActivity extends Activity {
         try{return state!=null&&UnlockGate.accept(epoch,pinEpoch,resumed,Profiles.active(this),isFinishing()||isDestroyed(),state.maintenance);}catch(Exception unavailable){return false;}
     }
     void trackBiometric(android.os.CancellationSignal signal){cancelBiometric();biometricSignal=signal;}
-    void trackDialog(android.app.Dialog dialog){dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);dialog.getWindow().setHideOverlayWindows(true);ownedDialogs.removeIf(old->!old.isShowing());if(!ownedDialogs.contains(dialog))ownedDialogs.add(dialog);}
+    void trackDialog(android.app.Dialog dialog){if(!DesktopSharing.allowed(this))dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);dialog.getWindow().setHideOverlayWindows(true);ownedDialogs.removeIf(old->!old.isShowing());if(!ownedDialogs.contains(dialog))ownedDialogs.add(dialog);}
     void trackPrivateDialog(AlertDialog dialog){trackDialog(dialog);if(privateDialog!=null)privateDialog.dismiss();privateDialog=dialog;}
     private void cancelBiometric(){if(biometricSignal!=null){biometricSignal.cancel();biometricSignal=null;}}
     void onUnlocked(){}
-    android.content.Intent sourceIntent(Class<?> target){return new android.content.Intent(this,target).putExtra("source",state.key);}
+    android.content.Intent sourceIntent(Class<?> target){return DesktopSharing.route(this,new android.content.Intent(this,target).putExtra("source",state.key));}
     @Override protected void onSaveInstanceState(Bundle out){if(state!=null)out.putString("source",state.key);super.onSaveInstanceState(out);}
     boolean hasWorkspaceBack(){return false;}
     boolean handleWorkspaceBack(){return false;}
@@ -159,7 +168,7 @@ abstract class SecureActivity extends Activity {
     @Override public void onBackPressed(){
         if(!hasWorkspaceBack()||!handleWorkspaceBack())super.onBackPressed();
     }
-    @Override protected void onDestroy(){DesktopSharing.detach(this);if(this instanceof DesktopLibraryActivity&&isFinishing())DesktopSharing.end(this);removeWorkspaceBack();pinEpoch++;cancelBiometric();if(pinDialog!=null)pinDialog.dismiss();if(privateDialog!=null)privateDialog.dismiss();super.onDestroy();}
+    @Override protected void onDestroy(){DesktopSharing.detach(this);if((this instanceof DesktopLibraryActivity||this instanceof WebLibraryActivity)&&desktopRoot&&!desktopForwarded&&isFinishing())DesktopSharing.end(this);removeWorkspaceBack();pinEpoch++;cancelBiometric();if(pinDialog!=null)pinDialog.dismiss();if(privateDialog!=null)privateDialog.dismiss();super.onDestroy();}
     int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     TextView text(String value,int size,int color){TextView view=new TextView(this);view.setText(value);view.setTextSize(size);view.setTextColor(color);return view;}
 }

@@ -14,7 +14,7 @@ final class PagedAdapter extends BaseAdapter implements SectionIndexer {
     private Map<String,Item> selected=Collections.emptyMap();
     private final Activity activity;private final State state;private int count,generation;private final MediaFilter filter;
     private final LinkedHashMap<Integer,List<Item>> pages=new LinkedHashMap<Integer,List<Item>>(4,0.75f,true){protected boolean removeEldestEntry(Map.Entry<Integer,List<Item>> e){return size()>4;}};
-    private final Set<Integer> pending=new HashSet<>();private volatile boolean closed;private boolean paused,fitThumbnails;private final PreviewRequests previews;
+    private final Set<Integer> pending=new HashSet<>();private volatile boolean closed,paused;private boolean fitThumbnails;private final PreviewRequests previews;
     PagedAdapter(Activity a,State s,int c,String q,int t,boolean o,int n){this(a,s,c,q,t,o,0,0,false,n);}
     PagedAdapter(Activity a,State s,int c,String q,int t,boolean o,long f,long u,boolean d,int n){this(a,s,new MediaFilter(c,q,t,o,f,u,d),n);}
     PagedAdapter(Activity a,State s,MediaFilter f,int n){activity=a;state=s;filter=f.copy();count=n;previews=new PreviewRequests(s.media,s.gridPreviews,()->!closed&&!paused&&s.unlocked,a::runOnUiThread);}
@@ -87,7 +87,12 @@ final class PagedAdapter extends BaseAdapter implements SectionIndexer {
         previews.retain(retained);
     }
     void suspend(){paused=true;previews.cancel();}
-    void resume(){paused=false;}
+    void resume(){
+        if (!paused || closed) return;
+        paused = false;
+        // Requests were cancelled while covered. Rebind tiles even if their viewport has not moved.
+        notifyDataSetChanged();
+    }
     void close(){closed=true;previews.close();pages.clear();}
     private int dp(int value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
     static final class Tile extends FrameLayout {

@@ -112,6 +112,11 @@ final class GalleryWorkspace {
             source.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(source, new LinearLayout.LayoutParams(-2, activity.dp(48)));
         }
+        if (settings != null && DesktopSharing.isDesktop(activity) && usesRail(activity.getResources().getConfiguration())) {
+            Button stop = GalleryUi.button(activity, activity.getString(R.string.desktop_stop), false);
+            stop.setOnClickListener(view -> DesktopSharing.end(activity));
+            row.addView(stop, new LinearLayout.LayoutParams(-2, activity.dp(48)));
+        }
         if (settings != null) {
             ImageButton gear = GalleryUi.icon(activity, R.drawable.ic_gallery_settings, activity.getString(R.string.lib_settings));
             gear.setOnClickListener(view -> settings.run());

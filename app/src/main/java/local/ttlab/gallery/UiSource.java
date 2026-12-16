@@ -11,9 +11,12 @@ import android.widget.ScrollView;
 
 final class UiSource {
     static final String[] SOURCES = {"tato", "telegram", WebSource.GELBOORU, WebSource.KEY, "local"};
-    private static String previousSource, switchedTo;
+    private static String previousSource, switchedTo, desktopPrevious, desktopTarget;
+
+    static void clearDesktopHistory() { desktopPrevious = desktopTarget = null; }
 
     static String key(Context context) {
+        if (DesktopSharing.isDesktop(context)) return DesktopSharing.source((SecureActivity)context);
         String key = context.getSharedPreferences("gallery-appearance", Context.MODE_PRIVATE)
                 .getString("source", "tato");
         try { return SourceId.require(key); }
@@ -21,6 +24,10 @@ final class UiSource {
     }
 
     static void remember(Context context, String key) {
+        if (DesktopSharing.isDesktop(context)) {
+            DesktopSharing.remember((SecureActivity)context, key);
+            return;
+        }
         context.getSharedPreferences("gallery-appearance", Context.MODE_PRIVATE)
                 .edit().putString("source", SourceId.require(key)).apply();
     }
@@ -78,19 +85,27 @@ final class UiSource {
     static void select(SecureActivity activity, String selected, String section, Runnable changed) {
         String key = SourceId.require(selected);
         if (!GalleryWorkspace.usable(activity) || key.equals(screenKey(activity))) return;
-        previousSource = screenKey(activity);
-        switchedTo = key;
+        if (DesktopSharing.isDesktop(activity)) {
+            desktopPrevious = screenKey(activity);
+            desktopTarget = key;
+        } else {
+            previousSource = screenKey(activity);
+            switchedTo = key;
+        }
         switchTo(activity, key, section, changed);
     }
 
     static boolean hasPrevious(SecureActivity activity) {
+        if (DesktopSharing.isDesktop(activity)) return desktopPrevious != null && screenKey(activity).equals(desktopTarget);
         return previousSource != null && screenKey(activity).equals(switchedTo);
     }
 
     static boolean back(SecureActivity activity, Runnable changed) {
         if (!GalleryWorkspace.usable(activity) || !hasPrevious(activity)) return false;
-        String key = previousSource;
-        previousSource = switchedTo = null;
+        boolean desktop = DesktopSharing.isDesktop(activity);
+        String key = desktop ? desktopPrevious : previousSource;
+        if (desktop) clearDesktopHistory();
+        else previousSource = switchedTo = null;
         switchTo(activity, key, GalleryWorkspace.LIBRARY, changed);
         return true;
     }
@@ -111,6 +126,8 @@ final class UiSource {
                 : new Intent(activity, MainActivity.class).putExtra("source", SourceId.require(key));
         intent.putExtra(GalleryWorkspace.SECTION, section);
         if (!SourceId.web(key)) intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        DesktopSharing.route(activity, intent);
         activity.startActivity(intent);
+        if (DesktopSharing.isDesktop(activity)) activity.desktopForwarded = true;
     }
 }

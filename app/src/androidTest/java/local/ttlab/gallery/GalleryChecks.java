@@ -125,6 +125,7 @@ public final class GalleryChecks extends Instrumentation {
             state.library.db.execSQL("INSERT INTO channels(id,title) VALUES(1,'Test')");
             Item video = new Item(7, 1, "sample", "video/mp4", 100, 10, 48, 48, 20, REVISION);
             state.library.put(Collections.singletonList(video));
+            verifySeparateScreens(state.library, video);
             state.library.chatFolders.pin(1, true);
             check(state.library.saveCover(video, fixture(Bitmap.CompressFormat.JPEG)));
             if (state.key.equals("tato")) {
@@ -154,6 +155,26 @@ public final class GalleryChecks extends Instrumentation {
                 check(videos.saved.containsKey("clip") && videos.resume("clip", 60000) == 20000);
             }
         }
+    }
+
+    private static void verifySeparateScreens(Library library, Item video) {
+        MediaFilter phone = new MediaFilter();
+        MediaFilter desktop = phone.copy();
+        desktop.desktop = true;
+        library.saveViewport(false, phone.key(), video, 0, -11);
+        library.saveViewport(true, desktop.key(), video, 0, -29);
+        check(library.viewport(false, phone).top == -11);
+        check(library.viewport(true, desktop).top == -29);
+
+        library.savePlayback(video, 5000, 20000, false, false);
+        phone.collection = desktop.collection = 3;
+        check(library.count(phone) == 1 && library.count(desktop) == 0);
+        library.savePlayback(video, 12000, 20000, false, true);
+        check(library.page(desktop.copy(), 0, 1).get(0).positionMs == 12000);
+        check(library.page(phone, 0, 1).get(0).positionMs == 5000);
+        library.savePlayback(video, 0, 20000, true, true);
+        check(library.count(phone) == 1 && library.count(desktop) == 0);
+        check(!library.flags(video).completed && library.flags(video, true).completed);
     }
 
     private static void check(boolean value) {

@@ -12,7 +12,9 @@
             android:grantUriPermissions="false"/>
         <activity android:name="local.ttlab.official.OfficialPlayerActivity" android:exported="true"
             android:permission="local.ttlab.permission.SOURCE_SOCKETS" android:process=":officialVideo"
-            android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+            android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <meta-data android:name="local.ttlab.official.DESKTOP_PLAYER" android:value="true"/>
+        </activity>
         <service android:name="local.ttlab.isolated.SourceWorkerService" android:exported="true"
             android:externalService="true" android:isolatedProcess="true"/>
         <service android:name="local.ttlab.isolated.SocketBrokerService" android:exported="true"

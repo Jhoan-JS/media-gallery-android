@@ -1,14 +1,15 @@
 <resources>
     <string name="desktop_title">Modo escritorio</string>
-    <string name="desktop_summary">Comparte esta biblioteca en una pantalla de scrcpy</string>
-    <string name="desktop_start">Compartir biblioteca</string>
+    <string name="desktop_summary">Comparte las bibliotecas configuradas en una pantalla de scrcpy</string>
+    <string name="desktop_start">Compartir bibliotecas</string>
     <string name="desktop_stop">Dejar de compartir</string>
-    <string name="desktop_confirm">Introduce el código que ves en scrcpy para compartir %1$s durante un máximo de 30 minutos. La computadora puede grabar lo que muestres. La sesión termina al bloquear la Galería, cerrar la pantalla o pulsar Dejar de compartir.</string>
+    <string name="desktop_confirm">Introduce el código de scrcpy para compartir las bibliotecas configuradas, incluidas las web, durante un máximo de 30 minutos. La computadora puede grabar lo que vea. Bloquea la Galería o deja de compartir para terminar.</string>
     <string name="desktop_code">Código del monitor</string>
     <string name="desktop_show_code">Introduce este código en el teléfono</string>
     <string name="desktop_code_invalid">El código venció o no coincide. Abre Modo escritorio para volver a empezar.</string>
     <string name="desktop_connect_display">Abre primero una pantalla virtual con --new-display en scrcpy.</string>
     <string name="desktop_one_display">Cierra las otras pantallas de scrcpy y vuelve a intentarlo.</string>
     <string name="desktop_display_unavailable">Android no pudo abrir la Galería en esta pantalla.</string>
-    <string name="desktop_no_media">No hay archivos en esta vista</string>
+    <string name="desktop_phone_only">Gestiona las cuentas, la seguridad y los respaldos en el teléfono.</string>
+    <string name="desktop_player_update">Actualiza el Conector de fuentes a una versión con reproducción de escritorio para ver videos de este sitio en la computadora.</string>
 </resources>

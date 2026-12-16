@@ -12,7 +12,9 @@
             android:grantUriPermissions="false"/>
         <activity android:name="local.ttlab.official.OfficialPlayerActivity" android:exported="true"
             android:permission="local.ttlab.permission.TELEGRAM_WEB" android:process=":officialVideo"
-            android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@android:style/Theme.Translucent.NoTitleBar"/>
+            android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <meta-data android:name="local.ttlab.official.DESKTOP_PLAYER" android:value="true"/>
+        </activity>
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>

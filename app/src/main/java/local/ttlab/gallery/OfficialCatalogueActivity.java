@@ -85,6 +85,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     private boolean failed;
     private boolean resumePage;
     private int duplicatePages;
+    private int savedRevision;
     private CancellationSignal request;
     private OfficialFeed feed = new OfficialFeed();
     private OfficialLibrary library = new OfficialLibrary();
@@ -92,6 +93,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     private boolean showingSaved;
     private boolean erome;
     private boolean eromeAccepted;
+    private boolean desktopNavigation;
     private Uri sourceBase;
 
     static void sourceLink(SecureActivity activity, LinearLayout rows, Runnable before) {
@@ -108,6 +110,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         if (state == null) return;
+        desktopNavigation = DesktopSharing.isDesktop(this);
         erome = "erome".equals(getIntent().getStringExtra("official_site"));
         sourceBase = erome ? BASE.buildUpon().appendPath("erome").build() : BASE;
         LinearLayout page = GalleryWorkspace.page(this);
@@ -274,7 +277,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         byte[] snapshot = feed.encode();
         origin.database.execute(() -> {
             try {
-                origin.securityVault.secret(erome ? "erome-feed" : FEED_SETTING, snapshot);
+                origin.securityVault.secret(navigationSecret(erome ? "erome-feed" : FEED_SETTING), snapshot);
             } catch (Exception failure) {
                 runOnUiThread(() -> {
                     if (GalleryWorkspace.usable(this)) android.widget.Toast.makeText(this,
@@ -284,6 +287,10 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                 java.util.Arrays.fill(snapshot, (byte) 0);
             }
         });
+    }
+
+    private String navigationSecret(String name) {
+        return desktopNavigation ? name + "-desk" : name;
     }
 
     private String categoryTitle() {
@@ -303,7 +310,8 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                     State origin = state;
                     origin.database.execute(() -> {
                         try {
-                            origin.securityVault.secret(erome ? "erome-category" : CATEGORY_SETTING, new byte[]{(byte) selection});
+                            origin.securityVault.secret(navigationSecret(erome ? "erome-category" : CATEGORY_SETTING),
+                                    new byte[]{(byte) selection});
                         } catch (Exception failure) {
                             runOnUiThread(() -> {
                                 if (GalleryWorkspace.usable(this)) {
@@ -331,18 +339,18 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         storage.execute(() -> {
             int saved = 0;
             try {
-                byte[] value = origin.securityVault.secret(erome ? "erome-category" : CATEGORY_SETTING);
+                byte[] value = origin.securityVault.secret(navigationSecret(erome ? "erome-category" : CATEGORY_SETTING));
                 if (value != null && value.length == 1 && value[0] >= 0 && value[0] < categories) {
                     saved = value[0];
                 }
             } catch (Exception ignored) { }
             int restored = saved;
             OfficialFeed restoredFeed = new OfficialFeed();
-            try { restoredFeed = OfficialFeed.decode(origin.securityVault.secret(erome ? "erome-feed" : FEED_SETTING)); }
+            try { restoredFeed = OfficialFeed.decode(origin.securityVault.secret(navigationSecret(erome ? "erome-feed" : FEED_SETTING))); }
             catch (Exception ignored) { }
             OfficialFeed savedFeed = restoredFeed;
             OfficialLibrary book = new OfficialLibrary();
-            try { book = OfficialLibrary.read(origin.securityVault, erome); }
+            try { book = OfficialLibrary.read(origin.securityVault, erome, desktopNavigation); }
             catch (Exception ignored) { }
             boolean confirmed = !erome;
             if (erome) {
@@ -453,11 +461,24 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                 && getPackageManager().checkSignatures(getPackageName(), CONNECTOR) == PackageManager.SIGNATURE_MATCH;
     }
 
+    private boolean desktopPlayerAvailable() {
+        try {
+            android.content.pm.ActivityInfo player = getPackageManager().getActivityInfo(
+                    new ComponentName(CONNECTOR, PLAYER), android.content.pm.PackageManager.GET_META_DATA);
+            return player.metaData != null && player.metaData.getBoolean("local.ttlab.official.DESKTOP_PLAYER");
+        } catch (android.content.pm.PackageManager.NameNotFoundException unavailable) { return false; }
+    }
+
     private void play(Video video, boolean continueFromLastTime) {
         if (!GalleryWorkspace.usable(this)) return;
         if (!connectorReady()) {
             status.setText(R.string.official_connector_required);
             status.setVisibility(View.VISIBLE);
+            return;
+        }
+        if (desktopNavigation && !desktopPlayerAvailable()) {
+            new SecureDialogs.Builder(this).setMessage(R.string.desktop_player_update)
+                    .setPositiveButton(android.R.string.ok, null).show();
             return;
         }
         int duration = video.seconds * 1000;
@@ -472,6 +493,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
             }
         }
         try {
+            DesktopSharing.attachPlayer(this, intent);
             startActivityForResult(intent, PLAYBACK);
             if (!continueFromLastTime) {
                 library.restart(video.id);
@@ -488,6 +510,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
 
     @Override protected void onActivityResult(int requestCode, int result, Intent data) {
         super.onActivityResult(requestCode, result, data);
+        if (requestCode == PLAYBACK && desktopNavigation) DesktopSharing.playerReturned(this);
         if (requestCode != PLAYBACK || result != RESULT_OK || data == null || state == null) return;
         String id = data.getStringExtra("video");
         int position = data.getIntExtra("position_ms", -1);
@@ -515,10 +538,14 @@ public final class OfficialCatalogueActivity extends SecureActivity {
                 return;
             }
             if (alreadySaved) {
+                savedRevision++;
                 library.saved.remove(video.id);
                 persist(current -> current.saved.remove(video.id), true);
             } else if (library.save(video)) {
-                persist(current -> current.save(video), true);
+                savedRevision++;
+                persist(current -> {
+                    if (!current.save(video)) throw new IllegalStateException("Saved video limit");
+                }, true);
             } else {
                 Toast.makeText(this, R.string.official_saved_limit, Toast.LENGTH_SHORT).show();
                 return;
@@ -545,6 +572,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         filterRow.setVisibility(show ? View.GONE : View.VISIBLE);
         if (!show) restoring = library.place;
         rebuild(false);
+        if (show) refreshSaved();
         updateFooter();
         updateWorkspaceBack();
         if (!show) startCatalogue();
@@ -571,21 +599,43 @@ public final class OfficialCatalogueActivity extends SecureActivity {
         return progress != null && !progress.media.isEmpty() ? progress.position : 0;
     }
 
-    private void persist(Consumer<OfficialLibrary> update, boolean notifyFailure) {
+    private void persist(Consumer<OfficialLibrary> update, boolean sharedSavedVideos) {
         State origin = state;
+        boolean desktop = desktopNavigation && !sharedSavedVideos;
         storage.execute(() -> {
             try {
                 if (State.maintenance) return;
-                OfficialLibrary current = OfficialLibrary.read(origin.securityVault, erome);
+                // Every window uses this executor. Re-read the authoritative record before merging a change.
+                OfficialLibrary current = OfficialLibrary.read(origin.securityVault, erome, desktop);
                 update.accept(current);
-                current.write(origin.securityVault, erome);
+                current.write(origin.securityVault, erome, desktop);
             } catch (Exception failure) {
-                if (notifyFailure) runOnUiThread(() -> {
+                if (sharedSavedVideos) runOnUiThread(() -> {
                     if (GalleryWorkspace.usable(this)) {
                         Toast.makeText(this, R.string.official_library_save_error, Toast.LENGTH_SHORT).show();
+                        refreshSaved();
                     }
                 });
             }
+        });
+    }
+
+    private void refreshSaved() {
+        if (!categoryReady || !GalleryWorkspace.usable(this)) return;
+        State origin = state;
+        int expectedRevision = savedRevision;
+        storage.execute(() -> {
+            try {
+                OfficialLibrary shared = OfficialLibrary.read(origin.securityVault, erome);
+                runOnUiThread(() -> {
+                    if (state != origin || expectedRevision != savedRevision || !GalleryWorkspace.usable(this)) return;
+                    library.replaceSavedFrom(shared);
+                    if (showingSaved) {
+                        rebuild(true);
+                        updateFooter();
+                    }
+                });
+            } catch (Exception ignored) { }
         });
     }
 
@@ -677,6 +727,7 @@ public final class OfficialCatalogueActivity extends SecureActivity {
     @Override protected void onResume() {
         super.onResume();
         startCatalogue();
+        refreshSaved();
     }
 
     @Override protected void onPause() {

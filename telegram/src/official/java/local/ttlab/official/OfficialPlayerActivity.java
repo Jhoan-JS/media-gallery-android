@@ -40,6 +40,47 @@ public final class OfficialPlayerActivity extends Activity {
     private String videoId;
     private boolean erome;
     private boolean immersive;
+    private android.os.Messenger desktopOwner;
+    private long approvedUntil;
+    private boolean resumed;
+    private final android.os.Handler desktopHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final android.os.Messenger replies = new android.os.Messenger(
+            new android.os.Handler(android.os.Looper.getMainLooper(), response -> {
+                if (response.what != 1 || !onDesktopDisplay()) {
+                    closeDesktop();
+                } else if (resumed && !isFinishing() && !isDestroyed()) {
+                    approvedUntil = android.os.SystemClock.elapsedRealtime() + 2500;
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                }
+                return true;
+            }));
+
+    private boolean onDesktopDisplay() {
+        android.view.Display display = getDisplay();
+        return desktopOwner != null && display != null && display.isValid() && display.getDisplayId() > 0
+                && (display.getFlags() & android.view.Display.FLAG_PRESENTATION) != 0
+                && "scrcpy".equals(display.getName())
+                && !getSystemService(android.app.KeyguardManager.class).isDeviceLocked();
+    }
+
+    private void closeDesktop() {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        desktopHandler.removeCallbacksAndMessages(null);
+        finish();
+    }
+
+    private void checkDesktop() {
+        if (!resumed || isFinishing()) return;
+        if (!onDesktopDisplay() || android.os.SystemClock.elapsedRealtime() > approvedUntil) {
+            closeDesktop();
+            return;
+        }
+        android.os.Message check = android.os.Message.obtain(null, 1, getDisplay().getDisplayId(), 0);
+        check.replyTo = replies;
+        try { desktopOwner.send(check); }
+        catch (android.os.RemoteException disconnected) { closeDesktop(); return; }
+        desktopHandler.postDelayed(this::checkDesktop, 750);
+    }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -54,6 +95,10 @@ public final class OfficialPlayerActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE
                 | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setHideOverlayWindows(true);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            desktopOwner = getIntent().getParcelableExtra("gallery-desktop-player", android.os.Messenger.class);
+            if (desktopOwner != null) setRecentsScreenshotEnabled(false);
+        }
         embed = "https://www.pornhub.com/embed/" + videoId;
         watchPage = erome ? EromeCatalogue.SITE + "/a/" + videoId
                 : "https://www.pornhub.com/view_video.php?viewkey=" + videoId;
@@ -345,10 +390,18 @@ public final class OfficialPlayerActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
+        if (desktopOwner != null) {
+            approvedUntil = android.os.SystemClock.elapsedRealtime() + 2500;
+            checkDesktop();
+        }
         if (player != null) player.onResume();
     }
 
     @Override protected void onPause() {
+        resumed = false;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        desktopHandler.removeCallbacksAndMessages(null);
         if (player != null) player.onPause();
         super.onPause();
     }

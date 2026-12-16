@@ -12,7 +12,6 @@ import android.os.ParcelFileDescriptor;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,19 +25,21 @@ public final class WebProvider extends ContentProvider {
     };
     private final ThreadPoolExecutor pipes = new ThreadPoolExecutor(3, 3, 20,
             TimeUnit.SECONDS, new ArrayBlockingQueue<>(4));
-    private final ConcurrentHashMap<String, CancellationSignal> transfers = new ConcurrentHashMap<>();
-    private final LinkedHashMap<String, Media> media = new LinkedHashMap<>(16, .75f, true);
+    private final ConcurrentHashMap<String, Transfer> transfers = new ConcurrentHashMap<>();
 
-    private static final class Media {
-        final long generation;
+    private static final class Transfer {
         final String live;
-        final WebNetwork.Post post;
-        final WebNetwork.Representation representation;
-        Media(long generation, String live, WebNetwork.Post post, WebNetwork.Representation representation) {
-            this.generation = generation;
+        final ParcelFileDescriptor output;
+        final CancellationSignal signal = new CancellationSignal();
+
+        Transfer(String live, ParcelFileDescriptor output) {
             this.live = live;
-            this.post = post;
-            this.representation = representation;
+            this.output = output;
+        }
+
+        void cancel() {
+            signal.cancel();
+            try { output.closeWithError("E_WEB_CANCELED"); } catch (IOException ignored) { }
         }
     }
 
@@ -74,8 +75,10 @@ public final class WebProvider extends ContentProvider {
             }
             boolean identity = path.equals(List.of("identity"));
             String token = uri.getQueryParameter("live");
-            WebSettings.Config config = settings.active(identity ? null : required(uri, "account", "[0-9a-f]{64}"), token);
-            long generation = settings.generation(config, token);
+            WebSettings.Access access = settings.access(identity ? null : required(uri, "account", "[0-9a-f]{64}"), token);
+            WebSettings.Config config = access.config;
+            WebNetwork network = access.network;
+            long generation = access.generation;
             if (identity) {
                 MatrixCursor cursor = new MatrixCursor(new String[]{"account"});
                 cursor.addRow(new Object[]{config.account});
@@ -84,7 +87,8 @@ public final class WebProvider extends ContentProvider {
             if (path.equals(List.of("search"))) {
                 if (uri.getEncodedQuery() == null || uri.getEncodedQuery().length() > 4400) throw new IllegalArgumentException();
                 int page = Integer.parseInt(required(uri, "page", "[0-9]{1,2}"));
-                WebNetwork.Page result = settings.network.search(config, generation, uri.getQueryParameter("tags"), page, signal);
+                WebNetwork.Page result = network.search(config, generation, uri.getQueryParameter("tags"), page, signal);
+                network.current(generation);
                 MatrixCursor cursor = new MatrixCursor(POSTS, result.posts.size());
                 for (WebNetwork.Post post : result.posts) {
                     cursor.addRow(new Object[]{post.id, 1, "Publicación #" + post.id, post.mime, 0L,
@@ -96,15 +100,10 @@ public final class WebProvider extends ContentProvider {
                 return cursor;
             }
             if (path.size() == 2 && "describe".equals(path.get(0))) {
-                WebNetwork.Post post = settings.network.lookup(config, generation,
+                WebNetwork.Post post = network.lookup(config, generation,
                         positiveId(path.get(1)), required(uri, "revision", "[0-9a-f]{64}"), signal);
-                WebNetwork.Representation rep = settings.network.describe(post, generation, signal);
-                settings.network.current(generation);
-                synchronized (media) {
-                    settings.network.current(generation);
-                    media.put(settings.site.id + "/" + generation + "/" + post.id + "/" + rep.version, new Media(generation, token, post, rep));
-                    if (media.size() > 8) media.remove(media.keySet().iterator().next());
-                }
+                WebNetwork.Representation rep = network.describe(post, generation, signal);
+                network.remember(post, rep, generation);
                 MatrixCursor cursor = new MatrixCursor(new String[]{"size", "version"});
                 cursor.addRow(new Object[]{rep.length, rep.version});
                 return cursor;
@@ -126,19 +125,25 @@ public final class WebProvider extends ContentProvider {
             try {
                 WebSettings gelbooru = WebSettings.get(getContext(), WebSite.GELBOORU);
                 boolean begun = "beginGelbooru".equals(method);
-                boolean changed = begun ? gelbooru.startLive(arg) : gelbooru.endLive(arg);
-                if (!begun) {
-                    synchronized (media) { media.values().removeIf(entry -> arg.equals(entry.live)); }
-                }
+                boolean changed = begun
+                        ? gelbooru.startLive(arg, extras == null ? null : extras.getBinder("owner"),
+                                () -> cancelTransfers(arg))
+                        : gelbooru.endLive(arg);
                 Bundle result = new Bundle();
                 result.putBoolean("active", changed);
                 return result;
             } catch (Exception unavailable) { return Bundle.EMPTY; }
         }
         if (!"cancel".equals(method)) throw new IllegalArgumentException("E_WEB_REQUEST");
-        CancellationSignal signal = transfers.get(arg);
-        if (signal != null) signal.cancel();
+        Transfer transfer = transfers.get(arg);
+        if (transfer != null) transfer.cancel();
         return Bundle.EMPTY;
+    }
+
+    private void cancelTransfers(String live) {
+        for (Transfer transfer : transfers.values()) {
+            if (live.equals(transfer.live)) transfer.cancel();
+        }
     }
 
     @Override public AssetFileDescriptor openAssetFile(Uri uri, String mode, CancellationSignal callerCancel)
@@ -147,8 +152,7 @@ public final class WebProvider extends ContentProvider {
             if (!"r".equals(mode)) throw new IllegalArgumentException("E_WEB_REQUEST");
             WebSettings settings = settings(uri);
             String live = uri.getQueryParameter("live");
-            WebSettings.Config config = settings.active(required(uri, "account", "[0-9a-f]{64}"), live);
-            long generation = settings.generation(config, live);
+            WebSettings.Access access = settings.access(required(uri, "account", "[0-9a-f]{64}"), live);
             List<String> parts = uri.getPathSegments();
             if (parts.size() != 2) throw new IllegalArgumentException("E_WEB_REQUEST");
             boolean thumb = "thumb".equals(parts.get(0));
@@ -160,19 +164,19 @@ public final class WebProvider extends ContentProvider {
             int length = thumb ? 0 : Integer.parseInt(required(uri, "length", "[0-9]{1,6}"));
             if (!thumb && (length < 1 || length > WebPolicy.RANGE)) throw new IllegalArgumentException("E_WEB_RANGE");
             String version = thumb ? "" : required(uri, "version", "[0-9a-f]{64}");
-            CancellationSignal signal = new CancellationSignal();
             if (callerCancel != null) callerCancel.throwIfCanceled();
             ParcelFileDescriptor[] pair = ParcelFileDescriptor.createReliablePipe();
-            if (transfers.putIfAbsent(token, signal) != null) {
+            Transfer transfer = new Transfer(live, pair[1]);
+            if (transfers.putIfAbsent(token, transfer) != null) {
                 pair[0].close();
                 pair[1].close();
                 throw new IOException("E_WEB_REQUEST");
             }
             try {
-                pipes.execute(() -> write(pair[1], settings, config, generation, signal, token,
-                        id, revision, thumb, version, offset, length));
-            } catch (RuntimeException rejected) {
-                transfers.remove(token, signal);
+                access.network.current(access.generation);
+                pipes.execute(() -> write(transfer, access, token, id, revision, thumb, version, offset, length));
+            } catch (IOException | RuntimeException rejected) {
+                transfers.remove(token, transfer);
                 pair[0].close();
                 pair[1].close();
                 throw new IOException("E_WEB_BUSY");
@@ -185,31 +189,29 @@ public final class WebProvider extends ContentProvider {
         return openAssetFile(uri, mode, null);
     }
 
-    private void write(ParcelFileDescriptor output, WebSettings settings, WebSettings.Config config,
-                       long generation, CancellationSignal signal, String token, int id, String revision,
+    private void write(Transfer transfer, WebSettings.Access access, String token, int id, String revision,
                        boolean thumb, String version, long offset, int length) {
+        WebNetwork network = access.network;
+        long generation = access.generation;
+        CancellationSignal signal = transfer.signal;
         try {
             byte[] bytes;
             if (thumb) {
-                WebNetwork.Post post = settings.network.lookup(config, generation, id, revision, signal);
-                bytes = settings.network.thumbnail(post, generation, signal);
+                WebNetwork.Post post = network.lookup(access.config, generation, id, revision, signal);
+                bytes = network.thumbnail(post, generation, signal);
             } else {
-                Media found;
-                synchronized (media) { found = media.get(settings.site.id + "/" + generation + "/" + id + "/" + version); }
-                if (found == null || found.generation != generation || !revision.equals(found.post.revision)) {
-                    throw new IOException("E_WEB_REOPEN");
-                }
-                bytes = settings.network.range(found.post, found.representation, generation, offset, length, signal);
+                bytes = network.describedRange(id, version, revision, generation, offset, length, signal);
             }
-            settings.network.current(generation);
-            if (!getContext().getSystemService(android.os.UserManager.class).isUserForeground()) throw new SecurityException("E_WEB_CALLER");
+            network.current(generation);
+            if (!getContext().getSystemService(android.os.UserManager.class).isUserForeground())
+                throw new SecurityException("E_WEB_CALLER");
             signal.throwIfCanceled();
-            try (OutputStream stream = new ParcelFileDescriptor.AutoCloseOutputStream(output)) {
+            try (OutputStream stream = new ParcelFileDescriptor.AutoCloseOutputStream(transfer.output)) {
                 stream.write(bytes);
             }
         } catch (Exception failed) {
-            try { output.closeWithError(error(failed)); } catch (IOException ignored) { }
-        } finally { transfers.remove(token, signal); }
+            try { transfer.output.closeWithError(error(failed)); } catch (IOException ignored) { }
+        } finally { transfers.remove(token, transfer); }
     }
 
     private static int positiveId(String raw) {

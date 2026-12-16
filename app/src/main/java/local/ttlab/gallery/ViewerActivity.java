@@ -47,7 +47,8 @@ public final class ViewerActivity extends SecureActivity {
     @Override public void onCreate(Bundle b){
         super.onCreate(b);if(state==null)return;
         currentChannel=b==null?getIntent().getIntExtra("channel",0):b.getInt("viewer-channel",getIntent().getIntExtra("channel",0));currentId=b==null?getIntent().getIntExtra("id",0):b.getInt("viewer-id",getIntent().getIntExtra("id",0));wantsPlay=b==null||b.getBoolean("viewer-play",true);
-        try{Bundle snapshot=getIntent().getBundleExtra("viewer-filter");String savedFilter=b==null||snapshot!=null?null:state.preferences.getString("viewer-filter",null);filter=snapshot!=null?MediaFilter.from(snapshot):savedFilter!=null?SavedCollection.decode(savedFilter):defaultFilter();}catch(RuntimeException invalid){filter=defaultFilter();}
+        try{Bundle snapshot=getIntent().getBundleExtra("viewer-filter");String savedFilter=b==null||snapshot!=null?null:state.preferences.getString(DesktopSharing.isDesktop(this)?"desktop-viewer-filter":"viewer-filter",null);filter=snapshot!=null?MediaFilter.from(snapshot):savedFilter!=null?SavedCollection.decode(savedFilter):defaultFilter();}catch(RuntimeException invalid){filter=defaultFilter();}
+        filter.desktop=DesktopSharing.isDesktop(this);
         keys=validKeys(b==null?getIntent().getLongArrayExtra("viewer-keys"):b.getLongArray("viewer-keys"));
         FrameLayout body=new FrameLayout(this);body.setBackgroundColor(android.graphics.Color.BLACK);image=new ZoomImage(this,direction->move(direction));image.setTag("viewer-image");image.setFocusable(true);image.setOnClickListener(v->setControlsVisible(videoOverlay.getVisibility()!=View.VISIBLE));body.addView(image,new FrameLayout.LayoutParams(-1,-1));
         surface=new SurfaceView(this);surface.setSecure(!DesktopSharing.allowed(this));surface.setVisibility(View.GONE);body.addView(surface,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));body.addOnLayoutChangeListener((v,l,t,r,bt,ol,ot,or,ob)->{fitVideo();fitImage();});initVideoGestures();
@@ -55,7 +56,7 @@ public final class ViewerActivity extends SecureActivity {
         videoOverlay=new FrameLayout(this);videoOverlay.setTag("video-overlay");body.addView(videoOverlay,new FrameLayout.LayoutParams(-1,-1));
         LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);bar.setPadding(dp(8),dp(4),dp(8),dp(4));bar.setMinimumHeight(dp(56));bar.setBackgroundColor(0xbc141715);topBar=bar;bar.addOnLayoutChangeListener((v,l,t,r,bt,ol,ot,or,ob)->{fitImage();fitVideo();});
         ImageButton back=GalleryUi.icon(this,R.drawable.ic_viewer_back,getString(R.string.view_library_back));back.setOnClickListener(v->finish());bar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));LinearLayout heading=new LinearLayout(this);heading.setOrientation(LinearLayout.VERTICAL);heading.setPadding(dp(8),0,dp(8),0);title=GalleryUi.text(this,getString(R.string.view_file),17,getColor(R.color.gallery_foreground));title.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);heading.addView(title);heading.addView(GalleryUi.text(this,UiSource.label(this, state.key),12,getColor(R.color.gallery_muted)));bar.addView(heading,new LinearLayout.LayoutParams(0,-2,1));more=GalleryUi.icon(this,R.drawable.ic_gallery_more,getString(R.string.view_file_options));more.setOnClickListener(v->showOptions());bar.addView(more,new LinearLayout.LayoutParams(dp(48),dp(48)));videoOverlay.addView(bar,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
-        if(DesktopSharing.requested(this))more.setVisibility(View.GONE);
+
         surface.getHolder().addCallback(new SurfaceHolder.Callback(){public void surfaceCreated(SurfaceHolder h){surfaceReady=true;startVideo();}public void surfaceChanged(SurfaceHolder h,int f,int w,int height){}public void surfaceDestroyed(SurfaceHolder h){surfaceReady=false;if(player!=null&&prepared&&!awaitingSeek)try{resumePosition=PlaybackProgress.resume(player.getCurrentPosition(),player.getDuration(),playbackCompleted);}catch(IllegalStateException ignored){}persistPlayback();releaseVideo();}});
         centerControls=new LinearLayout(this);centerControls.setTag("video-center-controls");centerControls.setGravity(Gravity.CENTER);centerControls.setVisibility(View.GONE);play=GalleryUi.icon(this,R.drawable.ic_viewer_play,getString(R.string.view_play));play.setEnabled(false);play.setPadding(dp(20),dp(20),dp(20),dp(20));play.setBackground(GalleryUi.background(0xc0000000,dp(36)));centerControls.addView(play,new LinearLayout.LayoutParams(dp(72),dp(72)));videoOverlay.addView(centerControls,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));play.setOnClickListener(v->togglePlay());play.setOnTouchListener((v,e)->videoTouch(e,true));
         LinearLayout footer=new LinearLayout(this);footer.setOrientation(LinearLayout.VERTICAL);footer.setBackgroundColor(0xbc141715);bottomBar=footer;footer.addOnLayoutChangeListener((v,l,t,r,bt,ol,ot,or,ob)->{fitImage();fitVideo();});transport=new LinearLayout(this);transport.setGravity(Gravity.CENTER_VERTICAL);transport.setPadding(dp(16),0,dp(16),dp(4));transport.setVisibility(View.GONE);
@@ -128,7 +129,7 @@ public final class ViewerActivity extends SecureActivity {
     private void levelOptions(){GalleryUi.menu(this,getString(R.string.view_video_controls),new String[]{getString(R.string.view_window_brightness),getString(R.string.view_video_volume),getString(R.string.view_gesture_help)},n->{if(n==2){android.app.AlertDialog guide=new SecureDialogs.Builder(this).setTitle(getString(R.string.view_gesture_title)).setMessage(getString(R.string.view_gesture_text)).setPositiveButton(getString(R.string.view_close),null).create();trackPrivateDialog(guide);guide.show();return;}SeekBar slider=new SeekBar(this);slider.setMax(100);slider.setProgress(Math.round((n==0?brightness():videoVolume)*100));slider.setContentDescription(n==0?getString(R.string.view_window_brightness):getString(R.string.view_video_volume));slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar s){}public void onStopTrackingTouch(SeekBar s){}public void onProgressChanged(SeekBar s,int value,boolean user){if(user)adjustLevel(n==0?-1:1,value/100f);}});android.app.AlertDialog dialog=new SecureDialogs.Builder(this).setTitle(n==0?getString(R.string.view_window_brightness):getString(R.string.view_video_volume)).setView(slider).setPositiveButton(getString(R.string.view_close),null).create();trackPrivateDialog(dialog);dialog.show();});}
     private void zoomVideo(float factor){videoZoom=Math.max(1,Math.min(4,factor));surface.setScaleX(videoZoom);surface.setScaleY(videoZoom);if(videoZoom==1){surface.setTranslationX(0);surface.setTranslationY(0);}}
     private void showOptions(){
-        if(DesktopSharing.requested(this))return;
+
         if(!previewActive||!state.unlocked)return;
         stopBoost();
         Item opened=item;
@@ -381,7 +382,9 @@ public final class ViewerActivity extends SecureActivity {
     @Override protected void onResume(){super.onResume();if(isFinishing())return;previewActive=true;if(state!=null&&state.unlocked)load();}
     @Override void onDesktopPresentationEnded(){persistPlayback();previewActive=false;cancelRequest();if(surface!=null)surface.setVisibility(View.GONE);releaseVideo();}
     @Override void onUnlocked(){if(previewActive)load();}
-    private void load(){
+    private boolean retriedStartup;
+    private void load(){retriedStartup=false;loadAttempt();}
+    private void loadAttempt(){
         if(closed||!previewActive||state==null||!state.unlocked)return;
         undo.clear();persistPlayback();cancelRequest();releaseVideo();loadStarted=android.os.SystemClock.elapsedRealtime();readyMillis=frameMillis=-1;final int generation=epoch;final int channel=currentChannel,id=currentId;final State origin=state;
         item=null;flagEdits.clear();before=after=null;openedQueued=false;viewedQueued=false;watch=new PlaybackWatch();loading=true;loadFailed=false;awaitingSeek=false;image.clear();surface.setVisibility(View.GONE);image.setVisibility(View.VISIBLE);gestureLayer.setVisibility(View.GONE);centerControls.setVisibility(View.GONE);transport.setVisibility(View.GONE);progress.setVisibility(View.VISIBLE);skipFeedback.setVisibility(View.GONE);title.setText(getString(R.string.view_file));status.setMaxLines(2);status.setText(getString(R.string.view_loading_file));status.setVisibility(View.VISIBLE);showControls();
@@ -400,7 +403,7 @@ public final class ViewerActivity extends SecureActivity {
             if(!filter.stackKey.isEmpty()&&(found==null||!filter.stackKey.equals(found.contentKey)||!filter.stackMime.equals(found.mime)||filter.stackSize!=found.size)){
                 runOnUiThread(()->{if(!closed&&previewActive&&origin.unlocked&&epoch==generation){showError();status.setText(getString(R.string.view_stack_changed));}});return;
             }
-            if(found==null)throw new java.io.IOException("Archivo no disponible");Library.Flags flags=origin.library.flags(found);float speed;try{speed=PlayerControls.speed(Float.parseFloat(origin.library.setting("player-speed","1")));}catch(NumberFormatException invalid){speed=1;}final float selectedSpeed=speed;boolean viewed=found.video()&&origin.library.viewed(found),offline=found.video()&&origin.library.offline(found);
+            if(found==null)throw new java.io.IOException("Archivo no disponible");Library.Flags flags=origin.library.flags(found,DesktopSharing.isDesktop(this));float speed;try{speed=PlayerControls.speed(Float.parseFloat(origin.library.setting("player-speed","1")));}catch(NumberFormatException invalid){speed=1;}final float selectedSpeed=speed;boolean viewed=found.video()&&origin.library.viewed(found),offline=found.video()&&origin.library.offline(found);
             runOnUiThread(()->{if(closed||!previewActive||!origin.unlocked||epoch!=generation)return;item=found;savedVideo=offline;playbackSpeed=selectedSpeed;favoriteValue=flags.favorite;laterValue=flags.later;archivedValue=flags.archived;resumePosition=PlaybackProgress.resume(flags.position,flags.duration,flags.completed);playbackCompleted=flags.completed;viewedQueued=viewed;title.setText(found.label(this));status.setText(metadata());resolveNeighbors();if(found.video()){image.setVisibility(View.GONE);surface.setVisibility(View.VISIBLE);gestureLayer.setVisibility(View.VISIBLE);centerControls.setVisibility(View.VISIBLE);transport.setVisibility(View.VISIBLE);seek.setVisibility(View.VISIBLE);startVideo();}else{fitImage();decodeImage(found,generation,origin);}});
         }catch(Exception error){runOnUiThread(()->{if(!closed&&previewActive&&epoch==generation){showError(error);}});}});
     }
@@ -526,7 +529,7 @@ public final class ViewerActivity extends SecureActivity {
     private void persistPlayback(){
         if(item==null||!item.video()||player==null||!prepared||awaitingSeek)return;
         try{final Item opened=item;final State origin=state;final int generation=epoch;final int duration=player.getDuration(),position=PlaybackProgress.checkpoint(player.getCurrentPosition(),duration);final boolean completed=playbackCompleted;if(duration<=0)return;
-            origin.database.execute(()->{try{origin.library.savePlayback(opened,position,duration,completed);}catch(Exception error){runOnUiThread(()->{if(current(generation,opened))status.setText(getString(R.string.view_progress_not_saved, metadata()));});}});
+            origin.database.execute(()->{try{origin.library.savePlayback(opened,position,duration,completed,DesktopSharing.isDesktop(this));}catch(Exception error){runOnUiThread(()->{if(current(generation,opened))status.setText(getString(R.string.view_progress_not_saved, metadata()));});}});
         }catch(IllegalStateException ignored){}
     }
     private boolean openedQueued;
@@ -560,6 +563,17 @@ public final class ViewerActivity extends SecureActivity {
     private void showError(Throwable cause){
         if(closed)return;
         Throwable failure=cause!=null?cause:video instanceof BufferedMediaSource?((BufferedMediaSource)video).failure():null;
+        if(loading && !retriedStartup && previewActive && ConnectionRetry.retryable(failure)){
+            retriedStartup=true;
+            cancelRequest();
+            releaseVideo();
+            int retryEpoch=epoch;
+            handler.postDelayed(()->{
+                if(epoch==retryEpoch && !closed && previewActive && state.unlocked
+                        && (!DesktopSharing.requested(this)||DesktopSharing.allowed(this)))loadAttempt();
+            },300);
+            return;
+        }
         persistPlayback();cancelRequest();releaseVideo();loading=false;loadFailed=true;progress.setVisibility(View.GONE);
         status.setMaxLines(4);status.setVisibility(View.VISIBLE);
         status.setText(SourceId.web(state.key)?WebSource.message(this, failure):ConnectionMessage.describe(this, failure, state.key));
@@ -591,7 +605,7 @@ public final class ViewerActivity extends SecureActivity {
         }
         super.onStop();
     }
-    @Override protected void onSaveInstanceState(Bundle out){if(state==null||state.liveId!=null){super.onSaveInstanceState(out);return;}persistPlayback();out.putInt("viewer-channel",currentChannel);out.putInt("viewer-id",currentId);out.putBoolean("viewer-play",wantsPlay);if(filter!=null&&filter.stackKey.isEmpty())try{state.preferences.edit().putString("viewer-filter",SavedCollection.encode(filter)).apply();}catch(RuntimeException unavailable){}out.remove("viewer-filter");if(keys!=null)out.putLongArray("viewer-keys",keys);super.onSaveInstanceState(out);}
+    @Override protected void onSaveInstanceState(Bundle out){if(state==null||state.liveId!=null){super.onSaveInstanceState(out);return;}persistPlayback();out.putInt("viewer-channel",currentChannel);out.putInt("viewer-id",currentId);out.putBoolean("viewer-play",wantsPlay);if(filter!=null&&filter.stackKey.isEmpty())try{state.preferences.edit().putString(DesktopSharing.isDesktop(this)?"desktop-viewer-filter":"viewer-filter",SavedCollection.encode(filter)).apply();}catch(RuntimeException unavailable){}out.remove("viewer-filter");if(keys!=null)out.putLongArray("viewer-keys",keys);super.onSaveInstanceState(out);}
     @Override protected void onDestroy(){undo.clear();closed=true;cancelRequest();handler.removeCallbacksAndMessages(null);releaseVideo();if(image!=null)image.clear();frames.shutdownNow();worker.shutdownNow();super.onDestroy();}
 
     private static final class ZoomImage extends ImageView {

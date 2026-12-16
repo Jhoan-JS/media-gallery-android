@@ -8,10 +8,12 @@ Keystore. Imports create an encrypted copy and leave the original file
 where you picked it. Gallery disables Android app backups and uses
 `FLAG_SECURE` on private screens.
 
-[Desktop mode](desktop.md) allows a temporary screen-sharing session for one
-library on a scrcpy display. It requires confirmation on the phone and is
-unavailable in strict mode. The computer can record anything shown there.
-PIN, connection setup, and settings windows keep their capture protection.
+[Desktop mode](desktop.md) lets one paired scrcpy display browse the libraries
+you have configured, including web sources. Confirm the session on the phone
+only if you trust the computer. It can record media, searches and dialogs
+shown there. Manage the PIN, connections, backups and strict mode on the
+phone. Strict mode disables desktop sharing. Desktop navigation and playback
+positions are local to the device and separate from the phone's positions.
 
 In standard mode, the PIN and optional biometrics lock the interface.
 Gallery can still access the storage key to finish downloads after you

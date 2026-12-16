@@ -4,7 +4,9 @@ import java.util.concurrent.*;
 final class State {
     private static State instance,telegram,local,web,gelbooru;private static boolean restoresChecked;
     final String key,liveId;final android.content.SharedPreferences preferences;
-    private static State liveGelbooru;
+    private static final State[] liveGelbooru = new State[2];
+    private static final ExecutorService webSessions = Executors.newSingleThreadExecutor(r ->
+            new Thread(r,"gallery-web-sessions"));
     final WebCatalogue webCatalogue;
     final Library library;final Vault vault,securityVault;final Source source;final MediaCache media;final VisualIndex visual;
     final ThreadPoolExecutor gridPreviews=new ThreadPoolExecutor(2,2,10,TimeUnit.SECONDS,new ArrayBlockingQueue<Runnable>(128),r->{Thread t=new Thread(r,"gallery-grid-preview");t.setPriority(Thread.MIN_PRIORITY);return t;});
@@ -34,29 +36,65 @@ final class State {
         media=new MediaCache(c,vault,source,library,liveId!=null);media.visual=visual;
         if(SourceId.local(key)){LocalFiles.prepare(this);database.execute(()->{try{LocalFiles.cleanup(this);}catch(Exception pending){/* Keep the journal to retry on the next import. */}});}
     }
-    static synchronized State startWebLive(Context context, State saved)throws Exception{
-        if(!WebSource.GELBOORU.equals(saved.key))throw new IllegalArgumentException();
-        State next=new State(context.getApplicationContext(),saved.key,saved);
-        try{((WebSource)next.source).beginLive();}
-        catch(Exception unavailable){endWebLive(next);throw unavailable;}
-        liveGelbooru=next;return next;
-    }
-    static synchronized State resolve(Context context,String key,String live)throws Exception{
-        StrictVault.requireAccess();
-        if(live==null)return get(context,key);
-        if(liveGelbooru==null||!liveGelbooru.key.equals(key)||!liveGelbooru.liveId.equals(live)){
-            throw new java.io.IOException("La sesión de Gelbooru terminó");
+    private static int webScreen(Context context) { return DesktopSharing.isDesktop(context) ? 1 : 0; }
+
+    static State startWebLive(Context context, State saved)throws Exception {
+        if (!WebSource.GELBOORU.equals(saved.key)) throw new IllegalArgumentException();
+        int screen = webScreen(context);
+        State next = new State(context.getApplicationContext(),saved.key,saved);
+        Future<?> opening;
+        synchronized (State.class) {
+            if (!unlocked || (screen == 1 && !DesktopSharing.allowed((SecureActivity)context))) {
+                endWebLive(next);
+                throw new SecurityException("La sesión de Gelbooru terminó");
+            }
+            endWebLive(liveGelbooru[screen]);
+            liveGelbooru[screen] = next;
+            // The single queue closes older sessions before allocating their replacement.
+            opening = webSessions.submit(() -> { ((WebSource)next.source).beginLive(); return null; });
         }
-        return liveGelbooru;
+        try {
+            opening.get();
+        } catch (ExecutionException unavailable) {
+            endWebLive(next);
+            Throwable cause = unavailable.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            throw unavailable;
+        } catch (InterruptedException interrupted) {
+            endWebLive(next);
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        }
+        synchronized (State.class) {
+            if (liveGelbooru[screen] != next) throw new java.io.IOException("La sesión de Gelbooru terminó");
+            return next;
+        }
     }
-    static synchronized void endWebLive(State session){
-        if(session==null||session.liveId==null||session.database.isShutdown())return;
-        if(liveGelbooru==session)liveGelbooru=null;
+
+    static synchronized State resolve(Context context,String key,String live)throws Exception {
+        StrictVault.requireAccess();
+        if (live == null) return get(context,key);
+        State session = liveGelbooru[webScreen(context)];
+        if (session == null || !session.key.equals(key) || !session.liveId.equals(live))
+            throw new java.io.IOException("La sesión de Gelbooru terminó");
+        return session;
+    }
+
+    static synchronized void endDesktopWebLive() { endWebLive(liveGelbooru[1]); }
+
+    static synchronized void endWebLiveSessions() {
+        for (State session : liveGelbooru) endWebLive(session);
+    }
+
+    static synchronized void endWebLive(State session) {
+        if (session == null || session.liveId == null || session.database.isShutdown()) return;
+        for (int screen = 0; screen < liveGelbooru.length; screen++)
+            if (liveGelbooru[screen] == session) liveGelbooru[screen] = null;
         session.gridPreviews.shutdownNow();
         session.thumbnails.shutdownNow();
         session.media.clearMemory();
-        session.database.execute(()->{
-            ((WebSource)session.source).endLive();
+        webSessions.execute(() -> ((WebSource)session.source).endLive());
+        session.database.execute(() -> {
             session.media.clearMemory();
             session.library.db.close();
         });

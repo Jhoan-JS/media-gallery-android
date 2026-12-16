@@ -29,8 +29,37 @@ final class DesktopSharing {
     private DesktopSharing() {}
 
     static boolean requested(SecureActivity activity) {
-        return (activity instanceof DesktopLibraryActivity || activity instanceof ViewerActivity)
-                && activity.getIntent().hasExtra(EXTRA_SESSION);
+        return isDesktop(activity);
+    }
+
+    static boolean isDesktop(android.content.Context context) {
+        if (!(context instanceof SecureActivity)) return false;
+        SecureActivity activity = (SecureActivity) context;
+        return activity instanceof DesktopLibraryActivity || (activity.getClass() != MainActivity.class
+                && activity.getIntent().hasExtra(EXTRA_SESSION));
+    }
+
+    static Intent route(SecureActivity activity, Intent intent) {
+        if (!isDesktop(activity)) return intent;
+        if (intent.getComponent() != null && MainActivity.class.getName().equals(intent.getComponent().getClassName()))
+            intent.setClass(activity, DesktopLibraryActivity.class);
+        return intent.putExtra(EXTRA_SESSION, activity.getIntent().getStringExtra(EXTRA_SESSION));
+    }
+
+    static String source(SecureActivity activity) {
+        return session == null ? "tato" : session.selected;
+    }
+
+    static void remember(SecureActivity activity, String source) {
+        if (session == null || !allowed(activity) || !DesktopGrant.supportsSource(source)) return;
+        session.selected = source;
+        try {
+            activity.state.securityVault.secret("desktop-source", source.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        } catch (Exception ignored) { /* Keep the choice for this session. */ }
+    }
+
+    static void phoneOnly(SecureActivity activity) {
+        hint(activity, R.string.desktop_phone_only);
     }
 
     static boolean settingsAvailable(SecureActivity activity) {
@@ -102,7 +131,7 @@ final class DesktopSharing {
         input.setSaveEnabled(false);
         input.setImportantForAutofill(android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         new SecureDialogs.Builder(activity).setTitle(R.string.desktop_title)
-                .setMessage(activity.getString(R.string.desktop_confirm, UiSource.label(activity, pending.grant.source)))
+                .setMessage(activity.getString(R.string.desktop_confirm))
                 .setView(input)
                 .setNegativeButton(android.R.string.cancel, (dialog, which) -> { if (session == pending) end(); })
                 .setPositiveButton(R.string.desktop_start, (dialog, which) -> start(activity, pending, input.getText().toString()))
@@ -123,7 +152,11 @@ final class DesktopSharing {
             return;
         }
         DesktopGrant grant = new DesktopGrant(pending.grant.token, source, displayId, SystemClock.elapsedRealtime() + SESSION_MS);
-        Intent launch = activity.sourceIntent(DesktopLibraryActivity.class)
+        try {
+            byte[] saved = activity.state.securityVault.secret("desktop-source");
+            if (saved != null) pending.selected = SourceId.require(new String(saved, java.nio.charset.StandardCharsets.US_ASCII));
+        } catch (Exception ignored) { /* Start in the current library. */ }
+        Intent launch = activity.sourceIntent(DesktopLibraryActivity.class).putExtra("source", pending.selected)
                 .putExtra(EXTRA_SESSION, grant.token)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
         if (!canLaunch(activity, displayId, launch)) {
@@ -187,6 +220,38 @@ final class DesktopSharing {
                         display.getDisplayId(), SystemClock.elapsedRealtime()) && unlocked(activity);
     }
 
+    // The connector owns a separate window. Authorize only this playback on the paired display.
+    static void attachPlayer(SecureActivity owner, Intent intent) {
+        if (!isDesktop(owner)) return;
+        if (!allowed(owner)) throw new SecurityException("Desktop session ended");
+        Session granted = session;
+        granted.playerUntil = SystemClock.elapsedRealtime() + 5000;
+        android.os.Messenger bridge = new android.os.Messenger(new Handler(Looper.getMainLooper(), request -> {
+            if (request.replyTo == null) return true;
+            boolean valid = session == granted && request.arg1 == granted.grant.displayId && allowed(owner);
+            try {
+                if (valid) {
+                    granted.player = request.replyTo;
+                    granted.playerUntil = SystemClock.elapsedRealtime() + 2500;
+                }
+                request.replyTo.send(android.os.Message.obtain(null, valid ? 1 : 0));
+            } catch (android.os.RemoteException ignored) { /* Player closed. */ }
+            return true;
+        }));
+        intent.putExtra("gallery-desktop-player", bridge);
+    }
+
+    static boolean playingOnDesktop() {
+        return active() && session.playerUntil > SystemClock.elapsedRealtime();
+    }
+
+    static void playerReturned(SecureActivity owner) {
+        if (session != null && session.grant.token.equals(owner.getIntent().getStringExtra(EXTRA_SESSION))) {
+            session.playerUntil = 0;
+            session.player = null;
+        }
+    }
+
     static void track(SecureActivity activity) {
         if (session != null) session.windows.add(activity);
     }
@@ -206,7 +271,12 @@ final class DesktopSharing {
         ending.main.removeCallbacks(ending.expire);
         ending.displays.unregisterDisplayListener(ending);
         ending.closePairingWindow();
-        for (SecureActivity window : ending.windows) window.endDesktopPresentation();
+        if (ending.player != null) try {
+            ending.player.send(android.os.Message.obtain(null, 0));
+        } catch (android.os.RemoteException ignored) { /* Player closed. */ }
+        UiSource.clearDesktopHistory();
+        for (SecureActivity window : new java.util.ArrayList<>(ending.windows)) window.endDesktopPresentation();
+        State.endDesktopWebLive();
     }
 
     private static void hint(SecureActivity activity, int message) {
@@ -217,7 +287,10 @@ final class DesktopSharing {
         final DisplayManager displays;
         DesktopGrant grant;
         final String code = String.format(Locale.ROOT, "%06d", RANDOM.nextInt(1_000_000));
+        String selected;
         boolean confirmed;
+        android.os.Messenger player;
+        long playerUntil;
         DesktopPairingActivity pairing;
         final Set<SecureActivity> windows = new LinkedHashSet<>();
         final Handler main = new Handler(Looper.getMainLooper());
@@ -226,6 +299,7 @@ final class DesktopSharing {
         Session(DisplayManager displays, DesktopGrant grant) {
             this.displays = displays;
             this.grant = grant;
+            selected = grant.source;
         }
 
         void closePairingWindow() {

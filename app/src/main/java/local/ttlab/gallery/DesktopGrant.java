@@ -13,11 +13,11 @@ final class DesktopGrant {
     }
 
     static boolean supportsSource(String source) {
-        return "local".equals(source) || "tato".equals(source) || "telegram".equals(source);
+        return "local".equals(source) || "tato".equals(source) || "telegram".equals(source) || SourceId.web(source);
     }
 
     boolean allows(String requested, String library, int display, long now) {
         return displayId > 0 && displayId == display && now < expiresAt
-                && supportsSource(source) && source.equals(library) && token.equals(requested);
+                && supportsSource(source) && supportsSource(library) && token.equals(requested);
     }
 }

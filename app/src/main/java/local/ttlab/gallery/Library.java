@@ -51,6 +51,9 @@ final class Library {
         db.execSQL("UPDATE downloads SET revision=COALESCE((SELECT revision FROM media WHERE media.channel=downloads.channel AND media.id=downloads.id),'') WHERE revision=''");
         db.execSQL("CREATE TABLE IF NOT EXISTS viewed_media(channel INTEGER NOT NULL,id INTEGER NOT NULL,revision TEXT NOT NULL,viewed_at INTEGER NOT NULL,PRIMARY KEY(channel,id))");
         db.execSQL("CREATE TABLE IF NOT EXISTS media_state(channel INTEGER NOT NULL,id INTEGER NOT NULL,revision TEXT NOT NULL,favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN(0,1)),later INTEGER NOT NULL DEFAULT 0 CHECK(later IN(0,1)),position_ms INTEGER NOT NULL DEFAULT 0,duration_ms INTEGER NOT NULL DEFAULT 0,completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN(0,1)),updated INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(channel,id))");
+        column("media_state","desktop_position_ms","INTEGER NOT NULL DEFAULT 0");
+        column("media_state","desktop_duration_ms","INTEGER NOT NULL DEFAULT 0");
+        column("media_state","desktop_completed","INTEGER NOT NULL DEFAULT 0");
         column("media_state","archived","INTEGER NOT NULL DEFAULT 0 CHECK(archived IN(0,1))");
         db.execSQL("CREATE INDEX IF NOT EXISTS media_state_archived ON media_state(archived,channel,id)");
         column("channels","sync_state","INTEGER NOT NULL DEFAULT 0");column("channels","sync_updated","INTEGER NOT NULL DEFAULT 0");column("channels","sync_boundary","INTEGER NOT NULL DEFAULT 0");
@@ -153,7 +156,10 @@ final class Library {
     }
     static final class SyncCursor {final boolean incremental;final int floor;int cursor,top;SyncCursor(boolean i,int c,int f,int t){incremental=i;cursor=c;floor=f;top=t;}}
     private static final String VIEWED="EXISTS(SELECT 1 FROM viewed_media v WHERE v.channel=media.channel AND v.id=media.id AND v.revision=media.revision)";
-    private static String stateValue(String column){return "COALESCE((SELECT "+column+" FROM media_state s WHERE s.channel=media.channel AND s.id=media.id AND s.revision=media.revision),0) AS "+column;}
+    private static String stateValue(String column){return "COALESCE((SELECT "+column+" FROM media_state s WHERE s.channel=media.channel AND s.id=media.id AND s.revision=media.revision),0) AS "+column.replace("desktop_","");}
+    private static final String DESKTOP_COLUMNS = ","+stateValue("favorite")+","+stateValue("later")
+            +","+stateValue("desktop_position_ms")+","+stateValue("desktop_duration_ms")
+            +","+stateValue("desktop_completed")+","+stateValue("archived");
     private static final String STATE_COLUMNS=","+stateValue("favorite")+","+stateValue("later")+","+stateValue("position_ms")+","+stateValue("duration_ms")+","+stateValue("completed")+","+stateValue("archived");
     private String where(MediaFilter f,List<String> args){
         f.check();String sql=" WHERE 1=1";
@@ -170,7 +176,7 @@ final class Library {
         if(f.minBytes>0){sql+=" AND size>=?";args.add(""+f.minBytes);}if(f.maxBytes>0){sql+=" AND size<=?";args.add(""+f.maxBytes);}
         if(f.minSeconds>0){sql+=" AND duration>=?";args.add(""+f.minSeconds);}if(f.maxSeconds>0){sql+=" AND mime LIKE 'video/%' AND duration<=?";args.add(""+f.maxSeconds);}
         if(f.watched>0)sql+=" AND mime LIKE 'video/%' AND "+(f.watched==1?"NOT ":"")+VIEWED;
-        if(f.collection>0)sql+=" AND EXISTS(SELECT 1 FROM media_state s WHERE s.channel=media.channel AND s.id=media.id AND s.revision=media.revision AND "+(f.collection==1?"s.favorite=1":f.collection==2?"s.later=1":"s.position_ms>0 AND s.duration_ms>0 AND s.completed=0 AND media.mime LIKE 'video/%'")+")";
+        if(f.collection>0)sql+=" AND EXISTS(SELECT 1 FROM media_state s WHERE s.channel=media.channel AND s.id=media.id AND s.revision=media.revision AND "+(f.collection==1?"s.favorite=1":f.collection==2?"s.later=1":f.desktop?"s.desktop_position_ms>0 AND s.desktop_duration_ms>0 AND s.desktop_completed=0 AND media.mime LIKE 'video/%'":"s.position_ms>0 AND s.duration_ms>0 AND s.completed=0 AND media.mime LIKE 'video/%'")+")";
         if(f.shape>0)sql+=" AND width>0 AND height>0 AND width"+(f.shape==1?">":f.shape==2?"<":"=")+"height";
         if(f.format>0){sql+=" AND mime=?";args.add(f.mime());}
         if(!f.stackKey.isEmpty()){sql+=" AND content_key=? AND mime=? AND size=?";args.add(f.stackKey);args.add(f.stackMime);args.add(""+f.stackSize);}
@@ -199,7 +205,7 @@ final class Library {
     List<Item> page(MediaFilter f,int offset,int limit){
         if(offset<0||limit<1||limit>96)throw new IllegalArgumentException();
         List<String> args=new ArrayList<>();String sql=from(f,args);args.add(""+limit);args.add(""+offset);
-        List<Item> out=new ArrayList<>();try(Cursor c=db.rawQuery("SELECT "+COLUMNS+","+VIEWED+" AS viewed"+STATE_COLUMNS+(f.stacked?",stack_count":",1 AS stack_count")+sql+" ORDER BY "+f.order()+" LIMIT ? OFFSET ?",args.toArray(new String[0]))){while(c.moveToNext())out.add(Item.cursor(c));}return out;
+        List<Item> out=new ArrayList<>();try(Cursor c=db.rawQuery("SELECT "+COLUMNS+","+VIEWED+" AS viewed"+(f.desktop?DESKTOP_COLUMNS:STATE_COLUMNS)+(f.stacked?",stack_count":",1 AS stack_count")+sql+" ORDER BY "+f.order()+" LIMIT ? OFFSET ?",args.toArray(new String[0]))){while(c.moveToNext())out.add(Item.cursor(c));}return out;
     }
     List<CombinedSearch.Row> searchByName(String source,String query,CombinedSearch.Key after){
         SourceId.require(source);
@@ -241,15 +247,28 @@ final class Library {
         StringBuilder predicate=new StringBuilder(" AND (");
         for(int n=0;n<columns.size();n++){if(n>0)predicate.append(" OR ");predicate.append('(');for(int j=0;j<n;j++){predicate.append(columns.get(j)).append("=? AND ");args.add(values.get(j));}boolean ascending=n==0?filter.ascending():columns.get(n).equals("channel")||(filter.sort==1&&columns.get(n).equals("id"));predicate.append(columns.get(n)).append((ascending==(direction>0))?">?":"<?").append(')');args.add(values.get(n));}predicate.append(')');
         String order=filter.order();if(direction<0)order=order.replace(" ASC"," TEMP").replace(" DESC"," ASC").replace(" TEMP"," DESC");
-        try(Cursor c=db.rawQuery("SELECT "+COLUMNS+","+VIEWED+" AS viewed"+STATE_COLUMNS+(filter.stacked?",stack_count":",1 AS stack_count")+sql+predicate+" ORDER BY "+order+" LIMIT 1",args.toArray(new String[0]))){return c.moveToFirst()?Item.cursor(c):null;}
+        try(Cursor c=db.rawQuery("SELECT "+COLUMNS+","+VIEWED+" AS viewed"+(filter.desktop?DESKTOP_COLUMNS:STATE_COLUMNS)+(filter.stacked?",stack_count":",1 AS stack_count")+sql+predicate+" ORDER BY "+order+" LIMIT 1",args.toArray(new String[0]))){return c.moveToFirst()?Item.cursor(c):null;}
     }
     static final class Flags {final boolean favorite,later,completed,archived;final int position,duration;Flags(boolean favorite,boolean later,int position,int duration,boolean completed,boolean archived){this.archived=archived;this.favorite=favorite;this.later=later;this.position=position;this.duration=duration;this.completed=completed;}}
-    Flags flags(Item item){try(Cursor c=db.rawQuery("SELECT favorite,later,position_ms,duration_ms,completed,archived FROM media_state WHERE channel=? AND id=? AND revision=?",new String[]{""+item.channel,""+item.id,item.revision})){return c.moveToFirst()?new Flags(c.getInt(0)!=0,c.getInt(1)!=0,c.getInt(2),c.getInt(3),c.getInt(4)!=0,c.getInt(5)!=0):new Flags(false,false,0,0,false,false);}}
+    Flags flags(Item item){return flags(item,false);}
+    Flags flags(Item item,boolean desktop){String progress=desktop?"desktop_position_ms,desktop_duration_ms,desktop_completed":"position_ms,duration_ms,completed";try(Cursor c=db.rawQuery("SELECT favorite,later,"+progress+",archived FROM media_state WHERE channel=? AND id=? AND revision=?",new String[]{""+item.channel,""+item.id,item.revision})){return c.moveToFirst()?new Flags(c.getInt(0)!=0,c.getInt(1)!=0,c.getInt(2),c.getInt(3),c.getInt(4)!=0,c.getInt(5)!=0):new Flags(false,false,0,0,false,false);}}
     void setArchived(Item item,boolean value){flag(item,"archived",value);}
     void setFavorite(Item item,boolean value){flag(item,"favorite",value);}
     void setWatchLater(Item item,boolean value){flag(item,"later",value);}
     private void flag(Item item,String column,boolean value){db.execSQL("INSERT INTO media_state(channel,id,revision,"+column+",updated) SELECT channel,id,revision,?,? FROM media WHERE channel=? AND id=? AND revision=? ON CONFLICT(channel,id) DO UPDATE SET "+column+"=excluded."+column+",updated=excluded.updated",new Object[]{value?1:0,System.currentTimeMillis(),item.channel,item.id,item.revision});}
-    void savePlayback(Item item,int position,int duration,boolean completed){if(!item.video())return;if(position<0||duration<0||position>duration)throw new IllegalArgumentException("Progreso inválido");db.execSQL("INSERT INTO media_state(channel,id,revision,position_ms,duration_ms,completed,updated) SELECT channel,id,revision,?,?,?,? FROM media WHERE channel=? AND id=? AND revision=? ON CONFLICT(channel,id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=excluded.duration_ms,completed=excluded.completed,updated=excluded.updated",new Object[]{position,duration,completed?1:0,System.currentTimeMillis(),item.channel,item.id,item.revision});}
+    void savePlayback(Item item,int position,int duration,boolean completed,boolean desktop){
+        if(!item.video())return;
+        if(position<0||duration<0||position>duration)throw new IllegalArgumentException("Progreso inválido");
+        String prefix=desktop?"desktop_":"";
+        String fields=prefix+"position_ms,"+prefix+"duration_ms,"+prefix+"completed";
+        db.execSQL("INSERT INTO media_state(channel,id,revision,"+fields+",updated) "
+                +"SELECT channel,id,revision,?,?,?,? FROM media WHERE channel=? AND id=? AND revision=? "
+                +"ON CONFLICT(channel,id) DO UPDATE SET "
+                +prefix+"position_ms=excluded."+prefix+"position_ms,"
+                +prefix+"duration_ms=excluded."+prefix+"duration_ms,"
+                +prefix+"completed=excluded."+prefix+"completed,updated=excluded.updated",
+                new Object[]{position,duration,completed?1:0,System.currentTimeMillis(),item.channel,item.id,item.revision});
+    }
     int position(Item item,int channel,String query,int type,boolean offline,long from,long until,boolean duplicates){return position(item,new MediaFilter(channel,query,type,offline,from,until,duplicates));}
     int position(Item item,MediaFilter f){return position(item,f,false);}
     int position(Item item,MediaFilter f,boolean keepNearby){
@@ -272,14 +291,32 @@ final class Library {
         }ranked.append(')');
         try(Cursor c=db.rawQuery("SELECT count(*)"+sql+ranked,args.toArray(new String[0]))){c.moveToFirst();return c.getInt(0);}
     }
-    void saveViewport(String key,Item anchor,int position,int top){
+    void saveViewport(boolean desktop,String key,Item anchor,int position,int top){
         if(key==null||key.isEmpty()||position<0)return;
+        String scopedKey = DesktopNavigation.key(desktop, key);
+        String desktopKeys = DesktopNavigation.PREFIX + "%";
+        String scope = desktop ? "query_key LIKE ?" : "query_key NOT LIKE ?";
         db.beginTransaction();try{
-            db.execSQL("INSERT INTO viewports(query_key,channel,id,position,top,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(query_key) DO UPDATE SET channel=excluded.channel,id=excluded.id,position=excluded.position,top=excluded.top,updated=excluded.updated",new Object[]{key,anchor==null?0:anchor.channel,anchor==null?0:anchor.id,position,top,System.currentTimeMillis()});
-            db.execSQL("DELETE FROM viewports WHERE query_key NOT IN(SELECT query_key FROM viewports ORDER BY updated DESC LIMIT 64)");db.setTransactionSuccessful();
+            db.execSQL("INSERT INTO viewports(query_key,channel,id,position,top,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(query_key) DO UPDATE SET channel=excluded.channel,id=excluded.id,position=excluded.position,top=excluded.top,updated=excluded.updated",new Object[]{scopedKey,anchor==null?0:anchor.channel,anchor==null?0:anchor.id,position,top,System.currentTimeMillis()});
+            db.execSQL("DELETE FROM viewports WHERE " + scope
+                    + " AND query_key NOT IN(SELECT query_key FROM viewports WHERE " + scope
+                    + " ORDER BY updated DESC LIMIT 64)", new Object[]{desktopKeys, desktopKeys});
+            db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
-    Viewport viewport(MediaFilter f){try(Cursor c=db.rawQuery("SELECT channel,id,position,top FROM viewports WHERE query_key=?",new String[]{f.key()})){if(!c.moveToFirst())return null;int position=c.getInt(2);Item anchor=c.getInt(0)>0?get(c.getInt(0),c.getInt(1)):null;if(anchor!=null){int ranked=position(anchor,f);if(ranked>=0)position=ranked;}return new Viewport(position,c.getInt(3));}}
+    Viewport viewport(boolean desktop, MediaFilter f) {
+        try (Cursor row = db.rawQuery("SELECT channel,id,position,top FROM viewports WHERE query_key=?",
+                new String[]{DesktopNavigation.key(desktop, f.key())})) {
+            if (!row.moveToFirst()) return null;
+            int position = row.getInt(2);
+            Item anchor = row.getInt(0) > 0 ? get(row.getInt(0), row.getInt(1)) : null;
+            if (anchor != null) {
+                int ranked = position(anchor, f);
+                if (ranked >= 0) position = ranked;
+            }
+            return new Viewport(position, row.getInt(3));
+        }
+    }
     static final class Viewport {final int position,top;Viewport(int p,int t){position=p;top=t;}}
     boolean offline(Item i){try(Cursor c=db.rawQuery("SELECT offline FROM media WHERE channel=? AND id=? AND revision=?",new String[]{""+i.channel,""+i.id,i.revision})){return c.moveToFirst()&&c.getInt(0)!=0;}}
     boolean viewed(Item i){try(Cursor c=db.rawQuery("SELECT 1 FROM viewed_media WHERE channel=? AND id=? AND revision=?",new String[]{""+i.channel,""+i.id,i.revision})){return c.moveToFirst();}}

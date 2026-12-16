@@ -2,6 +2,7 @@ package local.ttlab.gallery;
 
 /** A query snapshot shared by count, paging and anchor lookup. */
 final class MediaFilter {
+    boolean desktop;
     int channel,type,availability,watched,sort,shape,format,collection,archive;
     String query="";
     String webQuery;
@@ -12,7 +13,7 @@ final class MediaFilter {
     long from,until,minBytes,maxBytes,minSeconds,maxSeconds;
     MediaFilter(){}
     MediaFilter(int c,String q,int t,boolean offline,long f,long u,boolean d){channel=c;query=q;type=t;availability=offline?1:0;from=f;until=u;duplicates=d;}
-    MediaFilter copy(){MediaFilter f=new MediaFilter(channel,query,type,availability==1,from,until,duplicates);f.webQuery=webQuery;f.availability=availability;f.watched=watched;f.sort=sort;f.shape=shape;f.format=format;f.collection=collection;f.archive=archive;f.minBytes=minBytes;f.maxBytes=maxBytes;f.minSeconds=minSeconds;f.maxSeconds=maxSeconds;f.albumId=albumId;f.tagId=tagId;f.recent=recent;f.stacked=stacked;f.stackKey=stackKey;f.stackMime=stackMime;f.stackSize=stackSize;return f;}
+    MediaFilter copy(){MediaFilter f=new MediaFilter(channel,query,type,availability==1,from,until,duplicates);f.desktop=desktop;f.webQuery=webQuery;f.availability=availability;f.watched=watched;f.sort=sort;f.shape=shape;f.format=format;f.collection=collection;f.archive=archive;f.minBytes=minBytes;f.maxBytes=maxBytes;f.minSeconds=minSeconds;f.maxSeconds=maxSeconds;f.albumId=albumId;f.tagId=tagId;f.recent=recent;f.stacked=stacked;f.stackKey=stackKey;f.stackMime=stackMime;f.stackSize=stackSize;return f;}
     void check(){if(webQuery!=null&&(webQuery.length()>WebTags.MAX_QUERY_KEY||stacked))throw new IllegalArgumentException("Consulta web inválida");if(stackKey==null||stackMime==null||stackSize<0||stackSize>4L*1024*1024*1024||(!stackKey.isEmpty()&&(!stackKey.matches("[0-9a-f]{64}")||stackSize==0||!(stackMime.startsWith("video/")||stackMime.startsWith("image/"))))||(stackKey.isEmpty()&&(!stackMime.isEmpty()||stackSize!=0)))throw new IllegalArgumentException("Pila inválida");if(albumId<0||tagId<0||channel<0||query==null||type<0||type>2||availability<0||availability>2||watched<0||watched>2||sort<0||sort>6||shape<0||shape>3||format<0||format>7||collection<0||collection>3||archive<0||archive>2||from<0||until<0||(from>0&&until>0&&until<=from)||minBytes<0||maxBytes<0||(maxBytes>0&&minBytes>maxBytes)||minSeconds<0||maxSeconds<0||(maxSeconds>0&&minSeconds>maxSeconds))throw new IllegalArgumentException("Revisa los rangos y filtros");}
     String key(){return channel+":"+type+":"+availability+":"+watched+":"+sort+":"+shape+":"+format+":"+duplicates+":"+from+":"+until+":"+minBytes+":"+maxBytes+":"+minSeconds+":"+maxSeconds+":"+query.length()+":"+query+(webQuery==null?"":":web="+webQuery.length()+":"+webQuery)+(collection==0?"":":collection="+collection)+(archive==0?"":":archive="+archive)+(albumId==0?"":":album="+albumId)+(tagId==0?"":":tag="+tagId)+(recent?":recent":"")+(stacked?":stacked":"")+(stackKey.isEmpty()?"":":stack="+stackKey+":"+stackMime+":"+stackSize);}
     int active(){return (type>0?1:0)+(availability>0?1:0)+(watched>0?1:0)+(duplicates?1:0)+(from>0||until>0?1:0)+(minBytes>0||maxBytes>0?1:0)+(minSeconds>0||maxSeconds>0?1:0)+(shape>0?1:0)+(format>0?1:0)+(collection>0?1:0)+(archive>0?1:0)+(albumId>0?1:0)+(tagId>0?1:0)+(recent?1:0);}

@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -22,16 +23,49 @@ final class WebNetwork {
     private final android.content.Context context;
 
     private final WebSite site;
+    private final Limits limits;
 
-    WebNetwork(android.content.Context context, WebSite site) {
+    WebNetwork(android.content.Context context, WebSite site, Limits limits) {
         this.context = context;
         this.site = site;
+        this.limits = limits;
     }
     private final Set<HttpURLConnection> active = new HashSet<>();
     private final LinkedHashMap<Integer, Post> known = new LinkedHashMap<>(32, .75f, true);
     private long epoch;
-    private long nextApi;
-    private long nextMedia;
+    private final LinkedHashMap<String, DescribedMedia> described = new LinkedHashMap<>(16, .75f, true);
+
+    /** Capacity and cooldowns apply to the whole site, including both Gelbooru sessions. */
+    static final class Limits {
+        final Semaphore connections = new Semaphore(6);
+        private long nextApi, nextMedia;
+
+        synchronized boolean take(long now, boolean api) throws IOException {
+            long next = api ? nextApi : nextMedia;
+            if (next <= now) {
+                if (api) nextApi = now + 1250;
+                else nextMedia = now + 180;
+                return true;
+            }
+            if (next - now > 5000) throw new IOException("E_WEB_LIMIT");
+            return false;
+        }
+
+        synchronized void cooldown(long retryAt, boolean api) {
+            if (api) nextApi = Math.max(nextApi, retryAt);
+            else nextMedia = Math.max(nextMedia, retryAt);
+        }
+    }
+
+    private static final class DescribedMedia {
+        final Post post;
+        final Representation representation;
+
+        DescribedMedia(Post post, Representation representation) {
+            this.post = post;
+            this.representation = representation;
+        }
+    }
     private static final int MAX_VIDEO_SNAPSHOT = 24 * 1024 * 1024;
     private final Object wholeLock = new Object();
     private volatile WholeMedia lastWhole;
@@ -115,6 +149,7 @@ final class WebNetwork {
         synchronized (this) {
             epoch++;
             known.clear();
+            described.clear();
             lastWhole = null;
             pending = new ArrayList<>(active);
             active.clear();
@@ -124,6 +159,23 @@ final class WebNetwork {
 
     synchronized void current(long generation) throws IOException {
         if (epoch != generation) throw new IOException("E_WEB_DISABLED");
+    }
+
+    synchronized void remember(Post post, Representation representation, long generation) throws IOException {
+        current(generation);
+        described.put(post.id + "/" + representation.version, new DescribedMedia(post, representation));
+        if (described.size() > 8) described.remove(described.keySet().iterator().next());
+    }
+
+    byte[] describedRange(int id, String version, String revision, long generation, long offset,
+                          int length, CancellationSignal cancel) throws Exception {
+        DescribedMedia media;
+        synchronized (this) {
+            current(generation);
+            media = described.get(id + "/" + version);
+            if (media == null || !revision.equals(media.post.revision)) throw new IOException("E_WEB_REOPEN");
+        }
+        return range(media.post, media.representation, generation, offset, length, cancel);
     }
 
     Page search(WebSettings.Config config, long generation, String tags, int page,
@@ -434,11 +486,7 @@ final class WebNetwork {
                     pause = Math.max(1, Math.min(seconds, 86400L * 365)) * 1000;
                 } catch (RuntimeException ignored) { /* Default cooldown. */ }
             }
-            synchronized (this) {
-                long retryAt = SystemClock.elapsedRealtime() + pause;
-                if (api) nextApi = Math.max(nextApi, retryAt);
-                else nextMedia = Math.max(nextMedia, retryAt);
-            }
+            limits.cooldown(SystemClock.elapsedRealtime() + pause, api);
             throw new IOException("E_WEB_LIMIT");
         }
         if (status >= 300 && status < 400) {
@@ -458,17 +506,8 @@ final class WebNetwork {
     private void awaitSlot(long generation, CancellationSignal cancel, boolean api) throws IOException {
         for (;;) {
             cancel.throwIfCanceled();
-            synchronized (this) {
-                current(generation);
-                long now = SystemClock.elapsedRealtime();
-                long next = api ? nextApi : nextMedia;
-                if (next <= now) {
-                    if (api) nextApi = now + 1250;
-                    else nextMedia = now + 180;
-                    return;
-                }
-                if (next - now > 5000) throw new IOException("E_WEB_LIMIT");
-            }
+            current(generation);
+            if (limits.take(SystemClock.elapsedRealtime(), api)) return;
             if (Thread.currentThread().isInterrupted()) throw new IOException("E_WEB_CANCELED");
             SystemClock.sleep(90);
         }
@@ -521,7 +560,7 @@ final class WebNetwork {
         connection.setRequestProperty("User-Agent", "MediaGallery-Android/2.25 (optional web connector)");
         synchronized (this) {
             current(generation);
-            if (active.size() >= 6) throw new IOException("E_WEB_BUSY");
+            if (!limits.connections.tryAcquire()) throw new IOException("E_WEB_BUSY");
             active.add(connection);
         }
         cancel.setOnCancelListener(connection::disconnect);
@@ -539,6 +578,7 @@ final class WebNetwork {
             cancel.setOnCancelListener(null);
             connection.disconnect();
             synchronized (WebNetwork.this) { active.remove(connection); }
+            limits.connections.release();
         }
     }
 

@@ -4,6 +4,35 @@ The checks here apply to the listed versions. Emulator tests use synthetic
 media and test accounts or no account, depending on the check. Live service
 behavior and performance on a phone need their own checks.
 
+## Multi-library desktop session
+
+The local ARM64 phone test builds are Gallery 2.45 (code 47, Lite and Full)
+and Sources Connector 3.13 (code 30089). All three passed APK v3 signature
+and 16 KiB alignment verification with the previous production certificate.
+Both Gallery editions passed 125 tests and release Lint. Neither requests
+Internet access. The combined connector retains the 3.12 native libraries
+and third-party runtime. Its manifest advertises desktop playback and its
+updated worker DEX contains the player. Physical phone testing is pending.
+
+On December 16, 2026 the Lite debug app ran on an offline Android API 37
+x86_64 emulator with scrcpy 5.1 and a 1280 × 720 virtual display. One phone
+confirmation allowed switching between the local library, Telegram, Tato
+and Rule34. The desktop showed the oldest items first while the phone kept
+the newest first. After a restart and a new pairing, the desktop retained
+its order. A synthetic MP4 played and its thumbnail appeared again when
+returning to the grid with Esc. Turning the phone screen off closed the
+desktop window.
+
+The Android recovery checks passed all 24 phases, including separate
+viewport offsets and playback progress for synthetic Telegram and Tato
+records. The Gallery, Telegram and Web suites passed 125, 35 and 19 tests
+respectively. The Telegram suite includes the Web tests. Full and Lite
+passed release Lint with warnings.
+
+Live downloads, real account streaming and playback in the external
+desktop-aware site player remain unverified. The published 3.12 connector
+does not implement the desktop player handshake.
+
 ## Recovery and connector changes after 2.44
 
 Local checks on December 15, 2026 used a debug test app on an x86_64

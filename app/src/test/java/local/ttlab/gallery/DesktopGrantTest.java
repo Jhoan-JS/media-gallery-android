@@ -6,13 +6,16 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public final class DesktopGrantTest {
-    @Test public void permissionBelongsToOneSessionSourceAndDisplay() {
+    @Test public void permissionBelongsToOneSessionAndDisplayAcrossSupportedLibraries() {
         DesktopGrant grant = new DesktopGrant("approved", "tato", 8, 1200);
 
         assertTrue(grant.allows("approved", "tato", 8, 1199));
         assertFalse(grant.allows(null, "tato", 8, 1199));
         assertFalse(grant.allows("other", "tato", 8, 1199));
-        assertFalse(grant.allows("approved", "telegram", 8, 1199));
+        assertTrue(grant.allows("approved", "telegram", 8, 1199));
+        assertTrue(grant.allows("approved", WebSource.KEY, 8, 1199));
+        assertTrue(grant.allows("approved", WebSource.GELBOORU, 8, 1199));
+        assertFalse(grant.allows("approved", "unknown", 8, 1199));
         assertFalse(grant.allows("approved", "tato", 0, 1199));
         assertFalse(grant.allows("approved", "tato", 9, 1199));
     }

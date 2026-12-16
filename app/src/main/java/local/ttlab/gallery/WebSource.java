@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Binder;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import java.io.ByteArrayOutputStream;
@@ -32,6 +33,7 @@ final class WebSource extends Source {
     private static final Endpoint COMMON = new Endpoint(BuildConfig.TELEGRAM_PACKAGE,
             BuildConfig.TELEGRAM_PACKAGE + ".web.bridge", "local.ttlab.permission.TELEGRAM_WEB");
     private static final int RANGE = 4 * CHUNK;
+    private static final Binder LIVE_OWNER = new Binder();
     private final Context context;
     private final Vault vault;
     private final ContentResolver resolver;
@@ -286,7 +288,9 @@ final class WebSource extends Source {
     void beginLive() throws Exception {
         Endpoint endpoint = endpoint();
         guard(endpoint);
-        Bundle reply = resolver.call(endpoint.bridge, "beginGelbooru", liveId, null);
+        Bundle owner = new Bundle();
+        owner.putBinder("owner", LIVE_OWNER);
+        Bundle reply = resolver.call(endpoint.bridge, "beginGelbooru", liveId, owner);
         if (reply == null || !reply.getBoolean("active")) throw new IOException("E_WEB_DISABLED");
     }
 

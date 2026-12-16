@@ -75,6 +75,30 @@ public final class OfficialLibraryTest {
         assertEquals(0, restored.resume("clipA", 600_000));
     }
 
+    @Test public void desktopNavigationKeepsItsOwnProgressAndUsesSharedSavedVideos() throws Exception {
+        OfficialLibrary phone = new OfficialLibrary();
+        phone.save(new OfficialLibrary.Video("clipA", "A", 600, ""));
+        phone.record("clipA", 38_000, 600_000);
+        phone.place = new OfficialLibrary.Place("phone", "newest", 0, 0, "clipA", 17, -24, 4);
+
+        OfficialLibrary desktop = new OfficialLibrary();
+        desktop.replaceSavedFrom(phone);
+        desktop.record("clipA", 75_000, 600_000);
+        desktop.place = new OfficialLibrary.Place("desktop", "relevance", 0, 0, "clipA", 2, -2, 1);
+        byte[] navigation = desktop.encode(false);
+
+        phone.saved.remove("clipA");
+        phone.save(new OfficialLibrary.Video("clipB", "B", 35, ""));
+        OfficialLibrary restored = OfficialLibrary.decodeChecked(navigation);
+        assertTrue(restored.saved.isEmpty());
+        restored.replaceSavedFrom(OfficialLibrary.decodeChecked(phone.encode()));
+        assertEquals(phone.saved.keySet(), restored.saved.keySet());
+        assertEquals(75_000, restored.resume("clipA", 600_000));
+        assertEquals("desktop", restored.place.term);
+        assertEquals(38_000, phone.resume("clipA", 600_000));
+        assertEquals("phone", phone.place.term);
+    }
+
     @Test public void rejectsInvalidAndTruncatedState() throws Exception {
         OfficialLibrary library = new OfficialLibrary();
         assertFalse(library.save(new OfficialLibrary.Video("../other", "X", 30, "")));

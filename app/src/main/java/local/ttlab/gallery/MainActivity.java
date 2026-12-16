@@ -14,7 +14,7 @@ import android.widget.*;
 import java.text.DateFormat;
 import java.util.*;
 
-public final class MainActivity extends SecureActivity {
+public class MainActivity extends SecureActivity {
     static final int FG=0xffE8ECE5,MUTED=0xffADB5AA,ACCENT=0xffBDC9A4;
     private EditText search;private TextView title,status,empty;
     private LinearLayout emptyPanel;
@@ -34,6 +34,7 @@ public final class MainActivity extends SecureActivity {
     private Map<Integer,Library.ChatStatus> chatStatus=new HashMap<>();
     private ChatFolders.Snapshot chatFolders=new ChatFolders.Snapshot();
     private long chatFolderId;
+    private boolean desktopNavigation;
     private boolean gridIdle=true;private PagedAdapter adapter;private SharedPreferences preferences;
     private int channelId,type,columns=3,revision,collectionTitleRevision,personalContext;
     private final UndoBar undo=new UndoBar(this);
@@ -45,8 +46,19 @@ public final class MainActivity extends SecureActivity {
     private final Runnable updateCatalogue=()->{loadChannels();refresh();};
     private final BroadcastReceiver changes=new BroadcastReceiver(){@Override public void onReceive(Context c,Intent intent){if(state!=null&&state.key.equals(intent.getStringExtra("source"))){updateSyncControl();if(DownloadService.CHANGED.equals(intent.getAction())&&!intent.getBooleanExtra("catalogue",true))return;handler.removeCallbacks(updateCatalogue);handler.postDelayed(updateCatalogue,250);}}};
 
+    @Override public boolean onKeyShortcut(int code, android.view.KeyEvent event) {
+        if (desktopNavigation && code == android.view.KeyEvent.KEYCODE_F && event.isCtrlPressed()
+                && search != null && DesktopSharing.allowed(this)) {
+            search.requestFocus();
+            search.selectAll();
+            return true;
+        }
+        return super.onKeyShortcut(code, event);
+    }
+
     @Override public void onCreate(Bundle saved){
         setTheme(R.style.GalleryLibraryTheme);super.onCreate(saved);if(state==null)return;
+        desktopNavigation = DesktopSharing.isDesktop(this);
         UiSource.remember(this, state.key);
         if (SourceId.web(state.key)) {
             UiSource.open(this, state.key, GalleryWorkspace.destination(getIntent()));
@@ -60,7 +72,7 @@ public final class MainActivity extends SecureActivity {
         downloads=saved!=null?saved.getBoolean("downloads"):getIntent().getBooleanExtra("downloads",false);
         channelsMode=saved!=null?saved.getBoolean("channels"):"channels".equals(getIntent().getStringExtra("section"));
         if(UiSource.isLocal(this))channelsMode=downloads=false;
-        mediaQuery=preferences.getString("query","");
+        mediaQuery=preferences.getString(navigationKey("query"),"");
         expanded=GalleryWorkspace.usesRail(getResources().getConfiguration());
         LinearLayout page = GalleryWorkspace.page(this);
         LinearLayout top = GalleryWorkspace.toolbar(this, getString(R.string.lib_library), this::sourceChanged, this::showSettings);
@@ -254,15 +266,34 @@ public final class MainActivity extends SecureActivity {
         handler.removeCallbacks(updateSearch);
     }
 
-    private void loadPreferences(){
-        preferences=state.preferences;
-        chatFolderId=preferences.getLong("chat-folder-id",0);
-        stackResends=preferences.getBoolean("stack-resends",false);
-        channelId=preferences.getInt("channel",0);type=preferences.getInt("type",0);columns=preferences.getInt("columns",3);
-        if(columns!=3&&columns!=4&&columns!=6)columns=3;
-        offline=preferences.getBoolean("offline",false);duplicates=preferences.getBoolean("duplicates",false);from=preferences.getLong("from",0);until=preferences.getLong("until",0);
-        advanced.albumId=preferences.getLong("albumId",0);advanced.tagId=preferences.getLong("tagId",0);advanced.recent=preferences.getBoolean("recent",false);
-        advanced.availability=preferences.getInt("availability",0);advanced.watched=preferences.getInt("watched",0);advanced.sort=preferences.getInt("sort",0);advanced.shape=preferences.getInt("shape",0);advanced.format=preferences.getInt("format",0);advanced.collection=preferences.getInt("collection",0);advanced.archive=preferences.getInt("archive",0);advanced.minBytes=preferences.getLong("minBytes",0);advanced.maxBytes=preferences.getLong("maxBytes",0);advanced.minSeconds=preferences.getLong("minSeconds",0);advanced.maxSeconds=preferences.getLong("maxSeconds",0);try{advanced.check();}catch(IllegalArgumentException invalid){advanced=new MediaFilter();}
+    private void loadPreferences() {
+        preferences = state.preferences;
+        chatFolderId = preferences.getLong(navigationKey("chat-folder-id"), 0);
+        stackResends = preferences.getBoolean(navigationKey("stack-resends"), false);
+        channelId = preferences.getInt(navigationKey("channel"), 0);
+        type = preferences.getInt(navigationKey("type"), 0);
+        columns = preferences.getInt(navigationKey("columns"), desktopNavigation ? 6 : 3);
+        if (columns != 3 && columns != 4 && columns != 6) columns = 3;
+        offline = preferences.getBoolean(navigationKey("offline"), false);
+        duplicates = preferences.getBoolean(navigationKey("duplicates"), false);
+        from = preferences.getLong(navigationKey("from"), 0);
+        until = preferences.getLong(navigationKey("until"), 0);
+        advanced.albumId = preferences.getLong(navigationKey("albumId"), 0);
+        advanced.tagId = preferences.getLong(navigationKey("tagId"), 0);
+        advanced.recent = preferences.getBoolean(navigationKey("recent"), false);
+        advanced.availability = preferences.getInt(navigationKey("availability"), 0);
+        advanced.watched = preferences.getInt(navigationKey("watched"), 0);
+        advanced.sort = preferences.getInt(navigationKey("sort"), 0);
+        advanced.shape = preferences.getInt(navigationKey("shape"), 0);
+        advanced.format = preferences.getInt(navigationKey("format"), 0);
+        advanced.collection = preferences.getInt(navigationKey("collection"), 0);
+        advanced.archive = preferences.getInt(navigationKey("archive"), 0);
+        advanced.minBytes = preferences.getLong(navigationKey("minBytes"), 0);
+        advanced.maxBytes = preferences.getLong(navigationKey("maxBytes"), 0);
+        advanced.minSeconds = preferences.getLong(navigationKey("minSeconds"), 0);
+        advanced.maxSeconds = preferences.getLong(navigationKey("maxSeconds"), 0);
+        try { advanced.check(); }
+        catch (IllegalArgumentException invalid) { advanced = new MediaFilter(); }
     }
     private void sourceChanged(){
         if(state==null||state.key.equals(UiSource.key(this)))return;
@@ -272,7 +303,7 @@ public final class MainActivity extends SecureActivity {
         if(adapter!=null){adapter.close();adapter=null;}grid.setAdapter(null);channelList=new ArrayList<>();chatFolders=new ChatFolders.Snapshot();chatStatus=new HashMap<>();filterKey="";viewportKey="";restoreViewport=false;selectionViewport=null;refreshInFlight=refreshAgain=false;advanced=new MediaFilter();
         try{state=State.get(this,UiSource.key(this));getIntent().putExtra("source",state.key);}catch(Exception unavailable){status.setText(getString(R.string.lib_source_open_error));return;}
         channelsMode=downloads=false;
-        loadPreferences();grid.setNumColumns(columns);mediaQuery=preferences.getString("query","");search.setText(mediaQuery);updateChrome();loadChannels();refresh();
+        loadPreferences();grid.setNumColumns(columns);mediaQuery=preferences.getString(navigationKey("query"),"");search.setText(mediaQuery);updateChrome();loadChannels();refresh();
     }
     private void updateChannelLabel(){
         if (UiSource.isLocal(this)) {
@@ -515,7 +546,42 @@ public final class MainActivity extends SecureActivity {
         refresh();
     }
     private int selectedChannel(){return channelId;}
-    private void savePreferences(){if(returnFromSaved!=null)return;try{preferences.edit().putLong("chat-folder-id",chatFolderId).putBoolean("stack-resends",stackResends).putLong("albumId",advanced.albumId).putLong("tagId",advanced.tagId).putBoolean("recent",advanced.recent).putInt("archive",advanced.archive).putInt("collection",advanced.collection).putString("query",channelsMode?mediaQuery:search==null?"":search.getText().toString()).putInt("channel",channelId).putInt("type",type).putInt("columns",columns).putBoolean("offline",offline).putBoolean("duplicates",duplicates).putLong("from",from).putLong("until",until).putInt("availability",advanced.availability).putInt("watched",advanced.watched).putInt("sort",advanced.sort).putInt("shape",advanced.shape).putInt("format",advanced.format).putLong("minBytes",advanced.minBytes).putLong("maxBytes",advanced.maxBytes).putLong("minSeconds",advanced.minSeconds).putLong("maxSeconds",advanced.maxSeconds).apply();}catch(RuntimeException failure){Toast.makeText(this,getString(R.string.lib_save_filters_error),Toast.LENGTH_LONG).show();}}
+    private String navigationKey(String key) {
+        return DesktopNavigation.key(desktopNavigation, key);
+    }
+    private void savePreferences() {
+        if (returnFromSaved != null) return;
+        try {
+            preferences.edit()
+                    .putLong(navigationKey("chat-folder-id"), chatFolderId)
+                    .putBoolean(navigationKey("stack-resends"), stackResends)
+                    .putLong(navigationKey("albumId"), advanced.albumId)
+                    .putLong(navigationKey("tagId"), advanced.tagId)
+                    .putBoolean(navigationKey("recent"), advanced.recent)
+                    .putInt(navigationKey("archive"), advanced.archive)
+                    .putInt(navigationKey("collection"), advanced.collection)
+                    .putString(navigationKey("query"), channelsMode ? mediaQuery : search == null ? "" : search.getText().toString())
+                    .putInt(navigationKey("channel"), channelId)
+                    .putInt(navigationKey("type"), type)
+                    .putInt(navigationKey("columns"), columns)
+                    .putBoolean(navigationKey("offline"), offline)
+                    .putBoolean(navigationKey("duplicates"), duplicates)
+                    .putLong(navigationKey("from"), from)
+                    .putLong(navigationKey("until"), until)
+                    .putInt(navigationKey("availability"), advanced.availability)
+                    .putInt(navigationKey("watched"), advanced.watched)
+                    .putInt(navigationKey("sort"), advanced.sort)
+                    .putInt(navigationKey("shape"), advanced.shape)
+                    .putInt(navigationKey("format"), advanced.format)
+                    .putLong(navigationKey("minBytes"), advanced.minBytes)
+                    .putLong(navigationKey("maxBytes"), advanced.maxBytes)
+                    .putLong(navigationKey("minSeconds"), advanced.minSeconds)
+                    .putLong(navigationKey("maxSeconds"), advanced.maxSeconds)
+                    .apply();
+        } catch (RuntimeException failure) {
+            Toast.makeText(this, getString(R.string.lib_save_filters_error), Toast.LENGTH_LONG).show();
+        }
+    }
     private void setChannels(List<Source.Channel> list){channelList=new ArrayList<>();channelList.add(new Source.Channel(0,(UiSource.isTato(this)?getString(R.string.lib_all_channels):getString(R.string.lib_all_chats))));channelList.addAll(list);boolean found=channelId==0;for(Source.Channel c:list)if(c.id==channelId)found=true;if(!found)channelList.add(new Source.Channel(channelId,UiSource.isTato(this)?getString(R.string.lib_unknown_channel):getString(R.string.lib_unknown_chat)));updateChannelLabel();if(channelsMode)renderChannels();}
     private View channelRow(Source.Channel channel,View recycled){
         LinearLayout row=recycled instanceof LinearLayout?(LinearLayout)recycled:new LinearLayout(this);row.removeAllViews();row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(4),dp(12),dp(8),dp(12));
@@ -655,7 +721,7 @@ public final class MainActivity extends SecureActivity {
         });
     }
     private void showChannels(){
-        Dialog dialog=new SecureDialogs.Dialog(this);dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        Dialog dialog=new SecureDialogs.Dialog(this);if(!desktopNavigation)dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(20),dp(20),dp(12));panel.setBackground(GalleryUi.background(color(R.color.gallery_surface_container),dp(24)));
         panel.addView(text(getString(R.string.lib_choose_channel),22,FG));EditText query=new EditText(this);query.setSingleLine(true);query.setTextSize(16);query.setHint(getString(R.string.lib_search_channel));query.setContentDescription(getString(R.string.lib_search_channel));panel.addView(query,new LinearLayout.LayoutParams(-1,dp(56)));
         ListView choices=new ListView(this);choices.setDividerHeight(0);panel.addView(choices,new LinearLayout.LayoutParams(-1,dp(340)));
@@ -686,8 +752,8 @@ public final class MainActivity extends SecureActivity {
     }
 
     private String authorizationSource;
-    private void openConnector(){try{String pkg=UiSource.isTato(this)?"org.im.ttalk.lab":TelegramSource.PACKAGE;Intent launch=BuildConfig.ISOLATED_CLIENT&&!UiSource.isTato(this)?new Intent().setComponent(new ComponentName(pkg,"local.ttlab.telegram.MainActivity")):getPackageManager().getLaunchIntentForPackage(pkg);if(launch==null||!Profiles.active(this))throw new android.content.ActivityNotFoundException();startActivity(launch);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){String connector=BuildConfig.ISOLATED_CLIENT?getString(R.string.lib_source_connector):UiSource.isTato(this)?getString(R.string.lib_tato_connector):getString(R.string.lib_telegram_connector);Toast.makeText(this,getString(R.string.lib_connector_required, connector),Toast.LENGTH_LONG).show();}}
-    private void authorizeConnector(){if(state==null||!state.unlocked||!Profiles.active(this))return;authorizationSource=state.key;try{boolean tato=UiSource.isTato(this);Intent intent=new Intent().setComponent(new ComponentName(tato?"org.im.ttalk.lab":TelegramSource.PACKAGE,tato?"local.ttlab.tato.GalleryAuthorizeActivity":"local.ttlab.telegram.AuthorizeActivity"));if(!tato)intent.setAction("local.ttlab.telegram.AUTHORIZE");startActivityForResult(intent,73);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){authorizationSource=null;Toast.makeText(this,getString(R.string.lib_authorization_open_error),Toast.LENGTH_LONG).show();}}
+    private void openConnector(){if(desktopNavigation){DesktopSharing.phoneOnly(this);return;}try{String pkg=UiSource.isTato(this)?"org.im.ttalk.lab":TelegramSource.PACKAGE;Intent launch=BuildConfig.ISOLATED_CLIENT&&!UiSource.isTato(this)?new Intent().setComponent(new ComponentName(pkg,"local.ttlab.telegram.MainActivity")):getPackageManager().getLaunchIntentForPackage(pkg);if(launch==null||!Profiles.active(this))throw new android.content.ActivityNotFoundException();startActivity(launch);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){String connector=BuildConfig.ISOLATED_CLIENT?getString(R.string.lib_source_connector):UiSource.isTato(this)?getString(R.string.lib_tato_connector):getString(R.string.lib_telegram_connector);Toast.makeText(this,getString(R.string.lib_connector_required, connector),Toast.LENGTH_LONG).show();}}
+    private void authorizeConnector(){if(desktopNavigation){DesktopSharing.phoneOnly(this);return;}if(state==null||!state.unlocked||!Profiles.active(this))return;authorizationSource=state.key;try{boolean tato=UiSource.isTato(this);Intent intent=new Intent().setComponent(new ComponentName(tato?"org.im.ttalk.lab":TelegramSource.PACKAGE,tato?"local.ttlab.tato.GalleryAuthorizeActivity":"local.ttlab.telegram.AuthorizeActivity"));if(!tato)intent.setAction("local.ttlab.telegram.AUTHORIZE");startActivityForResult(intent,73);}catch(android.content.ActivityNotFoundException|SecurityException unavailable){authorizationSource=null;Toast.makeText(this,getString(R.string.lib_authorization_open_error),Toast.LENGTH_LONG).show();}}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);
         if (request == GalleryWorkspace.DOWNLOAD_REQUEST) {
             if (result == RESULT_OK && data != null) pendingSection = GalleryWorkspace.destination(data);
@@ -768,13 +834,13 @@ public final class MainActivity extends SecureActivity {
         filters.setImageTintList(android.content.res.ColorStateList.valueOf(count > 0 ? ACCENT : FG));
     }
     private void chooseLayout(){new SecureDialogs.Builder(this).setTitle(getString(R.string.lib_grid)).setSingleChoiceItems(new String[]{getString(R.string.lib_grid_comfortable),getString(R.string.lib_grid_balanced),getString(R.string.lib_grid_compact)},columns==3?0:columns==4?1:2,(d,which)->{columns=new int[]{3,4,6}[which];grid.setNumColumns(columns);savePreferences();d.dismiss();}).setNegativeButton(getString(R.string.lib_close),null).show();}
-    private MediaFilter currentFilter(){MediaFilter f=advanced.copy();f.channel=selectedChannel();f.query=search==null?"":search.getText().toString();f.type=type;f.availability=downloads||offline?1:advanced.availability;f.from=from;f.until=until;f.duplicates=duplicates;f.stacked=stackResends&&selectionMode==null;return f;}
+    private MediaFilter currentFilter(){MediaFilter f=advanced.copy();f.desktop=desktopNavigation;f.channel=selectedChannel();f.query=search==null?"":search.getText().toString();f.type=type;f.availability=downloads||offline?1:advanced.availability;f.from=from;f.until=until;f.duplicates=duplicates;f.stacked=stackResends&&selectionMode==null;return f;}
     private void showFilters(){finishSelection();MediaFilterDialog.show(this,currentFilter(),downloads,f->{type=f.type;offline=f.availability==1;duplicates=f.duplicates;from=f.from;until=f.until;advanced=f.copy();savePreferences();updateFilterLabel();updateCollections();refresh();},f->SavedCollectionsUi.name(this,state,0,"",f));}
     private void rememberViewport(){
-        if(state==null||state.maintenance||grid==null||adapter==null||channelsMode||filterKey.isEmpty())return;
+        if(state==null||state.maintenance||grid==null||grid.getChildCount()==0||adapter==null||channelsMode||filterKey.isEmpty())return;
         viewportKey=filterKey;viewportPosition=grid.getFirstVisiblePosition();viewportTop=grid.getChildCount()>0?grid.getChildAt(0).getTop():0;viewportAnchor=adapter.item(viewportPosition);restoreViewport=true;
         final String key=viewportKey;final int position=viewportPosition,top=viewportTop;final Item anchor=viewportAnchor;
-        final State origin=state;origin.database.execute(()->{try{if(!origin.maintenance)origin.library.saveViewport(key,anchor,position,top);}catch(Exception ignored){}});
+        final State origin=state;origin.database.execute(()->{try{if(!origin.maintenance)origin.library.saveViewport(desktopNavigation,key,anchor,position,top);}catch(Exception ignored){}});
     }
     @Override void lock(){finishSelection();super.lock();}
     @Override void onCovered(){personalContext++;collectionTitleRevision++;undo.clear();}
@@ -786,6 +852,8 @@ public final class MainActivity extends SecureActivity {
         if(channelsMode){selectionViewport=null;renderChannels();return;}
         if(refreshInFlight){refreshAgain=true;return;}refreshInFlight=true;
         final State origin=state;final int current=++revision;final MediaFilter f=currentFilter();final String key=f.key();
+        // Save the displayed filter before a search, sort, or chat change replaces its adapter.
+        if (!key.equals(filterKey) && (!restoreViewport || !filterKey.equals(viewportKey))) rememberViewport();
         if(selectionViewport!=null&&!key.equals(selectionViewport.key))selectionViewport=null;
         final SelectionViewport transition=selectionViewport;
         final boolean preserve=adapter!=null&&key.equals(filterKey),remembered=transition==null&&restoreViewport&&key.equals(viewportKey);
@@ -794,7 +862,7 @@ public final class MainActivity extends SecureActivity {
         final Item anchor=transition!=null?transition.item:remembered?viewportAnchor:preserve?adapter.item(anchorIndex):null;
         final boolean needsStored=transition==null&&!remembered&&!preserve;
         origin.database.execute(()->{try{
-            if(origin.maintenance)throw new IllegalStateException();final DateSections months=origin.library.dateSections(f);int count=f.sort<=1?months.total:origin.library.count(f);final int ranked=anchor==null?-1:origin.library.position(anchor,f,transition!=null&&f.stacked);final Library.Viewport stored=needsStored?origin.library.viewport(f):null;
+            if(origin.maintenance)throw new IllegalStateException();final DateSections months=origin.library.dateSections(f);int count=f.sort<=1?months.total:origin.library.count(f);final int ranked=anchor==null?-1:origin.library.position(anchor,f,transition!=null&&f.stacked);final Library.Viewport stored=needsStored?origin.library.viewport(desktopNavigation,f):null;
             runOnUiThread(()->{if(state!=origin||current!=revision)return;finishRefresh();if(isFinishing()||isDestroyed()||!state.unlocked||!UiSource.available(this)||channelsMode||!key.equals(currentFilter().key()))return;
                 if(transition!=selectionViewport){refresh();return;}
                 selectionViewport=null;

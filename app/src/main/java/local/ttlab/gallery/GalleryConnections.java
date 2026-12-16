@@ -16,7 +16,7 @@ final class GalleryConnections {
             TextView status = GalleryWorkspace.link(activity, rows, UiSource.label(activity, origin.key),
                     local ? activity.getString(R.string.lib_encrypted_local_copies) : activity.getString(R.string.lib_checking_connection), openLibrary);
             status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-            GalleryWorkspace.link(activity, rows, local ? activity.getString(R.string.lib_import_files) : activity.getString(R.string.lib_set_up_connection),
+            if (!DesktopSharing.isDesktop(activity)) GalleryWorkspace.link(activity, rows, local ? activity.getString(R.string.lib_import_files) : activity.getString(R.string.lib_set_up_connection),
                     local ? activity.getString(R.string.lib_add_local_media) : activity.getString(R.string.lib_session_permissions_access), configure);
             GalleryWorkspace.sectionLabel(activity, rows, activity.getString(R.string.lib_other_libraries));
             for (String key : UiSource.SOURCES) {

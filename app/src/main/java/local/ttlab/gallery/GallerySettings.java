@@ -37,6 +37,10 @@ final class GallerySettings {
                         DesktopSharing.prompt(activity);
                     });
         }
+        if (DesktopSharing.isDesktop(activity)) {
+            GalleryWorkspace.link(activity, rows, activity.getString(R.string.desktop_stop),
+                    activity.getString(R.string.desktop_phone_only), () -> { dialog.dismiss(); DesktopSharing.end(activity); });
+        } else {
         if(!StrictVault.protectedMode())GalleryWorkspace.link(activity, rows, activity.getString(R.string.vault_settings_biometrics), activity.getString(R.string.vault_settings_biometrics_optional), () -> {
             dialog.dismiss();
             BiometricUnlock.showSettings(activity);
@@ -57,6 +61,7 @@ final class GallerySettings {
             dialog.dismiss();
             activity.lock();
         });
+        }
         TextView version = activity.text(activity.getString(R.string.vault_settings_version, activity.getString(R.string.gallery_app_name), BuildConfig.VERSION_NAME), 12,
                 activity.getColor(R.color.gallery_muted));
         version.setPadding(activity.dp(12), activity.dp(24), activity.dp(12), 0);

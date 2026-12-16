@@ -93,18 +93,49 @@ final class OfficialLibrary {
     }
 
     static OfficialLibrary read(Vault vault, boolean erome) throws Exception {
-        byte[] encoded = vault.secret(erome ? "erome-library" : "official-library");
+        return read(vault, erome, false);
+    }
+
+    static OfficialLibrary read(Vault vault, boolean erome, boolean desktop) throws Exception {
+        OfficialLibrary shared = readSecret(vault, secretName(erome, false));
+        if (!desktop) return shared;
+        OfficialLibrary navigation = readSecret(vault, secretName(erome, true));
+        navigation.replaceSavedFrom(shared);
+        return navigation;
+    }
+
+    void replaceSavedFrom(OfficialLibrary shared) {
+        if (this == shared) return;
+        saved.clear();
+        saved.putAll(shared.saved);
+    }
+
+    private static OfficialLibrary readSecret(Vault vault, String name) throws Exception {
+        byte[] encoded = vault.secret(name);
         try { return decode(encoded); }
         finally { if (encoded != null) Arrays.fill(encoded, (byte) 0); }
     }
 
     void write(Vault vault, boolean erome) throws Exception {
-        byte[] encoded = encode();
-        try { vault.secret(erome ? "erome-library" : "official-library", encoded); }
+        write(vault, erome, false);
+    }
+
+    void write(Vault vault, boolean erome, boolean desktop) throws Exception {
+        byte[] encoded = encode(!desktop);
+        try { vault.secret(secretName(erome, desktop), encoded); }
         finally { Arrays.fill(encoded, (byte) 0); }
     }
 
+    private static String secretName(boolean erome, boolean desktop) {
+        if (desktop) return erome ? "erome-desktop" : "official-desktop";
+        return erome ? "erome-library" : "official-library";
+    }
+
     byte[] encode() throws IOException {
+        return encode(true);
+    }
+
+    byte[] encode(boolean includeSaved) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeByte(2);
@@ -119,11 +150,13 @@ final class OfficialLibrary {
                 out.writeShort(place.offset);
                 out.writeByte(place.page);
             }
-            out.writeShort(saved.size());
-            for (Video video : saved.values()) {
-                out.writeUTF(video.id);
-                out.writeUTF(video.title);
-                out.writeInt(video.seconds);
+            out.writeShort(includeSaved ? saved.size() : 0);
+            if (includeSaved) {
+                for (Video video : saved.values()) {
+                    out.writeUTF(video.id);
+                    out.writeUTF(video.title);
+                    out.writeInt(video.seconds);
+                }
             }
             out.writeShort(progress.size());
             for (java.util.Map.Entry<String, Progress> row : progress.entrySet()) {

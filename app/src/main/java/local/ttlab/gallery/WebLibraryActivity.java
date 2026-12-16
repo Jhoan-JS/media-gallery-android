@@ -52,6 +52,7 @@ public final class WebLibraryActivity extends SecureActivity {
     private int rating, siteOrder;
     private boolean gelbooru, active, enabled, editingTerms, viewing, rendering, retryFirst;
     private String pageError = "";
+    private boolean desktopNavigation;
     private boolean checking = true, fitThumbnails;
     private CancellationSignal request;
 
@@ -63,17 +64,18 @@ public final class WebLibraryActivity extends SecureActivity {
         setTheme(R.style.GalleryLibraryTheme);
         super.onCreate(saved);
         if (state == null || !SourceId.web(state.key)) return;
+        desktopNavigation = DesktopSharing.isDesktop(this);
         web = (WebSource) state.source;
         gelbooru = WebSource.GELBOORU.equals(state.key);
         homeTags = state.preferences.getString("web-home-tags", "");
-        query = gelbooru ? "" : state.preferences.getString("web-query", "");
+        query = gelbooru ? "" : state.preferences.getString(navigationKey("web-query"), "");
         type = preference("web-filter-type", 2);
         shape = preference("web-filter-shape", 3);
         watched = preference("web-filter-watched", 2);
         rating = gelbooru ? preference("web-filter-rating", 4) : 0;
         siteOrder = preference("web-filter-site-order", 3);
         tileSize = preference("web-tile-size", getResources().getStringArray(R.array.browse_tile_sizes).length - 1);
-        fitThumbnails = state.preferences.getBoolean("web-fit-thumbnails", false);
+        fitThumbnails = state.preferences.getBoolean(navigationKey("web-fit-thumbnails"), false);
         UiSource.remember(this, state.key);
         pendingSection = saved == null ? GalleryWorkspace.destination(getIntent())
                 : saved.getString(GalleryWorkspace.SECTION, GalleryWorkspace.LIBRARY);
@@ -223,8 +225,12 @@ public final class WebLibraryActivity extends SecureActivity {
         editingTerms = false;
     }
 
+    private String navigationKey(String key) {
+        return DesktopNavigation.key(desktopNavigation, key);
+    }
+
     private int preference(String key, int max) {
-        return Math.max(0, Math.min(max, state.preferences.getInt(key, 0)));
+        return Math.max(0, Math.min(max, state.preferences.getInt(navigationKey(key), 0)));
     }
 
     private int columns() {
@@ -502,8 +508,13 @@ public final class WebLibraryActivity extends SecureActivity {
         remember();
         cancelRequest();
         if (grid != null) closeGrid();
-        if (!viewing) discardLive();
+        if (!viewing && !DesktopSharing.active()) discardLive();
         super.onPause();
+    }
+
+    @Override protected void onStop() {
+        if (!viewing) discardLive();
+        super.onStop();
     }
 
     @Override protected void onDestroy() {
@@ -579,6 +590,7 @@ public final class WebLibraryActivity extends SecureActivity {
     }
 
     private void setup() {
+        if (DesktopSharing.isDesktop(this)) { DesktopSharing.phoneOnly(this); return; }
         if (!ready()) return;
         try {
             Intent configuration = web.configure();
@@ -690,6 +702,7 @@ public final class WebLibraryActivity extends SecureActivity {
 
     private MediaFilter filter() {
         MediaFilter result = new MediaFilter();
+        result.desktop = DesktopSharing.isDesktop(this);
         result.type = type;
         result.shape = shape;
         result.watched = watched;
@@ -712,7 +725,7 @@ public final class WebLibraryActivity extends SecureActivity {
         origin.database.execute(() -> {
             try {
                 int count = origin.library.count(filter);
-                Library.Viewport stored = origin.library.viewport(filter);
+                Library.Viewport stored = origin.library.viewport(desktopNavigation, filter);
                 int next = filter.webQuery == null || filter.webQuery.isEmpty() ? -1 : origin.webCatalogue.next(filter.webQuery);
                 int first = stored == null || count == 0 ? 0 : Math.min(stored.position, count - 1);
                 int start = Math.max(0, first - columns);
@@ -787,7 +800,7 @@ public final class WebLibraryActivity extends SecureActivity {
         Item item = adapter.item(first);
         String key = adapter.snapshot().key();
         origin.database.execute(() -> {
-            try { origin.library.saveViewport(key, item, first, top); } catch (RuntimeException ignored) { }
+            try { origin.library.saveViewport(desktopNavigation, key, item, first, top); } catch (RuntimeException ignored) { }
         });
     }
 
@@ -800,11 +813,11 @@ public final class WebLibraryActivity extends SecureActivity {
     private void persist() {
         try {
             android.content.SharedPreferences.Editor edit = state.preferences.edit()
-                    .putInt("web-filter-type", type).putInt("web-filter-shape", shape)
-                    .putInt("web-filter-watched", watched).putInt("web-filter-rating", rating)
-                    .putInt("web-filter-site-order", siteOrder).putInt("web-tile-size", tileSize)
-                    .putBoolean("web-fit-thumbnails", fitThumbnails);
-            if (!gelbooru) edit.putString("web-query", query);
+                    .putInt(navigationKey("web-filter-type"), type).putInt(navigationKey("web-filter-shape"), shape)
+                    .putInt(navigationKey("web-filter-watched"), watched).putInt(navigationKey("web-filter-rating"), rating)
+                    .putInt(navigationKey("web-filter-site-order"), siteOrder).putInt(navigationKey("web-tile-size"), tileSize)
+                    .putBoolean(navigationKey("web-fit-thumbnails"), fitThumbnails);
+            if (!gelbooru) edit.putString(navigationKey("web-query"), query);
             edit.apply();
         } catch (RuntimeException unavailable) { notice(getString(R.string.browse_settings_save_failed)); }
     }
