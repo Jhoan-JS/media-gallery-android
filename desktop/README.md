@@ -8,8 +8,8 @@ binaries.
 | Crate | Binary | Role |
 | --- | --- | --- |
 | `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-256-GCM vault, PIN/passphrase key wrap |
-| `gallery-ui` | `gallery` | egui/eframe shell + PIN unlock, MediaCache thumbs/viewer, rail nav, Sources → Connect Tato |
-| `gallery-ipc` | (lib) + `smoke_client` example | Length-prefixed IPC over UDS (Linux) / named pipes (Windows); mutual auth; capability negotiation |
+| `gallery-ui` | `gallery` | egui/eframe shell + PIN/strict unlock, session lock, MediaCache, Downloads, Sources → Connect Tato |
+| `gallery-ipc` | (lib) + `smoke_client` example | Length-prefixed IPC over UDS (Linux) / named pipes (Windows); mutual auth; auto IPC secret pairing |
 | `connector-tato` | `connector-tato` | Separate networked process; **embeds** tatotalk-cli; AuthKey + MTProto stay here |
 
 ## Thumbs / chunks / playback
@@ -40,8 +40,29 @@ Offline queue mirrors Android Lite `DownloadService` / Downloads tab:
 
 - **SQLCipher** (`rusqlite` + bundled SQLCipher / vendored OpenSSL) for `library.db`
 - **AES-256-GCM** chunk files under `chunks/` (128 KiB plaintext max; Android `ChunkCipher` layout: 12-byte nonce + ciphertext + tag; AAD = chunk id)
-- Random 32-byte **master key**, wrapped with PIN (**PBKDF2-HMAC-SHA256**, 210k iters) and optional passphrase (**Argon2id**)
+- Random 32-byte **master key**, wrapped with PIN (**PBKDF2-HMAC-SHA256**, 210k iters) and optional **strict** passphrase (**Argon2id**, ≥20 chars)
 - Decrypt **streaming in RAM** by block — ciphertext `.part` files only; **no plaintext temp files**
+
+### Session lock · strict mode
+
+- **Settings** (rail): lock on minimize; idle lock (minutes, `0` = off). Locking drops the vault master key from RAM.
+- **Strict mode**: separate passphrase wrap; unlock UI accepts **passphrase only** (no PIN bypass). Disable requires confirming the passphrase. **There is no recovery** for a forgotten strict passphrase.
+- Prefs: `session_lock.json` next to the vault (UX only — not key material).
+
+### Auto IPC secret
+
+Gallery and `connector-tato` share a per-install secret without manual `$env`:
+
+1. `GALLERY_IPC_SECRET` (64 hex) if set — CI / override
+2. Else load-or-create `%LOCALAPPDATA%\GalleryLite\ipc.secret` (Windows) / `~/.local/share/gallery-lite/ipc.secret` (Linux), or `{GALLERY_VAULT}/ipc.secret`
+3. Optional path override: `GALLERY_IPC_SECRET_FILE`
+
+### Network isolation (OS)
+
+See [packaging/network-isolation.md](packaging/network-isolation.md):
+
+- Linux: `PrivateNetwork=yes` / `scripts/isolate-gallery-linux.sh` (`unshare -n`)
+- Windows: `scripts/isolate-gallery-windows.ps1` (outbound firewall block for `gallery.exe`)
 
 Default vault path:
 
@@ -93,33 +114,31 @@ Load order (same as tatotalk-cli):
 cargo run -p connector-tato -- --authkey-check
 ```
 
-## IPC mock smoke (CI / no secrets)
+## IPC mock smoke (CI / no AuthKey)
 
 No AuthKey and no DC traffic — fixture handler answers identity / capabilities /
-channels / page / thumb / range.
+channels / page / thumb / range. **IPC secret is auto-paired** (no manual env).
 
 ```powershell
 cd desktop
-
-# 64 hex chars (32 bytes). Keep this private; later it lives in the vault.
-$env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
 $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-smoke"
+# Optional CI override only:
+# $env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
 
-# Terminal 1 — mock connector
+# Terminal 1 — mock connector (creates/loads ipc.secret automatically)
 cargo run -p connector-tato -- --mock
 
-# Terminal 2 — gallery-side client (same env vars)
+# Terminal 2 — gallery-side client (same endpoint; same auto secret)
 cargo run -p gallery-ipc --example smoke_client
 ```
 
 Expect `smoke OK`, two demo channels, and mock page/thumb/range counts.
-Wrong `GALLERY_IPC_SECRET` must fail auth. (`--ipc-smoke` is an alias of `--mock`.)
+A wrong `GALLERY_IPC_SECRET` override must fail auth. (`--ipc-smoke` ≡ `--mock`.)
 
 ### Linux mock
 
 ```sh
 cd desktop
-export GALLERY_IPC_SECRET="$(openssl rand -hex 32)"
 export GALLERY_IPC_ENDPOINT="/tmp/gallery-lite-smoke.sock"
 cargo run -p connector-tato -- --mock &
 sleep 0.3
@@ -146,22 +165,21 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
    cargo run -p connector-tato -- --authkey-check
    ```
 
-4. Start the live connector and gallery-side client:
+4. Start the live connector and gallery-side client (secret auto-pairs):
 
    ```powershell
-   $env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
    $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-tato"
    # optional: $env:TATOTALK_HOME = "D:\path\to\tatotalk-data"
 
    # Terminal 1
    cargo run -p connector-tato -- --serve
 
-   # Terminal 2 (same env)
+   # Terminal 2 (same endpoint)
    cargo run -p gallery-ipc --example smoke_client
    ```
 
-5. Run the gallery UI with the **same** `GALLERY_IPC_SECRET` / `GALLERY_IPC_ENDPOINT`
-   (gallery never opens `TATOTALK_HOME` or `authkey.bin`):
+5. Run the gallery UI (same endpoint; auto IPC secret — gallery never opens
+   `TATOTALK_HOME` or `authkey.bin`):
 
    ```powershell
    cargo run -p gallery-ui
@@ -174,15 +192,15 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
 If `--serve` fails with missing AuthKey or `SESSION_REVOKED`, try another key
 candidate (`extract-authkey.py --save --index N`) or set `TATOTALK_HOME`.
 
-## Windows progressive smoke (AuthKey **or** mock)
+## Windows smoke (lock / strict / auto IPC / progressive)
 
-Two terminals; same secret/endpoint. Goal: thumbs appear without “…”, images decode,
-videos open **immediately** (chunk 0 + bounded read-ahead), UI never freezes waiting
-for the whole file, Downloads header matches the queue.
+Two terminals; **no manual secret** (auto file under `%LOCALAPPDATA%\GalleryLite\`).
+Goal: lock/strict options work, thumbs appear without “…”, images decode, videos open
+**immediately** (chunk 0 + bounded read-ahead), UI never freezes waiting for the whole
+file, Downloads header matches the queue.
 
 ```powershell
 cd desktop
-$env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
 $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-thumbs"
 $env:GALLERY_VAULT = "D:\tmp\gallery-vault-thumbs"   # optional portable vault
 
@@ -194,43 +212,32 @@ cargo run -p connector-tato -- --mock          # no AuthKey / CI
 cargo run -p gallery-ui
 ```
 
-1. Create/unlock vault with a PIN.
-2. **Sources** → **Connect Tato (IPC)** — UI stays interactive while sync runs in the background.
-3. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbs load async (no permanent “…”).
-4. Open **demo.png** → viewer shows the decoded image (not “format not decoded”).
-5. Open **demo-stream.mp4** → viewer opens in ~1–2s with a poster / ready note; vault gains only a few `*.gcm` chunks (not ~40). Use **Seek +1 MiB** to demand-fetch more; **← Back** cancels in-flight work.
-6. **Save offline** on a tile → Downloads shows `N queued` matching the list (not “Queue empty” while a toast still says Queued).
-7. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext media files).
+1. Create vault with a PIN (optionally enable strict passphrase ≥20 chars on create).
+2. **Settings** → confirm lock on minimize / idle minutes → **Save lock options**.
+3. Optional: **Enable strict mode** → Lock → unlock requires passphrase only (wrong phrase: no recovery).
+4. **Sources** → **Connect Tato (IPC)** (auto secret; UI stays interactive while sync runs).
+5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbs load async (no permanent “…”).
+6. Open **demo.png** → viewer shows the decoded image (not “format not decoded”).
+7. Open **demo-stream.mp4** → viewer opens in ~1–2s with a poster / ready note; vault gains only a few `*.gcm` chunks (not ~40). Use **Seek +1 MiB** to demand-fetch more; **← Back** cancels in-flight work.
+8. **Save offline** on a tile → Downloads shows `N queued` matching the list.
+9. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext media files).
+10. Minimize or click **Lock** → vault key cleared; unlock again (PIN or strict passphrase).
+11. (Admin, optional) `.\scripts\isolate-gallery-windows.ps1 -GalleryExe path\to\gallery.exe`.
 
 ## Windows downloads smoke (AuthKey **or** mock)
 
-Same two-terminal setup as thumbs (keep connector running).
+Same two-terminal setup as above (keep connector running; secret stays auto-paired).
 
 1. **Sources** → **Connect Tato (IPC)** → open a Library tile.
 2. In the viewer click **Save offline** → rail **Downloads** shows the queue row with % / size.
 3. **Pause** / **Resume** (or **Pause all** / **Resume all**); progress stays on a 128 KiB boundary.
 4. Optional: **Cancel** discards partial `*.gcm` for that item; completed items leave the queue and stay offline in the vault.
-5. **Lock**, unlock with the same PIN — interrupted work resumes (`running` demoted to `queued`).
+5. **Lock**, unlock (PIN or strict passphrase) — interrupted work resumes (`running` demoted to `queued`).
 6. Confirm vault `chunks\` still has only `*.gcm` / `*.part` (no plaintext media files).
 
-## UI smoke (Windows)
-
-```powershell
-cd desktop
-cargo run -p gallery-ui
-```
-
-1. Optional portable vault: `$env:GALLERY_VAULT="D:\tmp\gallery-vault"`.
-2. On first launch, enter a PIN and click **Create vault**.
-3. Confirm the **rail** (wide window) shows Library / Saved / Downloads / Sources in that order with DESIGN colors (dark green surface `#141715`, accent `#BDC9A4`).
-4. Library empty state → **Import local files** → paste a file path → **Import into vault** (ciphertext only under `chunks\`).
-5. Open the source chip (**On this device ▾**) → source picker lists Tato / Telegram / On this device (PC-only; not phone sync).
-6. Visit **Saved**, **Downloads**, **Sources** empty states; Sources row actions stay local.
-7. Click **Lock**, relaunch, enter the same PIN → **Unlock**; a wrong PIN shows “Incorrect PIN”.
-
 Or after a release build, run `target\release\gallery.exe`. See
-[packaging/windows-portable.md](packaging/windows-portable.md) for the portable
-zip recipe.
+[packaging/windows-portable.md](packaging/windows-portable.md) and
+[packaging/network-isolation.md](packaging/network-isolation.md).
 
 ## Run (Linux)
 
@@ -249,6 +256,7 @@ Gallery crates must not link HTTP/MTProto stacks (including `tatotalk-cli`):
 
 CI runs the same script on Linux and Windows. `eframe`/`egui-winit` still
 enable the optional `links` feature (`webbrowser`), which only hands URLs to
-the OS browser—it is not an in-process HTTP or MTProto client. OS firewall
-rules for `gallery.exe` remain the hard isolation backstop in later phases.
+the OS browser—it is not an in-process HTTP or MTProto client. OS firewall /
+`PrivateNetwork` isolation is documented in
+[packaging/network-isolation.md](packaging/network-isolation.md).
 Networking belongs only in `connector-*` binaries.

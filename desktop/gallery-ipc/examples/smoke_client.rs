@@ -1,39 +1,32 @@
 //! Gallery-side smoke client: mutual auth + identity / capabilities / channels.
 //!
 //! ```text
-//! # terminal 1
-//! export GALLERY_IPC_SECRET=$(openssl rand -hex 32)
+//! # terminal 1 — auto IPC secret (or set GALLERY_IPC_SECRET to override)
 //! export GALLERY_IPC_ENDPOINT=/tmp/gallery-lite-smoke.sock   # or omit for default
 //! cargo run -p connector-tato -- --ipc-smoke
 //!
-//! # terminal 2 (same env)
+//! # terminal 2 (same endpoint; secret auto-paired)
 //! cargo run -p gallery-ipc --example smoke_client
 //! ```
 //!
 //! Windows (PowerShell): see `desktop/README.md`.
 
-use gallery_ipc::{GalleryClient, InstallSecret};
+use gallery_ipc::{default_secret_path, resolve_install_secret, GalleryClient};
 use std::env;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let secret_hex = match env::var("GALLERY_IPC_SECRET") {
-        Ok(s) if !s.is_empty() => s,
-        _ => {
-            eprintln!("GALLERY_IPC_SECRET (64 hex chars) is required");
-            return ExitCode::FAILURE;
-        }
-    };
-    let secret = match InstallSecret::from_hex(&secret_hex) {
+    let secret = match resolve_install_secret() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("bad secret: {e}");
+            eprintln!("IPC secret: {e}");
             return ExitCode::FAILURE;
         }
     };
     let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
 
     println!("gallery-ipc smoke client");
+    println!("  secret: auto (env override or {})", default_secret_path().display());
     println!(
         "  endpoint: {}",
         endpoint
@@ -119,7 +112,10 @@ fn main() -> ExitCode {
                         0,
                         length,
                     ) {
-                        Ok(bytes) => println!("  range bytes: {} (aligned request {length})", bytes.len()),
+                        Ok(bytes) => println!(
+                            "  range bytes: {} (aligned request {length})",
+                            bytes.len()
+                        ),
                         Err(e) => println!("  range skipped: {e}"),
                     }
                 }

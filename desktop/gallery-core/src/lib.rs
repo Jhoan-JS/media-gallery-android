@@ -18,6 +18,7 @@ pub mod error;
 pub mod image_decode;
 pub mod media;
 pub mod media_cache;
+pub mod session_lock;
 pub mod source;
 pub mod theme;
 pub mod vault;
@@ -33,6 +34,7 @@ pub use error::{Result, VaultError};
 pub use image_decode::{decode_rgba, RgbaImage};
 pub use media::MediaItem;
 pub use media_cache::{MediaCache, RemoteBytes};
+pub use session_lock::{SessionLockPrefs, DEFAULT_IDLE_LOCK_SECS, STRICT_PASSPHRASE_MIN_LEN};
 pub use source::SourceKind;
 pub use vault::{vault_exists, VaultSession};
 pub use viewport::{desktop_key, query_key_for, Viewport, DESKTOP_PREFIX};
@@ -90,8 +92,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let session =
-            VaultSession::create(&dir, b"4242", Some(b"strict-passphrase")).expect("create");
+        let session = VaultSession::create(
+            &dir,
+            b"4242",
+            Some(b"strict-passphrase-ok!!"),
+        )
+        .expect("create");
         session
             .put_chunk("media/demo/0", b"payload-bytes")
             .expect("put");
@@ -127,8 +133,8 @@ mod tests {
             .unwrap();
         assert_eq!(streamed, b"payload-bytes");
 
-        let via_pass =
-            VaultSession::unlock_with_passphrase(&dir, b"strict-passphrase").expect("passphrase");
+        let via_pass = VaultSession::unlock_with_passphrase(&dir, b"strict-passphrase-ok!!")
+            .expect("passphrase");
         assert_eq!(
             via_pass.get_chunk("media/demo/0").unwrap().unwrap(),
             b"payload-bytes"
@@ -137,6 +143,32 @@ mod tests {
             VaultSession::unlock_with_passphrase(&dir, b"nope"),
             Err(VaultError::WrongCredentials)
         ));
+        assert!(VaultSession::strict_enabled(&dir));
+
+        // Disable strict requires the passphrase — no PIN bypass / recovery.
+        let via_pass = VaultSession::unlock_with_passphrase(&dir, b"strict-passphrase-ok!!")
+            .expect("again");
+        assert!(matches!(
+            via_pass.disable_strict(b"wrong"),
+            Err(VaultError::WrongCredentials)
+        ));
+        via_pass
+            .disable_strict(b"strict-passphrase-ok!!")
+            .expect("disable");
+        assert!(!VaultSession::strict_enabled(&dir));
+        drop(via_pass);
+
+        let pin_only = VaultSession::unlock_with_pin(&dir, b"4242").unwrap();
+        pin_only
+            .enable_strict(b"another-strict-passphrase!!")
+            .expect("enable");
+        assert!(pin_only.is_strict());
+        drop(pin_only);
+        assert!(VaultSession::unlock_with_passphrase(
+            &dir,
+            b"another-strict-passphrase!!"
+        )
+        .is_ok());
 
         // Import path: encrypt from source file without leaving plaintext under vault/.
         let src = dir.join("source.bin");
@@ -144,7 +176,9 @@ mod tests {
             let mut f = std::fs::File::create(&src).unwrap();
             f.write_all(&[7u8; 200_000]).unwrap();
         }
-        let via_pass = VaultSession::unlock_with_pin(&dir, b"4242").unwrap();
+        // Strict still on — unlock with passphrase for import.
+        let via_pass = VaultSession::unlock_with_passphrase(&dir, b"another-strict-passphrase!!")
+            .unwrap();
         let total = via_pass.import_file(&src, "local-1").unwrap();
         assert_eq!(total, 200_000);
         let first = via_pass.get_chunk("import/local-1/0").unwrap().unwrap();

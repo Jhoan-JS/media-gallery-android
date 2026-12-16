@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::Instant;
 
 use eframe::egui::{
     self, Color32, ColorImage, Frame, Margin, RichText, Rounding, Sense, Stroke, TextEdit,
@@ -9,9 +10,10 @@ use eframe::egui::{
 };
 use gallery_core::{
     format_bytes, percent, remaining_label, theme, vault_exists, Destination, DownloadQueue,
-    DownloadRow, DownloadStatus, MediaCache, MediaItem, RgbaImage, SourceKind, StepOutcome,
-    VaultError, VaultSession, ERROR_CHANGED, ERROR_NO_SPACE,
+    DownloadRow, DownloadStatus, MediaCache, MediaItem, RgbaImage, SessionLockPrefs, SourceKind,
+    StepOutcome, VaultError, VaultSession, ERROR_CHANGED, ERROR_NO_SPACE, STRICT_PASSPHRASE_MIN_LEN,
 };
+use gallery_ipc::default_secret_path;
 
 use crate::ipc_bridge::IpcRemote;
 use crate::media_jobs::{
@@ -44,6 +46,7 @@ enum Overlay {
     Filters,
     Import,
     Viewer,
+    Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +64,10 @@ pub struct GalleryApp {
     overlay: Overlay,
     vault_root: PathBuf,
     pin: String,
+    passphrase: String,
+    passphrase_confirm: String,
+    /// On first create, optionally wrap with a strict passphrase.
+    create_with_strict: bool,
     status: String,
     unlocked: bool,
     session: Option<VaultSession>,
@@ -90,6 +97,13 @@ pub struct GalleryApp {
     media_jobs: MediaJobs,
     /// Background Connect Tato job (keeps the egui thread responsive).
     connect_rx: Option<Receiver<ConnectOutcome>>,
+    lock_prefs: SessionLockPrefs,
+    last_activity: Instant,
+    was_minimized: bool,
+    /// Settings form buffers for enabling/disabling strict mode.
+    settings_phrase: String,
+    settings_phrase_confirm: String,
+    idle_mins_buf: String,
 }
 
 impl GalleryApp {
@@ -97,17 +111,18 @@ impl GalleryApp {
         apply_design_theme(&cc.egui_ctx);
         let vault_root = default_vault_root();
         let exists = vault_exists(&vault_root);
+        let strict = VaultSession::strict_enabled(&vault_root);
+        let lock_prefs = SessionLockPrefs::load(&vault_root);
         Self {
             destination: Destination::Library,
             screen: Screen::Unlock,
             overlay: Overlay::None,
-            vault_root,
+            vault_root: vault_root.clone(),
             pin: String::new(),
-            status: if exists {
-                "Enter PIN to unlock the local vault.".into()
-            } else {
-                "Choose a PIN to create the encrypted vault on this device.".into()
-            },
+            passphrase: String::new(),
+            passphrase_confirm: String::new(),
+            create_with_strict: false,
+            status: unlock_status_message(exists, strict),
             unlocked: false,
             session: None,
             source: SourceKind::Local,
@@ -133,6 +148,12 @@ impl GalleryApp {
             video_buffered: 0,
             media_jobs: MediaJobs::new(),
             connect_rx: None,
+            lock_prefs: lock_prefs.clone(),
+            last_activity: Instant::now(),
+            was_minimized: false,
+            settings_phrase: String::new(),
+            settings_phrase_confirm: String::new(),
+            idle_mins_buf: idle_mins_string(lock_prefs.idle_lock_secs),
         }
     }
 }
@@ -141,6 +162,9 @@ impl eframe::App for GalleryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_connect_job(ctx);
         self.poll_media_jobs(ctx);
+        if self.unlocked {
+            self.track_activity_and_maybe_lock(ctx);
+        }
         match self.screen {
             Screen::Unlock => self.unlock_ui(ctx),
             Screen::Shell => {
@@ -157,6 +181,9 @@ impl eframe::App for GalleryApp {
 
 impl GalleryApp {
     fn unlock_ui(&mut self, ctx: &egui::Context) {
+        let exists = vault_exists(&self.vault_root);
+        let strict = VaultSession::strict_enabled(&self.vault_root);
+
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
@@ -179,22 +206,73 @@ impl GalleryApp {
                     );
                     ui.add_space(32.0);
 
-                    ui.label(RichText::new("PIN").size(14.0).color(color(theme::TEXT)));
-                    ui.add_space(6.0);
-                    let edit = TextEdit::singleline(&mut self.pin)
-                        .password(true)
-                        .desired_width(240.0)
-                        .hint_text("PIN");
-                    let response = ui.add(edit);
-                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.submit_pin();
-                    }
-                    ui.add_space(16.0);
+                    if exists && strict {
+                        // Strict mode: passphrase only — no PIN unlock path (no bypass).
+                        ui.label(
+                            RichText::new("Strict passphrase")
+                                .size(14.0)
+                                .color(color(theme::TEXT)),
+                        );
+                        ui.add_space(6.0);
+                        let edit = TextEdit::singleline(&mut self.passphrase)
+                            .password(true)
+                            .desired_width(280.0)
+                            .hint_text("Vault passphrase");
+                        let response = ui.add(edit);
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.submit_unlock();
+                        }
+                    } else {
+                        ui.label(RichText::new("PIN").size(14.0).color(color(theme::TEXT)));
+                        ui.add_space(6.0);
+                        let edit = TextEdit::singleline(&mut self.pin)
+                            .password(true)
+                            .desired_width(240.0)
+                            .hint_text("PIN");
+                        let response = ui.add(edit);
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.submit_unlock();
+                        }
 
-                    let exists = vault_exists(&self.vault_root);
+                        if !exists {
+                            ui.add_space(12.0);
+                            ui.checkbox(
+                                &mut self.create_with_strict,
+                                RichText::new("Enable strict mode (separate passphrase)")
+                                    .size(13.0)
+                                    .color(color(theme::TEXT)),
+                            );
+                            if self.create_with_strict {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "≥{STRICT_PASSPHRASE_MIN_LEN} characters · no recovery if forgotten"
+                                    ))
+                                    .size(12.0)
+                                    .color(color(theme::MUTED)),
+                                );
+                                ui.add_space(6.0);
+                                ui.add(
+                                    TextEdit::singleline(&mut self.passphrase)
+                                        .password(true)
+                                        .desired_width(280.0)
+                                        .hint_text("Strict passphrase"),
+                                );
+                                ui.add_space(6.0);
+                                ui.add(
+                                    TextEdit::singleline(&mut self.passphrase_confirm)
+                                        .password(true)
+                                        .desired_width(280.0)
+                                        .hint_text("Confirm passphrase"),
+                                );
+                            }
+                        }
+                    }
+
+                    ui.add_space(16.0);
                     let label = if exists { "Unlock" } else { "Create vault" };
                     if accent_button(ui, label, Vec2::new(240.0, 36.0)).clicked() {
-                        self.submit_pin();
+                        self.submit_unlock();
                     }
 
                     ui.add_space(16.0);
@@ -213,16 +291,43 @@ impl GalleryApp {
             });
     }
 
-    fn submit_pin(&mut self) {
-        if self.pin.is_empty() {
-            self.status = "PIN required.".into();
-            return;
-        }
-        let pin = self.pin.as_bytes();
-        let result = if vault_exists(&self.vault_root) {
-            VaultSession::unlock_with_pin(&self.vault_root, pin)
+    fn submit_unlock(&mut self) {
+        let exists = vault_exists(&self.vault_root);
+        let strict = VaultSession::strict_enabled(&self.vault_root);
+
+        let result = if exists && strict {
+            if self.passphrase.is_empty() {
+                self.status = "Strict passphrase required. There is no recovery.".into();
+                return;
+            }
+            VaultSession::unlock_with_passphrase(&self.vault_root, self.passphrase.as_bytes())
+        } else if exists {
+            if self.pin.is_empty() {
+                self.status = "PIN required.".into();
+                return;
+            }
+            VaultSession::unlock_with_pin(&self.vault_root, self.pin.as_bytes())
         } else {
-            match VaultSession::create(&self.vault_root, pin, None) {
+            if self.pin.is_empty() {
+                self.status = "PIN required.".into();
+                return;
+            }
+            let phrase = if self.create_with_strict {
+                if self.passphrase.chars().count() < STRICT_PASSPHRASE_MIN_LEN {
+                    self.status = format!(
+                        "Strict passphrase must be at least {STRICT_PASSPHRASE_MIN_LEN} characters."
+                    );
+                    return;
+                }
+                if self.passphrase != self.passphrase_confirm {
+                    self.status = "Passphrases do not match.".into();
+                    return;
+                }
+                Some(self.passphrase.as_bytes())
+            } else {
+                None
+            };
+            match VaultSession::create(&self.vault_root, self.pin.as_bytes(), phrase) {
                 Ok(session) => {
                     let _ = session.catalog().set_setting("created_by", "gallery-ui");
                     let _ = session
@@ -231,6 +336,7 @@ impl GalleryApp {
                     let _ = session
                         .catalog()
                         .upsert_channel(1, "On this device", "local");
+                    let _ = self.lock_prefs.save(&self.vault_root);
                     Ok(session)
                 }
                 Err(e) => Err(e),
@@ -262,18 +368,59 @@ impl GalleryApp {
                 }
                 self.unlocked = true;
                 self.pin.clear();
+                self.passphrase.clear();
+                self.passphrase_confirm.clear();
                 self.status.clear();
                 self.toast.clear();
                 self.overlay = Overlay::None;
+                self.last_activity = Instant::now();
+                self.was_minimized = false;
                 self.screen = Screen::Shell;
             }
             Err(VaultError::WrongCredentials) => {
-                self.status = "Incorrect PIN.".into();
-                self.pin.clear();
+                if strict {
+                    self.status = "Incorrect passphrase. There is no recovery.".into();
+                    self.passphrase.clear();
+                } else {
+                    self.status = "Incorrect PIN.".into();
+                    self.pin.clear();
+                }
             }
             Err(e) => {
                 self.status = format!("Vault error: {e}");
             }
+        }
+    }
+
+    fn track_activity_and_maybe_lock(&mut self, ctx: &egui::Context) {
+        let (any_input, minimized) = ctx.input(|i| {
+            let input = i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.pointer.button_down(egui::PointerButton::Primary)
+                || !i.keys_down.is_empty()
+                || i.smooth_scroll_delta != Vec2::ZERO
+                || !i.events.is_empty();
+            let minimized = i.viewport().minimized.unwrap_or(false);
+            (input, minimized)
+        });
+        if any_input {
+            self.last_activity = Instant::now();
+        }
+
+        if self.lock_prefs.lock_on_minimize {
+            if minimized && !self.was_minimized {
+                self.was_minimized = true;
+                self.lock();
+                return;
+            }
+            if !minimized {
+                self.was_minimized = false;
+            }
+        }
+
+        let idle_secs = self.lock_prefs.idle_lock_secs;
+        if idle_secs > 0 && self.last_activity.elapsed().as_secs() >= idle_secs {
+            self.lock();
         }
     }
 
@@ -315,6 +462,13 @@ impl GalleryApp {
                         if quiet_button(ui, "Lock").clicked() {
                             self.lock();
                         }
+                        ui.add_space(4.0);
+                        if quiet_button(ui, "Settings").clicked() {
+                            self.overlay = Overlay::Settings;
+                            self.settings_phrase.clear();
+                            self.settings_phrase_confirm.clear();
+                            self.idle_mins_buf = idle_mins_string(self.lock_prefs.idle_lock_secs);
+                        }
                     });
                 });
         } else {
@@ -325,6 +479,15 @@ impl GalleryApp {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         self.nav_destinations(ui);
+                        if quiet_button(ui, "Settings").clicked() {
+                            self.overlay = Overlay::Settings;
+                            self.settings_phrase.clear();
+                            self.settings_phrase_confirm.clear();
+                            self.idle_mins_buf = idle_mins_string(self.lock_prefs.idle_lock_secs);
+                        }
+                        if quiet_button(ui, "Lock").clicked() {
+                            self.lock();
+                        }
                     });
                 });
         }
@@ -341,6 +504,7 @@ impl GalleryApp {
                     Overlay::Filters => self.filters_panel(ui),
                     Overlay::Import => self.import_panel(ui),
                     Overlay::Viewer => self.viewer_panel(ui),
+                    Overlay::Settings => self.settings_panel(ui),
                     Overlay::None => self.destination_body(ui),
                 }
             });
@@ -828,9 +992,10 @@ impl GalleryApp {
 
         ui.add_space(16.0);
         ui.label(
-            RichText::new(
-                "Start connector-tato --mock or --serve in another terminal (same GALLERY_IPC_SECRET / ENDPOINT), then connect:",
-            )
+            RichText::new(format!(
+                "Start connector-tato --mock or --serve in another terminal (IPC secret auto-pairs at {}). Optional GALLERY_IPC_ENDPOINT:",
+                default_secret_path().display()
+            ))
             .size(13.0)
             .color(color(theme::MUTED)),
         );
@@ -840,9 +1005,10 @@ impl GalleryApp {
                 self.connect_tato();
             }
             if quiet_button(ui, "How to run connector").clicked() {
-                self.toast =
-                    "connector-tato --mock (CI) or --serve (AuthKey). Gallery never reads authkey.bin."
-                        .into();
+                self.toast = format!(
+                    "connector-tato --mock (CI) or --serve (AuthKey). Secret auto: {}. Gallery never reads authkey.bin.",
+                    default_secret_path().display()
+                );
             }
         });
 
@@ -1515,6 +1681,10 @@ impl GalleryApp {
         self.download_count = 0;
         self.favorite_count = 0;
         self.pin.clear();
+        self.passphrase.clear();
+        self.passphrase_confirm.clear();
+        self.settings_phrase.clear();
+        self.settings_phrase_confirm.clear();
         self.toast.clear();
         self.download_notice.clear();
         self.download_rows.clear();
@@ -1529,8 +1699,197 @@ impl GalleryApp {
         self.viewer_item = None;
         self.viewer_texture = None;
         self.viewer_note.clear();
-        self.status = "Vault locked. Enter PIN to unlock.".into();
+        let strict = VaultSession::strict_enabled(&self.vault_root);
+        self.status = if strict {
+            "Vault locked. Enter strict passphrase to unlock. There is no recovery.".into()
+        } else {
+            "Vault locked. Enter PIN to unlock.".into()
+        };
         self.screen = Screen::Unlock;
+    }
+
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Settings")
+                .size(24.0)
+                .color(color(theme::TEXT)),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Session lock · strict mode · IPC pairing")
+                .size(14.0)
+                .color(color(theme::ACCENT)),
+        );
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(16.0);
+
+        if !self.toast.is_empty() {
+            ui.label(
+                RichText::new(&self.toast)
+                    .size(13.0)
+                    .color(color(theme::ACCENT)),
+            );
+            ui.add_space(12.0);
+        }
+
+        ui.label(
+            RichText::new("Session lock")
+                .size(16.0)
+                .color(color(theme::TEXT)),
+        );
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut self.lock_prefs.lock_on_minimize,
+            RichText::new("Lock when minimized (clears vault key from RAM)")
+                .size(14.0)
+                .color(color(theme::TEXT)),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Idle lock (minutes, 0 = off)")
+                    .size(14.0)
+                    .color(color(theme::TEXT)),
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.idle_mins_buf)
+                    .desired_width(48.0)
+                    .hint_text("5"),
+            );
+        });
+        ui.add_space(8.0);
+        if accent_button(ui, "Save lock options", Vec2::new(180.0, TOUCH - 8.0)).clicked() {
+            let mins: u64 = self.idle_mins_buf.trim().parse().unwrap_or(0);
+            self.lock_prefs.idle_lock_secs = mins.saturating_mul(60);
+            self.idle_mins_buf = idle_mins_string(self.lock_prefs.idle_lock_secs);
+            match self.lock_prefs.save(&self.vault_root) {
+                Ok(()) => {
+                    self.toast = "Lock options saved.".into();
+                    self.last_activity = Instant::now();
+                }
+                Err(e) => self.toast = format!("Could not save lock options: {e}"),
+            }
+        }
+
+        ui.add_space(24.0);
+        ui.label(
+            RichText::new("Strict mode")
+                .size(16.0)
+                .color(color(theme::TEXT)),
+        );
+        ui.add_space(4.0);
+        let strict = self
+            .session
+            .as_ref()
+            .map(|s| s.is_strict())
+            .unwrap_or_else(|| VaultSession::strict_enabled(&self.vault_root));
+        if strict {
+            ui.label(
+                RichText::new(
+                    "Enabled · unlock requires your passphrase. There is no recovery if forgotten.",
+                )
+                .size(13.0)
+                .color(color(theme::MUTED)),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                TextEdit::singleline(&mut self.settings_phrase)
+                    .password(true)
+                    .desired_width(320.0)
+                    .hint_text("Confirm passphrase to disable"),
+            );
+            ui.add_space(8.0);
+            if quiet_button(ui, "Disable strict mode").clicked() {
+                if let Some(session) = self.session.as_ref() {
+                    match session.disable_strict(self.settings_phrase.as_bytes()) {
+                        Ok(()) => {
+                            self.settings_phrase.clear();
+                            self.toast =
+                                "Strict mode disabled. PIN unlock restored.".into();
+                        }
+                        Err(VaultError::WrongCredentials) => {
+                            self.toast =
+                                "Incorrect passphrase. Strict mode stays on.".into();
+                            self.settings_phrase.clear();
+                        }
+                        Err(e) => self.toast = format!("Could not disable strict mode: {e}"),
+                    }
+                }
+            }
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "Off · set a unique passphrase (≥{STRICT_PASSPHRASE_MIN_LEN} chars). No recovery path."
+                ))
+                .size(13.0)
+                .color(color(theme::MUTED)),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                TextEdit::singleline(&mut self.settings_phrase)
+                    .password(true)
+                    .desired_width(320.0)
+                    .hint_text("New strict passphrase"),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                TextEdit::singleline(&mut self.settings_phrase_confirm)
+                    .password(true)
+                    .desired_width(320.0)
+                    .hint_text("Confirm passphrase"),
+            );
+            ui.add_space(8.0);
+            if accent_button(ui, "Enable strict mode", Vec2::new(180.0, TOUCH - 8.0)).clicked() {
+                if self.settings_phrase.chars().count() < STRICT_PASSPHRASE_MIN_LEN {
+                    self.toast = format!(
+                        "Passphrase must be at least {STRICT_PASSPHRASE_MIN_LEN} characters."
+                    );
+                } else if self.settings_phrase != self.settings_phrase_confirm {
+                    self.toast = "Passphrases do not match.".into();
+                } else if let Some(session) = self.session.as_ref() {
+                    match session.enable_strict(self.settings_phrase.as_bytes()) {
+                        Ok(()) => {
+                            self.settings_phrase.clear();
+                            self.settings_phrase_confirm.clear();
+                            self.toast =
+                                "Strict mode enabled. Next unlock needs this passphrase.".into();
+                        }
+                        Err(e) => self.toast = format!("Could not enable strict mode: {e}"),
+                    }
+                }
+            }
+        }
+
+        ui.add_space(24.0);
+        ui.label(
+            RichText::new("IPC pairing")
+                .size(16.0)
+                .color(color(theme::TEXT)),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Auto-managed secret (shared with connector-tato):\n{}",
+                default_secret_path().display()
+            ))
+            .size(13.0)
+            .color(color(theme::MUTED)),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Override with GALLERY_IPC_SECRET or GALLERY_IPC_SECRET_FILE if needed (CI).",
+            )
+            .size(12.0)
+            .color(color(theme::OUTLINE)),
+        );
+
+        ui.add_space(24.0);
+        if quiet_button(ui, "Close").clicked() {
+            self.overlay = Overlay::None;
+            self.toast.clear();
+        }
     }
 
     fn refresh_download_rows(&mut self) {
@@ -1881,6 +2240,20 @@ fn apply_design_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 8.0);
     ctx.set_style(style);
+}
+
+fn unlock_status_message(exists: bool, strict: bool) -> String {
+    if !exists {
+        "Choose a PIN to create the encrypted vault on this device.".into()
+    } else if strict {
+        "Strict mode · enter passphrase to unlock. There is no recovery.".into()
+    } else {
+        "Enter PIN to unlock the local vault.".into()
+    }
+}
+
+fn idle_mins_string(secs: u64) -> String {
+    (secs / 60).to_string()
 }
 
 fn color(c: theme::ColorRgb) -> Color32 {

@@ -13,7 +13,8 @@ mod media_loc;
 mod tato;
 
 use gallery_ipc::{
-    Capabilities, ConnectorServer, InstallSecret, IpcError, SmokeHandler, PROTOCOL_VERSION,
+    default_secret_path, resolve_install_secret, Capabilities, ConnectorServer, InstallSecret,
+    IpcError, SmokeHandler, PROTOCOL_VERSION,
 };
 use std::env;
 use std::process::ExitCode;
@@ -53,9 +54,15 @@ fn print_help() {
     println!("  connector-tato --authkey-check      print AuthKey search paths (no key bytes)");
     println!();
     println!("Env:");
-    println!("  GALLERY_IPC_SECRET     required for --mock/--serve (64 hex chars)");
-    println!("  GALLERY_IPC_ENDPOINT   optional UDS path or \\\\.\\pipe\\name");
-    println!("  TATOTALK_HOME          optional data dir containing authkey.bin");
+    println!("  GALLERY_IPC_SECRET      optional override (64 hex chars)");
+    println!("  GALLERY_IPC_SECRET_FILE optional path (default: auto-managed pairing file)");
+    println!("  GALLERY_IPC_ENDPOINT    optional UDS path or \\\\.\\pipe\\name");
+    println!("  TATOTALK_HOME           optional data dir containing authkey.bin");
+    println!();
+    println!("IPC secret (auto):");
+    println!("  First run generates and stores a shared secret at:");
+    println!("  {}", default_secret_path().display());
+    println!("  Gallery and connector both load/create that file — no manual $env needed.");
     println!();
     println!("AuthKey load order (connector-only; gallery never opens these):");
     println!("  {}", authkey::describe_search());
@@ -66,15 +73,8 @@ fn print_help() {
 }
 
 fn require_secret() -> Result<InstallSecret, ExitCode> {
-    let secret_hex = match env::var("GALLERY_IPC_SECRET") {
-        Ok(s) if !s.is_empty() => s,
-        _ => {
-            eprintln!("GALLERY_IPC_SECRET (64 hex chars) is required");
-            return Err(ExitCode::FAILURE);
-        }
-    };
-    InstallSecret::from_hex(&secret_hex).map_err(|e| {
-        eprintln!("bad secret: {e}");
+    resolve_install_secret().map_err(|e| {
+        eprintln!("IPC secret: {e}");
         ExitCode::FAILURE
     })
 }
