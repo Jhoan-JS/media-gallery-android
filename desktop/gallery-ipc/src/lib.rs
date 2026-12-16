@@ -1,105 +1,34 @@
-//! Gallery ↔ connector IPC contract stubs.
+//! Gallery ↔ connector framed IPC.
 //!
-//! Transport (Unix domain sockets on Linux, named pipes on Windows) and mutual
-//! auth land in a later phase. This crate only defines message shapes so the
-//! gallery UI can compile against a stable surface without linking network code.
+//! - Length-prefixed frames (`u32` LE + JSON envelope)
+//! - Transport: Unix domain sockets (Linux) / named pipes (Windows)
+//! - Mutual auth: challenge + per-install shared secret (HMAC-SHA256)
+//! - Capability negotiation on `Ready`
+//! - Connector responses treated as untrusted (validate lengths / offsets / revisions)
+//!
+//! This crate must not pull TCP/HTTP/MTProto dependencies. Gallery binaries stay offline.
 
-use gallery_core::CHUNK_BYTES;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+mod auth;
+mod client;
+mod codec;
+mod error;
+mod frame;
+mod proto;
+mod server;
+mod transport;
+mod validate;
 
-/// Protocol revision for framed RPC (aligned with Android Lite protocol ideas).
-pub const PROTOCOL_VERSION: u32 = 1;
-
-/// Length-prefixed frame header size (u32 little-endian payload length).
-pub const FRAME_LEN_SIZE: usize = 4;
-
-/// Soft upper bound for a single IPC payload during early development.
-pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-
-#[derive(Debug, Error)]
-pub enum IpcError {
-    #[error("frame exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})")]
-    FrameTooLarge,
-    #[error("incomplete frame")]
-    Incomplete,
-}
-
-/// High-level ops that mirror the Android Tato provider contract.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectorOp {
-    Identity,
-    Capabilities,
-    Channels,
-    Page,
-    Thumb,
-    Range,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Capabilities {
-    pub protocol: u32,
-    pub max_range: u32,
-    pub rpc_block: u32,
-}
-
-impl Default for Capabilities {
-    fn default() -> Self {
-        Self {
-            protocol: 2,
-            max_range: 1_048_576,
-            rpc_block: CHUNK_BYTES,
-        }
-    }
-}
-
-/// Placeholder request envelope (serialization only in Phase 0).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Request {
-    pub op: ConnectorOp,
-    pub account: Option<String>,
-}
-
-/// Placeholder response envelope.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Response {
-    pub ok: bool,
-    pub detail: String,
-}
-
-/// Encode a payload length prefix (little-endian u32).
-pub fn encode_frame_len(len: usize) -> Result<[u8; FRAME_LEN_SIZE], IpcError> {
-    if len > MAX_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge);
-    }
-    Ok((len as u32).to_le_bytes())
-}
-
-/// Decode a payload length prefix.
-pub fn decode_frame_len(bytes: &[u8; FRAME_LEN_SIZE]) -> Result<usize, IpcError> {
-    let len = u32::from_le_bytes(*bytes) as usize;
-    if len > MAX_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge);
-    }
-    Ok(len)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_len_roundtrip() {
-        let raw = encode_frame_len(128).unwrap();
-        assert_eq!(decode_frame_len(&raw).unwrap(), 128);
-    }
-
-    #[test]
-    fn rejects_oversized_frame() {
-        assert!(matches!(
-            encode_frame_len(MAX_FRAME_BYTES + 1),
-            Err(IpcError::FrameTooLarge)
-        ));
-    }
-}
+pub use auth::{fresh_challenge, InstallSecret};
+pub use client::GalleryClient;
+pub use error::{IpcError, Result, MAX_FRAME_BYTES};
+pub use frame::{decode_frame_len, encode_frame_len, read_frame, write_frame, FRAME_LEN_SIZE};
+pub use proto::{
+    Capabilities, ChannelInfo, ConnectorOp, Envelope, Identity, MediaRow, PageResult, PeerRole,
+    Request, Response, PROTOCOL_VERSION,
+};
+pub use server::{ConnectorHandler, ConnectorServer, SmokeHandler};
+pub use transport::{connect, default_endpoint, resolve_endpoint, IpcListener, IpcStream};
+pub use validate::{
+    validate_account, validate_channel_id, validate_frame_len, validate_range, validate_response,
+    validate_revision,
+};

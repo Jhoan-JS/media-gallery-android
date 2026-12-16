@@ -4,10 +4,29 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Framed IPC types for gallery ↔ connector (no TCP / no MTProto)"
+description = "Framed IPC for gallery ↔ connector (UDS / named pipes; no TCP / no MTProto)"
 publish = false
 
 [dependencies]
 gallery-core = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+] }
+
+[[example]]
+name = "smoke_client"
+path = "examples/smoke_client.rs"

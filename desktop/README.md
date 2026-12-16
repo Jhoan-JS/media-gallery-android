@@ -9,8 +9,8 @@ binaries.
 | --- | --- | --- |
 | `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-256-GCM vault, PIN/passphrase key wrap |
 | `gallery-ui` | `gallery` | egui/eframe shell + PIN unlock, rail nav, source picker, empty states, local viewport stubs |
-| `gallery-ipc` | (lib) | Framed IPC message stubs (UDS / named pipes later) |
-| `connector-tato` | `connector-tato` | Stub process; tatotalk-cli embed comes later |
+| `gallery-ipc` | (lib) + `smoke_client` example | Length-prefixed IPC over UDS (Linux) / named pipes (Windows); mutual auth; capability negotiation |
+| `connector-tato` | `connector-tato` | Separate process; `--ipc-smoke` serves fake Tato data over IPC (no network / no tatotalk yet) |
 
 ## Vault / crypto
 
@@ -42,13 +42,32 @@ Release:
 cargo build --release -p gallery-ui -p connector-tato
 ```
 
-## Run (Windows smoke test)
+## IPC smoke (Windows)
+
+No network — framed messages over a named pipe with a shared install secret.
+
+```powershell
+cd desktop
+
+# 64 hex chars (32 bytes). Keep this private; later it lives in the vault.
+$env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
+# Optional override; default is \\.\pipe\gallery-lite-connector
+$env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-smoke"
+
+# Terminal 1 — connector stub server (fake identity / capabilities / channels)
+cargo run -p connector-tato -- --ipc-smoke
+
+# Terminal 2 — gallery-side client (same env vars)
+cargo run -p gallery-ipc --example smoke_client
+```
+
+Expect `smoke OK` and two demo channels. Wrong `GALLERY_IPC_SECRET` must fail auth.
+
+## UI smoke (Windows)
 
 ```powershell
 cd desktop
 cargo run -p gallery-ui
-# optional stub:
-cargo run -p connector-tato
 ```
 
 1. Optional portable vault: `$env:GALLERY_VAULT="D:\tmp\gallery-vault"`.
@@ -68,6 +87,17 @@ zip recipe.
 ```sh
 cd desktop
 cargo run -p gallery-ui
+```
+
+### IPC smoke (Linux)
+
+```sh
+cd desktop
+export GALLERY_IPC_SECRET="$(openssl rand -hex 32)"
+export GALLERY_IPC_ENDPOINT="/tmp/gallery-lite-smoke.sock"
+cargo run -p connector-tato -- --ipc-smoke &
+sleep 0.3
+cargo run -p gallery-ipc --example smoke_client
 ```
 
 ## No-network check
