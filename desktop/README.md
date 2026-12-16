@@ -23,6 +23,16 @@ Lite `MediaCache` lives in `gallery-core`:
 
 Gallery stays offline; only `connector-tato` dials out.
 
+## Downloads / resume
+
+Offline queue mirrors Android Lite `DownloadService` / Downloads tab:
+
+- Enqueue from the viewer (**Save offline**)
+- Chunk-aligned progress (128 KiB); pause / cancel / resume / prioritize
+- Resume after unlock (interrupted `running` → `queued`)
+- Bytes only via connector IPC → AES-GCM vault writes; **no plaintext temps**
+- On complete: `media.offline=1` and the queue row is removed
+
 ## Vault / crypto
 
 - **SQLCipher** (`rusqlite` + bundled SQLCipher / vendored OpenSSL) for `library.db`
@@ -184,6 +194,17 @@ cargo run -p gallery-ui
 3. Library shows the demo JPEG (mock) or live channel media (AuthKey).
 4. Click a tile → full-window viewer from MediaCache (vault ciphertext + RAM decrypt).
 5. Confirm `chunks\` under the vault contains only `*.gcm` (no plaintext media files).
+
+## Windows downloads smoke (AuthKey **or** mock)
+
+Same two-terminal setup as thumbs (keep connector running).
+
+1. **Sources** → **Connect Tato (IPC)** → open a Library tile.
+2. In the viewer click **Save offline** → rail **Downloads** shows the queue row with % / size.
+3. **Pause** / **Resume** (or **Pause all** / **Resume all**); progress stays on a 128 KiB boundary.
+4. Optional: **Cancel** discards partial `*.gcm` for that item; completed items leave the queue and stay offline in the vault.
+5. **Lock**, unlock with the same PIN — interrupted work resumes (`running` demoted to `queued`).
+6. Confirm vault `chunks\` still has only `*.gcm` / `*.part` (no plaintext media files).
 
 ## UI smoke (Windows)
 
