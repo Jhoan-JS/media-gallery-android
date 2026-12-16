@@ -12,6 +12,7 @@
 
 pub mod buffered_source;
 pub mod catalog;
+pub mod chunk_io;
 pub mod crypto;
 pub mod download;
 pub mod error;
@@ -22,9 +23,11 @@ pub mod session_lock;
 pub mod source;
 pub mod theme;
 pub mod vault;
+pub mod video;
 pub mod viewport;
 
 pub use buffered_source::BufferedMediaSource;
+pub use chunk_io::{ByteSource, CacheByteSource, ProgressiveIo, SliceByteSource};
 pub use catalog::{Catalog, ChannelRow};
 pub use download::{
     format_bytes, percent, remaining_label, remaining_seconds, resume_bytes, DownloadQueue,
@@ -37,6 +40,7 @@ pub use media_cache::{MediaCache, RemoteBytes};
 pub use session_lock::{SessionLockPrefs, DEFAULT_IDLE_LOCK_SECS, STRICT_PASSPHRASE_MIN_LEN};
 pub use source::SourceKind;
 pub use vault::{vault_exists, VaultSession};
+pub use video::{open_slice, open_source, VideoFrame, VideoPlayer};
 pub use viewport::{desktop_key, query_key_for, Viewport, DESKTOP_PREFIX};
 
 use serde::{Deserialize, Serialize};

@@ -34,4 +34,7 @@ rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"]
 serde_json = "1"
 # Pinned for rustc 1.85 CI — do not float to crates that need edition2024 / rustc 1.88.
 jpeg-decoder = "=0.3.1"
+# openh264 0.9+ needs newer rustc (wide 1.8); stay on 0.6 for workspace MSRV 1.85.
+openh264 = { version = "=0.6.6", default-features = true }
+mp4 = "0.14"
 png = "=0.17.16"

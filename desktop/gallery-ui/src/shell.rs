@@ -17,7 +17,7 @@ use gallery_ipc::default_secret_path;
 
 use crate::ipc_bridge::IpcRemote;
 use crate::media_jobs::{
-    start_video_range, MediaJobs, ViewerOutcome, ViewerResult,
+    start_video_play, start_video_seek, MediaJobs, ViewerOutcome, ViewerResult,
 };
 use crate::viewport_state::LocalViewports;
 
@@ -92,7 +92,10 @@ pub struct GalleryApp {
     viewer_texture: Option<TextureHandle>,
     viewer_note: String,
     viewer_generation: u64,
-    video_playhead: u64,
+    /// Presentation clock (ms) for the open video.
+    video_pts_ms: u64,
+    video_duration_ms: u64,
+    video_playing: bool,
     video_buffered: u32,
     media_jobs: MediaJobs,
     /// Background Connect Tato job (keeps the egui thread responsive).
@@ -144,7 +147,9 @@ impl GalleryApp {
             viewer_texture: None,
             viewer_note: String::new(),
             viewer_generation: 0,
-            video_playhead: 0,
+            video_pts_ms: 0,
+            video_duration_ms: 0,
+            video_playing: false,
             video_buffered: 0,
             media_jobs: MediaJobs::new(),
             connect_rx: None,
@@ -492,11 +497,17 @@ impl GalleryApp {
                 });
         }
 
+        let viewer = matches!(self.overlay, Overlay::Viewer);
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
                     .fill(color(theme::SURFACE))
-                    .inner_margin(Margin::symmetric(20.0, 16.0)),
+                    // DESIGN.md: viewer is full-screen; other pages keep content insets.
+                    .inner_margin(if viewer {
+                        Margin::symmetric(12.0, 10.0)
+                    } else {
+                        Margin::symmetric(20.0, 16.0)
+                    }),
             )
             .show(ctx, |ui| {
                 match self.overlay {
@@ -1030,6 +1041,7 @@ impl GalleryApp {
     }
 
     fn viewer_panel(&mut self, ui: &mut egui::Ui) {
+        // DESIGN.md: viewer gets the full screen; Back restores grid position.
         ui.horizontal(|ui| {
             if quiet_button(ui, "← Back").clicked() {
                 self.close_viewer();
@@ -1042,87 +1054,111 @@ impl GalleryApp {
                 .unwrap_or("Viewer");
             ui.label(
                 RichText::new(title)
-                    .size(20.0)
+                    .size(24.0)
                     .color(color(theme::TEXT)),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if accent_button(ui, "Save offline", Vec2::new(140.0, TOUCH - 8.0)).clicked() {
+                    if let Some(item) = self.viewer_item.clone() {
+                        self.enqueue_offline(item);
+                    }
+                }
+            });
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         if let Some(item) = &self.viewer_item {
             ui.label(
                 RichText::new(format!(
-                    "{} · {} bytes · rev {} · streamed from vault/RAM (no plaintext temp)",
+                    "{} · {} · rev {} · decrypt-in-RAM · no plaintext temp",
                     item.mime,
-                    item.size,
+                    format_bytes(item.size),
                     if item.revision.is_empty() {
                         "(none)"
                     } else {
                         &item.revision
                     }
                 ))
-                .size(12.0)
+                .size(13.0)
                 .color(color(theme::MUTED)),
             );
         }
-        ui.add_space(12.0);
 
-        ui.horizontal(|ui| {
-            if accent_button(ui, "Save offline", Vec2::new(140.0, TOUCH - 8.0)).clicked() {
-                if let Some(item) = self.viewer_item.clone() {
-                    self.enqueue_offline(item);
-                }
-            }
-            ui.label(
-                RichText::new("Queues a resumable encrypted copy (Downloads tab).")
-                    .size(12.0)
-                    .color(color(theme::MUTED)),
-            );
-        });
-
-        if self
+        let is_video = self
             .viewer_item
             .as_ref()
             .map(|i| i.is_video())
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+
+        if is_video {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if quiet_button(ui, "Seek +1 MiB").clicked() {
-                    let next = self
-                        .video_playhead
-                        .saturating_add(1024 * 1024);
-                    self.request_video_seek(next);
+                let play_label = if self.video_playing { "Pause" } else { "Play" };
+                if accent_button(ui, play_label, Vec2::new(88.0, TOUCH - 8.0)).clicked() {
+                    if self.video_playing {
+                        self.pause_video();
+                    } else {
+                        self.play_video();
+                    }
                 }
-                if quiet_button(ui, "Seek start").clicked() {
-                    self.request_video_seek(0);
+                if quiet_button(ui, "Restart").clicked() {
+                    self.request_video_seek_ms(0);
                 }
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
-                        "playhead {} · {} chunk(s) buffered",
-                        format_bytes(self.video_playhead),
+                        "{} / {} · {} chunk(s)",
+                        format_timestamp_ms(self.video_pts_ms),
+                        format_timestamp_ms(self.video_duration_ms),
                         self.video_buffered
                     ))
-                    .size(12.0)
+                    .size(13.0)
                     .color(color(theme::MUTED)),
                 );
             });
+            ui.add_space(6.0);
+            let dur = self.video_duration_ms.max(1) as f32;
+            let mut t = (self.video_pts_ms as f32 / dur).clamp(0.0, 1.0);
+            let scrub = ui.add(
+                egui::Slider::new(&mut t, 0.0..=1.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if scrub.drag_stopped() {
+                let ms = (t * dur) as u64;
+                self.request_video_seek_ms(ms);
+            }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         if let Some(tex) = &self.viewer_texture {
             let avail = ui.available_size();
             let size = tex.size_vec2();
-            let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
+            let scale = (avail.x / size.x)
+                .min(avail.y / size.y.max(1.0))
+                .clamp(0.05, 4.0);
             let show = size * scale;
+            ui.allocate_ui_with_layout(
+                avail,
+                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                |ui| {
+                    ui.image((tex.id(), show));
+                },
+            );
+        } else if !self.viewer_note.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.image((tex.id(), show));
+                ui.label(
+                    RichText::new(&self.viewer_note)
+                        .size(14.0)
+                        .color(color(theme::MUTED)),
+                );
             });
         }
-        if !self.viewer_note.is_empty() {
-            ui.add_space(8.0);
+        if !self.viewer_note.is_empty() && self.viewer_texture.is_some() {
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(&self.viewer_note)
-                    .size(14.0)
+                    .size(12.0)
                     .color(color(theme::MUTED)),
             );
         }
@@ -1180,7 +1216,7 @@ impl GalleryApp {
             let view = self.viewports.view_mut(self.source, Destination::Library);
             ui.checkbox(
                 &mut view.videos_only,
-                RichText::new("Videos only (stub)")
+                RichText::new("Videos only")
                     .size(15.0)
                     .color(color(theme::TEXT)),
             );
@@ -1189,6 +1225,7 @@ impl GalleryApp {
         ui.add_space(16.0);
         if accent_button(ui, "Done", Vec2::new(120.0, TOUCH - 8.0)).clicked() {
             self.overlay = Overlay::None;
+            self.library_items.clear();
             self.persist_active_viewport();
         }
     }
@@ -1321,11 +1358,18 @@ impl GalleryApp {
         let Some(session) = self.session.as_ref() else {
             return;
         };
+        let videos_only = self
+            .viewports
+            .view(self.source, Destination::Library)
+            .videos_only;
         // Tato rows live under remote channels; local imports use channel 1.
-        let items = if self.source.is_local() {
+        let mut items = if self.source.is_local() {
             session.catalog().list_media(Some(1), 200).unwrap_or_default()
         } else {
-            session.catalog().list_media(None, 200).unwrap_or_default()
+            session
+                .catalog()
+                .list_media(None, 200)
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|m| {
                     // Exclude the local import channel when browsing Tato/Telegram.
@@ -1333,6 +1377,9 @@ impl GalleryApp {
                 })
                 .collect()
         };
+        if videos_only {
+            items.retain(|m| m.is_video());
+        }
         self.library_items = items;
     }
 
@@ -1457,10 +1504,12 @@ impl GalleryApp {
         self.media_jobs.cancel_viewer();
         self.viewer_item = Some(item.clone());
         self.viewer_texture = None;
-        self.video_playhead = 0;
+        self.video_pts_ms = 0;
+        self.video_duration_ms = u64::from(item.duration).saturating_mul(1000);
+        self.video_playing = false;
         self.video_buffered = 0;
         self.viewer_note = if item.is_video() {
-            "Opening video — prepare chunk 0 only (no full-file wait)…".into()
+            "Opening video — progressive H.264 decode (chunk 0 first)…".into()
         } else {
             "Loading image (background IPC → vault ciphertext → RAM decrypt)…".into()
         };
@@ -1482,7 +1531,34 @@ impl GalleryApp {
         self.viewer_generation = self.media_jobs.open_viewer(session, cache, item);
     }
 
-    fn request_video_seek(&mut self, position: u64) {
+    fn request_video_seek_ms(&mut self, target_ms: u64) {
+        let Some(item) = self.viewer_item.clone() else {
+            return;
+        };
+        if !item.is_video() {
+            return;
+        }
+        self.video_playing = false;
+        self.video_pts_ms = target_ms;
+        if self.session.is_none()
+            || self.media_jobs.viewer_busy()
+            || self.media_jobs.download_busy()
+            || self.media_jobs.thumb_busy()
+            || self.connect_rx.is_some()
+        {
+            self.viewer_note = "Seek queued when the media worker is free…".into();
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let cache = std::mem::take(&mut self.media_cache);
+        self.viewer_note = format!("Seeking to {}…", format_timestamp_ms(target_ms));
+        self.viewer_generation =
+            start_video_seek(&mut self.media_jobs, session, cache, item, target_ms);
+    }
+
+    fn play_video(&mut self) {
         let Some(item) = self.viewer_item.clone() else {
             return;
         };
@@ -1495,18 +1571,24 @@ impl GalleryApp {
             || self.media_jobs.thumb_busy()
             || self.connect_rx.is_some()
         {
-            self.viewer_note = "Seek queued when the media worker is free…".into();
-            self.video_playhead = position;
+            self.viewer_note = "Play waits for the media worker…".into();
             return;
         }
         let Some(session) = self.session.take() else {
             return;
         };
         let cache = std::mem::take(&mut self.media_cache);
-        self.video_playhead = position;
-        self.viewer_note = format!("Seeking to {}…", format_bytes(position));
+        self.video_playing = true;
+        self.viewer_note = "Playing…".into();
+        let from = self.video_pts_ms;
         self.viewer_generation =
-            start_video_range(&mut self.media_jobs, session, cache, item, position);
+            start_video_play(&mut self.media_jobs, session, cache, item, from);
+    }
+
+    fn pause_video(&mut self) {
+        self.video_playing = false;
+        self.media_jobs.signal_viewer_cancel();
+        self.viewer_note = "Paused.".into();
     }
 
     fn close_viewer(&mut self) {
@@ -1515,7 +1597,9 @@ impl GalleryApp {
         self.viewer_item = None;
         self.viewer_texture = None;
         self.viewer_note.clear();
-        self.video_playhead = 0;
+        self.video_pts_ms = 0;
+        self.video_duration_ms = 0;
+        self.video_playing = false;
         self.video_buffered = 0;
         // Restore grid scroll position for this PC.
         let _ = self.viewports.view(self.source, Destination::Library);
@@ -1555,14 +1639,41 @@ impl GalleryApp {
                     generation,
                     note,
                     buffered_chunks,
-                    playhead_bytes,
+                    pts_ms,
+                    duration_ms,
                 } => {
                     if generation == self.viewer_generation
                         || generation + 1 == self.viewer_generation
                     {
                         self.viewer_note = note;
                         self.video_buffered = buffered_chunks;
-                        self.video_playhead = playhead_bytes;
+                        self.video_pts_ms = pts_ms;
+                        if duration_ms > 0 {
+                            self.video_duration_ms = duration_ms;
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                ViewerOutcome::VideoFrame {
+                    generation,
+                    image,
+                    pts_ms,
+                    duration_ms,
+                    buffered_chunks,
+                } => {
+                    if generation == self.viewer_generation
+                        || generation + 1 == self.viewer_generation
+                    {
+                        if let Some(tex) = texture_from_rgba(ctx, "viewer-frame", &image) {
+                            self.viewer_texture = Some(tex);
+                        }
+                        self.video_pts_ms = pts_ms;
+                        if duration_ms > 0 {
+                            self.video_duration_ms = duration_ms;
+                        }
+                        if buffered_chunks > 0 {
+                            self.video_buffered = buffered_chunks;
+                        }
                         ctx.request_repaint();
                     }
                 }
@@ -1587,19 +1698,27 @@ impl GalleryApp {
                             }
                         }
                         ViewerResult::Video {
-                            poster,
+                            frame,
+                            pts_ms,
+                            duration_ms,
                             note,
                             buffered_chunks,
                         } => {
                             self.video_buffered = buffered_chunks;
+                            self.video_pts_ms = pts_ms;
+                            if duration_ms > 0 {
+                                self.video_duration_ms = duration_ms;
+                            }
                             self.viewer_note = note;
-                            if let Some(img) = poster {
-                                if let Some(tex) = texture_from_rgba(ctx, "viewer-poster", &img) {
+                            self.video_playing = false;
+                            if let Some(img) = frame {
+                                if let Some(tex) = texture_from_rgba(ctx, "viewer-frame", &img) {
                                     self.viewer_texture = Some(tex);
                                 }
                             }
                         }
                         ViewerResult::Failed(e) => {
+                            self.video_playing = false;
                             if e != "cancelled" {
                                 self.viewer_note = format!("Playback failed: {e}");
                             }
@@ -1699,6 +1818,10 @@ impl GalleryApp {
         self.viewer_item = None;
         self.viewer_texture = None;
         self.viewer_note.clear();
+        self.video_pts_ms = 0;
+        self.video_duration_ms = 0;
+        self.video_playing = false;
+        self.video_buffered = 0;
         let strict = VaultSession::strict_enabled(&self.vault_root);
         self.status = if strict {
             "Vault locked. Enter strict passphrase to unlock. There is no recovery.".into()
@@ -2160,6 +2283,7 @@ fn nav_button(ui: &mut egui::Ui, dest: Destination, selected: bool) -> bool {
     };
     let label = dest.label();
 
+    // DESIGN.md: 48 dp touch targets; labels may wrap to two lines.
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(72.0), TOUCH),
         Sense::click(),
@@ -2168,13 +2292,17 @@ fn nav_button(ui: &mut egui::Ui, dest: Destination, selected: bool) -> bool {
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect(rect, Rounding::same(6.0), fill, Stroke::NONE);
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
+        let galley = painter.layout(
+            label.to_string(),
             egui::FontId::proportional(14.0),
             text_color,
+            rect.width() - 8.0,
         );
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, galley, text_color);
     }
 
     if selected {
@@ -2254,6 +2382,13 @@ fn unlock_status_message(exists: bool, strict: bool) -> String {
 
 fn idle_mins_string(secs: u64) -> String {
     (secs / 60).to_string()
+}
+
+fn format_timestamp_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let m = total_secs / 60;
+    let s = total_secs % 60;
+    format!("{m}:{s:02}")
 }
 
 fn color(c: theme::ColorRgb) -> Color32 {

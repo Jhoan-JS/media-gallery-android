@@ -5,7 +5,7 @@ use crate::auth::{
 };
 use crate::codec::{recv_envelope, send_envelope};
 use crate::error::{IpcError, Result};
-use crate::fixture::{DEMO_JPEG, DEMO_PNG, DEMO_VIDEO_SIZE};
+use crate::fixture::{DEMO_JPEG, DEMO_MP4, DEMO_PNG, DEMO_VIDEO_SIZE};
 use crate::proto::{
     Capabilities, ChannelInfo, ConnectorOp, Envelope, ErrorBody, HelloAck, Identity, MediaRow,
     PeerRole, Ready, Request, Response, PROTOCOL_VERSION,
@@ -98,9 +98,9 @@ impl SmokeHandler {
                     mime: "video/mp4".into(),
                     size: DEMO_VIDEO_SIZE,
                     date: 1_700_000_002,
-                    width: 1280,
-                    height: 720,
-                    duration: 30,
+                    width: 320,
+                    height: 240,
+                    duration: 8,
                     revision: "rev-demo-1003".into(),
                     content_key: Some("ck-demo-1003".into()),
                 },
@@ -113,8 +113,7 @@ impl SmokeHandler {
 
     fn body_for(&self, row: &MediaRow) -> Vec<u8> {
         if row.mime.starts_with("video/") {
-            // Synthetic payload — never materialize the full DEMO_VIDEO_SIZE in RAM.
-            return Vec::new();
+            return DEMO_MP4.to_vec();
         }
         if row.mime == "image/png" {
             return DEMO_PNG.to_vec();
@@ -228,28 +227,6 @@ impl ConnectorHandler for SmokeHandler {
         let length = req.length.unwrap_or(0) as usize;
         if length == 0 {
             return Err(IpcError::Other("length required".into()));
-        }
-
-        // Large mock video: synthesize the window (zeros) so open never waits on a full file.
-        if let Some(ref row) = row {
-            if row.mime.starts_with("video/") {
-                let size = row.size as usize;
-                if offset >= size {
-                    return Err(IpcError::Other("E_TRANSFER_INCOMPLETE".into()));
-                }
-                let n = length.min(size - offset);
-                let slice = vec![0u8; n];
-                return Ok(Response {
-                    id: req.id,
-                    ok: true,
-                    error: None,
-                    identity: None,
-                    capabilities: None,
-                    channels: None,
-                    page: None,
-                    data_hex: Some(hex::encode(slice)),
-                });
-            }
         }
 
         let body = match row.as_ref() {

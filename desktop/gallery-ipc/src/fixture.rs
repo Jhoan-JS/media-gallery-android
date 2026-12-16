@@ -3,8 +3,11 @@
 /// 1×1 RGB PNG for still-image decode smoke (not JPEG).
 pub const DEMO_PNG: &[u8] = include_bytes!("testdata_1x1.png");
 
-/// Synthetic “video” size for progressive streaming smoke (~40 × 128 KiB).
-pub const DEMO_VIDEO_SIZE: u64 = 40 * 131_072;
+/// Real H.264/AAC MP4 (faststart) for progressive decode smoke (~2 × 128 KiB).
+pub const DEMO_MP4: &[u8] = include_bytes!("testdata_demo.mp4");
+
+/// Size of [`DEMO_MP4`] (kept as a named constant for tests / MediaRow).
+pub const DEMO_VIDEO_SIZE: u64 = DEMO_MP4.len() as u64;
 
 /// 64×48 JPEG used as mock thumb + full file body.
 pub const DEMO_JPEG: &[u8] = &[
