@@ -1,7 +1,7 @@
-//! Empty Gallery Lite shell themed to Android DESIGN.md.
+//! Gallery Lite shell themed to Android DESIGN.md.
 //!
-//! Network and MTProto stay out of this binary. Connectors are separate
-//! processes that will speak framed IPC later.
+//! PIN unlock gates the local SQLCipher + AES-GCM vault. Network and MTProto
+//! stay out of this binary; connectors are separate processes.
 
 mod shell;
 

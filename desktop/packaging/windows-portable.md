@@ -1,12 +1,12 @@
-# Windows portable zip (Phase 0)
+# Windows portable zip
 
 Ship a folder you can unzip anywhere and run. No installer, no MSIX yet.
 
 ## Prerequisites
 
 - Windows 10 or 11 (x64)
-- [Rust](https://rustup.rs/) stable (MSVC toolchain): `rustup default stable-x86_64-pc-windows-msvc`
-- Visual Studio Build Tools with the “Desktop development with C++” workload (for the MSVC linker)
+- [Rust](https://rustup.rs/) stable ≥ 1.85 (MSVC toolchain): `rustup default stable-x86_64-pc-windows-msvc`
+- Visual Studio Build Tools with the “Desktop development with C++” workload (MSVC linker + CMake for bundled SQLCipher)
 
 ## Build release binaries
 
@@ -33,8 +33,8 @@ Copy-Item README.md $stage\
 Compress-Archive -Path "$stage\*" -DestinationPath "packaging\GalleryLite-win-x64.zip" -Force
 ```
 
-Unzip on a test PC and run `gallery.exe`. The connector stub is included so the process boundary is already part of the artifact; it does nothing useful until a later phase embeds tatotalk-cli.
+Unzip on a test PC and run `gallery.exe`. First launch: create a PIN to initialize the encrypted vault under `%LOCALAPPDATA%\GalleryLite\vault` (or set `GALLERY_VAULT`). The connector stub is included so the process boundary is already part of the artifact; it does nothing useful until a later phase embeds tatotalk-cli.
 
 ## Network isolation note
 
-Gallery is designed never to dial out. OS firewall / WFP rules that block `gallery.exe` while allowing `connector-tato.exe` will be documented when connectors gain real networking. Phase 0 CI also runs `scripts/check-gallery-no-network.sh` so gallery crates cannot quietly depend on HTTP/MTProto libraries.
+Gallery is designed never to dial out. OS firewall / WFP rules that block `gallery.exe` while allowing `connector-tato.exe` will be documented when connectors gain real networking. CI also runs `scripts/check-gallery-no-network.sh` so gallery crates cannot quietly depend on HTTP/MTProto libraries.

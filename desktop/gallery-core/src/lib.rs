@@ -1,9 +1,24 @@
-//! Shared gallery types and DESIGN.md theme tokens.
+//! Shared gallery types, DESIGN.md theme tokens, and encrypted vault.
 //!
 //! This crate must never depend on network or MTProto libraries. Connectors
 //! live in separate binaries and talk over IPC only.
+//!
+//! # Vault / crypto
+//!
+//! - **SQLCipher** catalog (`library.db`) keyed by a random 32-byte master key
+//! - **AES-256-GCM** chunk vault (128 KiB plaintext blocks, Android `ChunkCipher` layout)
+//! - Master key wrapped with **PIN** (PBKDF2) and optional **passphrase** (Argon2id)
+//! - Streaming decrypt-in-RAM API — **no plaintext temp files**
 
+pub mod catalog;
+pub mod crypto;
+pub mod error;
 pub mod theme;
+pub mod vault;
+
+pub use catalog::Catalog;
+pub use error::{Result, VaultError};
+pub use vault::{vault_exists, VaultSession};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +55,7 @@ pub const CHUNK_BYTES: u32 = 131_072;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn destinations_match_design_order() {
@@ -47,5 +63,104 @@ mod tests {
             Destination::ALL.map(Destination::label),
             ["Library", "Saved", "Downloads", "Sources"]
         );
+    }
+
+    #[test]
+    fn vault_encrypt_decrypt_roundtrip_and_wrong_pin() {
+        let dir = std::env::temp_dir().join(format!(
+            "gallery-vault-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let session =
+            VaultSession::create(&dir, b"4242", Some(b"strict-passphrase")).expect("create");
+        session
+            .put_chunk("media/demo/0", b"payload-bytes")
+            .expect("put");
+        session
+            .catalog()
+            .upsert_channel(1, "Local", "")
+            .expect("channel");
+        session
+            .catalog()
+            .set_setting("smoke", "ok")
+            .expect("setting");
+        drop(session);
+
+        assert!(matches!(
+            VaultSession::unlock_with_pin(&dir, b"0000"),
+            Err(VaultError::WrongCredentials)
+        ));
+
+        let unlocked = VaultSession::unlock_with_pin(&dir, b"4242").expect("pin unlock");
+        let plain = unlocked.get_chunk("media/demo/0").unwrap().unwrap();
+        assert_eq!(plain, b"payload-bytes");
+        assert_eq!(
+            unlocked.catalog().setting("smoke").unwrap().as_deref(),
+            Some("ok")
+        );
+
+        let mut streamed = Vec::new();
+        unlocked
+            .decrypt_stream(&["media/demo/0"], |_i, block| {
+                streamed.extend_from_slice(block);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(streamed, b"payload-bytes");
+
+        let via_pass =
+            VaultSession::unlock_with_passphrase(&dir, b"strict-passphrase").expect("passphrase");
+        assert_eq!(
+            via_pass.get_chunk("media/demo/0").unwrap().unwrap(),
+            b"payload-bytes"
+        );
+        assert!(matches!(
+            VaultSession::unlock_with_passphrase(&dir, b"nope"),
+            Err(VaultError::WrongCredentials)
+        ));
+
+        // Import path: encrypt from source file without leaving plaintext under vault/.
+        let src = dir.join("source.bin");
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            f.write_all(&[7u8; 200_000]).unwrap();
+        }
+        let via_pass = VaultSession::unlock_with_pin(&dir, b"4242").unwrap();
+        let total = via_pass.import_file(&src, "local-1").unwrap();
+        assert_eq!(total, 200_000);
+        let first = via_pass.get_chunk("import/local-1/0").unwrap().unwrap();
+        assert_eq!(first.len(), CHUNK_BYTES as usize);
+        assert!(first.iter().all(|&b| b == 7));
+        // Only ciphertext under chunks/
+        for entry in std::fs::read_dir(dir.join("chunks")).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(name.ends_with(".gcm"), "unexpected file {name}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlcipher_rejects_wrong_master_key_material() {
+        use crate::catalog::Catalog;
+        use crate::crypto::MasterKey;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gallery-sqlcipher-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.db");
+        let key = MasterKey::random();
+        {
+            let cat = Catalog::create(&db, &key).unwrap();
+            cat.set_setting("k", "v").unwrap();
+        }
+        let other = MasterKey::random();
+        assert!(Catalog::open(&db, &other).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
