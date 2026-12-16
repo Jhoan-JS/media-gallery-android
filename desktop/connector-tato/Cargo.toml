@@ -1,0 +1,16 @@
+[package]
+name = "connector-tato"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Tato connector process stub (will embed tatotalk-cli later; separate from gallery)"
+publish = false
+
+[[bin]]
+name = "connector-tato"
+path = "src/main.rs"
+
+[dependencies]
+gallery-ipc = { workspace = true }
+# Phase 0: no tatotalk-cli / MTProto yet. Networking arrives only in this crate later.

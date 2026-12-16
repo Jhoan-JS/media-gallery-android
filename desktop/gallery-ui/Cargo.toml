@@ -1,0 +1,18 @@
+[package]
+name = "gallery-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native PC Gallery Lite shell (egui/eframe); no network / MTProto"
+publish = false
+
+[[bin]]
+name = "gallery"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { workspace = true }
+egui = { workspace = true }
+gallery-core = { workspace = true }
+gallery-ipc = { workspace = true }

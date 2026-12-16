@@ -1,0 +1,13 @@
+[package]
+name = "gallery-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Framed IPC types for gallery ↔ connector (no TCP / no MTProto)"
+publish = false
+
+[dependencies]
+gallery-core = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
