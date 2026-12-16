@@ -1279,8 +1279,15 @@ name = "gallery-ipc"
 version = "0.1.0"
 dependencies = [
  "gallery-core",
+ "hex",
+ "hmac",
+ "rand",
  "serde",
+ "serde_json",
+ "sha2",
  "thiserror 2.0.21",
+ "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,0 +1,173 @@
+//! Gallery-side IPC client (no network crates — local transport only).
+
+use crate::auth::{
+    fresh_challenge, gallery_proof, verify_connector_proof, InstallSecret,
+};
+use crate::codec::{recv_envelope, send_envelope};
+use crate::error::{IpcError, Result};
+use crate::proto::{
+    AuthMsg, Capabilities, ChannelInfo, ConnectorOp, Envelope, Hello, Identity, PeerRole,
+    PROTOCOL_VERSION, Request, Response,
+};
+use crate::transport::{connect, resolve_endpoint, IpcStream};
+use crate::validate::validate_response;
+
+/// Authenticated gallery client session.
+pub struct GalleryClient {
+    stream: IpcStream,
+    capabilities: Capabilities,
+    next_id: u64,
+}
+
+impl GalleryClient {
+    /// Connect to `endpoint` (or default / `GALLERY_IPC_ENDPOINT`) and complete mutual auth.
+    pub fn connect(endpoint: Option<&str>, secret: &InstallSecret) -> Result<Self> {
+        let ep = resolve_endpoint(endpoint);
+        let mut stream = connect(&ep)?;
+        let capabilities = handshake_as_gallery(&mut stream, secret)?;
+        Ok(Self {
+            stream,
+            capabilities,
+            next_id: 1,
+        })
+    }
+
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    pub fn identity(&mut self) -> Result<Identity> {
+        let resp = self.call(Request {
+            id: 0,
+            op: ConnectorOp::Identity,
+            account: None,
+            channel: None,
+            message_id: None,
+            cursor: None,
+            limit: None,
+            offset: None,
+            length: None,
+            revision: None,
+        })?;
+        resp.identity
+            .ok_or_else(|| IpcError::BadPayload("missing identity".into()))
+    }
+
+    pub fn channels(&mut self, account: &str) -> Result<Vec<ChannelInfo>> {
+        let resp = self.call(Request {
+            id: 0,
+            op: ConnectorOp::Channels,
+            account: Some(account.to_string()),
+            channel: None,
+            message_id: None,
+            cursor: None,
+            limit: None,
+            offset: None,
+            length: None,
+            revision: None,
+        })?;
+        Ok(resp.channels.unwrap_or_default())
+    }
+
+    pub fn query_capabilities(&mut self, account: &str) -> Result<Capabilities> {
+        let resp = self.call(Request {
+            id: 0,
+            op: ConnectorOp::Capabilities,
+            account: Some(account.to_string()),
+            channel: None,
+            message_id: None,
+            cursor: None,
+            limit: None,
+            offset: None,
+            length: None,
+            revision: None,
+        })?;
+        resp.capabilities
+            .ok_or_else(|| IpcError::BadPayload("missing capabilities".into()))
+    }
+
+    fn call(&mut self, mut req: Request) -> Result<Response> {
+        req.id = self.next_id;
+        self.next_id += 1;
+        send_envelope(&mut self.stream, &Envelope::Request(req))?;
+        match recv_envelope(&mut self.stream)? {
+            Envelope::Response(resp) => {
+                validate_response(&resp, &self.capabilities)?;
+                if !resp.ok {
+                    return Err(IpcError::Other(
+                        resp.error.unwrap_or_else(|| "remote error".into()),
+                    ));
+                }
+                Ok(resp)
+            }
+            Envelope::Error(e) => Err(IpcError::Other(format!("{}: {}", e.code, e.detail))),
+            other => Err(IpcError::UnexpectedMessage(other.type_name().into())),
+        }
+    }
+}
+
+fn handshake_as_gallery(stream: &mut IpcStream, secret: &InstallSecret) -> Result<Capabilities> {
+    let gallery_nonce = fresh_challenge();
+    send_envelope(
+        stream,
+        &Envelope::Hello(Hello {
+            role: PeerRole::Gallery,
+            protocol: PROTOCOL_VERSION,
+            challenge_hex: hex::encode(gallery_nonce),
+        }),
+    )?;
+
+    let ack = match recv_envelope(stream)? {
+        Envelope::HelloAck(ack) => ack,
+        Envelope::Error(e) => {
+            return Err(IpcError::Other(format!("auth error: {}: {}", e.code, e.detail)))
+        }
+        other => return Err(IpcError::UnexpectedMessage(other.type_name().into())),
+    };
+
+    if ack.role != PeerRole::Connector {
+        return Err(IpcError::AuthFailed);
+    }
+    if ack.protocol != PROTOCOL_VERSION {
+        return Err(IpcError::ProtocolMismatch {
+            peer: ack.protocol,
+            local: PROTOCOL_VERSION,
+        });
+    }
+
+    let connector_nonce = decode_32(&ack.challenge_hex)?;
+    let proof = decode_32(&ack.proof_hex)?;
+    verify_connector_proof(secret, &gallery_nonce, &connector_nonce, &proof)?;
+
+    let g_proof = gallery_proof(secret, &gallery_nonce, &connector_nonce);
+    send_envelope(
+        stream,
+        &Envelope::Auth(AuthMsg {
+            proof_hex: hex::encode(g_proof),
+        }),
+    )?;
+
+    match recv_envelope(stream)? {
+        Envelope::Ready(ready) => {
+            if ready.capabilities.protocol == 0 {
+                return Err(IpcError::Untrusted("capabilities.protocol".into()));
+            }
+            Ok(ready.capabilities)
+        }
+        Envelope::Error(e) => Err(IpcError::Other(format!(
+            "authentication failed: {}: {}",
+            e.code, e.detail
+        ))),
+        other => Err(IpcError::UnexpectedMessage(other.type_name().into())),
+    }
+}
+
+fn decode_32(hex_str: &str) -> Result<[u8; 32]> {
+    let raw = hex::decode(hex_str).map_err(|_| IpcError::AuthFailed)?;
+    if raw.len() != 32 {
+        return Err(IpcError::AuthFailed);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
