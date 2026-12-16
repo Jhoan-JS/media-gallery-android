@@ -4,9 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Shared types and DESIGN.md theme tokens for the native PC gallery (no network)"
+description = "Shared types, DESIGN.md tokens, encrypted vault + SQLCipher catalog (no network)"
 publish = false
 
 [dependencies]
-# Intentionally empty of network crates. Vault/SQLCipher arrive in later phases.
+# Intentionally empty of network crates. Connectors talk over IPC only.
 serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+aes-gcm = { workspace = true }
+argon2 = { workspace = true }
+pbkdf2 = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+hex = { workspace = true }
+rusqlite = { workspace = true }

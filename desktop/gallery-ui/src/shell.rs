@@ -1,25 +1,165 @@
-use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Sense, Stroke, Vec2};
-use gallery_core::{theme, Destination};
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Sense, Stroke, TextEdit, Vec2};
+use gallery_core::{theme, vault_exists, Destination, VaultError, VaultSession};
 
 /// Approximate DESIGN.md rail breakpoint (600 dp) in egui points.
 const RAIL_MIN_WIDTH: f32 = 600.0;
 const RAIL_WIDTH: f32 = 148.0;
 
+enum Screen {
+    Unlock,
+    Shell,
+}
+
 pub struct GalleryApp {
     destination: Destination,
+    screen: Screen,
+    vault_root: PathBuf,
+    pin: String,
+    status: String,
+    unlocked: bool,
+    /// Held after unlock so smoke tests can prove the vault is live (catalog setting).
+    session: Option<VaultSession>,
+    channel_count: i64,
 }
 
 impl GalleryApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_design_theme(&cc.egui_ctx);
+        let vault_root = default_vault_root();
+        let exists = vault_exists(&vault_root);
         Self {
             destination: Destination::Library,
+            screen: Screen::Unlock,
+            vault_root,
+            pin: String::new(),
+            status: if exists {
+                "Enter PIN to unlock the local vault.".into()
+            } else {
+                "Choose a PIN to create the encrypted vault on this device.".into()
+            },
+            unlocked: false,
+            session: None,
+            channel_count: 0,
         }
     }
 }
 
 impl eframe::App for GalleryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        match self.screen {
+            Screen::Unlock => self.unlock_ui(ctx),
+            Screen::Shell => self.shell_ui(ctx),
+        }
+    }
+}
+
+impl GalleryApp {
+    fn unlock_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .fill(color(theme::SURFACE))
+                    .inner_margin(Margin::same(32.0)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(48.0);
+                    ui.label(
+                        RichText::new("Gallery Lite")
+                            .size(28.0)
+                            .color(color(theme::ACCENT)),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Encrypted local library")
+                            .size(14.0)
+                            .color(color(theme::MUTED)),
+                    );
+                    ui.add_space(32.0);
+
+                    ui.label(RichText::new("PIN").size(14.0).color(color(theme::TEXT)));
+                    ui.add_space(6.0);
+                    let edit = TextEdit::singleline(&mut self.pin)
+                        .password(true)
+                        .desired_width(240.0)
+                        .hint_text("PIN");
+                    ui.add(edit);
+                    ui.add_space(16.0);
+
+                    let exists = vault_exists(&self.vault_root);
+                    let label = if exists { "Unlock" } else { "Create vault" };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .color(color(theme::ON_ACCENT))
+                                    .size(15.0),
+                            )
+                            .fill(color(theme::ACCENT))
+                            .min_size(Vec2::new(240.0, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        self.submit_pin();
+                    }
+
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(&self.status)
+                            .size(13.0)
+                            .color(color(theme::MUTED)),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("Vault: {}", self.vault_root.display()))
+                            .size(11.0)
+                            .color(color(theme::OUTLINE)),
+                    );
+                });
+            });
+    }
+
+    fn submit_pin(&mut self) {
+        if self.pin.is_empty() {
+            self.status = "PIN required.".into();
+            return;
+        }
+        let pin = self.pin.as_bytes();
+        let result = if vault_exists(&self.vault_root) {
+            VaultSession::unlock_with_pin(&self.vault_root, pin)
+        } else {
+            match VaultSession::create(&self.vault_root, pin, None) {
+                Ok(session) => {
+                    let _ = session.catalog().set_setting("created_by", "gallery-ui");
+                    let _ = session.catalog().upsert_channel(1, "On this device", "");
+                    Ok(session)
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        match result {
+            Ok(session) => {
+                self.channel_count = session.catalog().channel_count().unwrap_or(0);
+                self.session = Some(session);
+                self.unlocked = true;
+                self.pin.clear();
+                self.status.clear();
+                self.screen = Screen::Shell;
+            }
+            Err(VaultError::WrongCredentials) => {
+                self.status = "Incorrect PIN.".into();
+                self.pin.clear();
+            }
+            Err(e) => {
+                self.status = format!("Vault error: {e}");
+            }
+        }
+    }
+
+    fn shell_ui(&mut self, ctx: &egui::Context) {
         let wide = ctx.screen_rect().width() >= RAIL_MIN_WIDTH;
 
         if wide {
@@ -40,6 +180,20 @@ impl eframe::App for GalleryApp {
                             self.destination = dest;
                         }
                         ui.add_space(4.0);
+                    }
+                    ui.add_space(24.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Lock")
+                                    .size(13.0)
+                                    .color(color(theme::MUTED)),
+                            )
+                            .fill(Color32::TRANSPARENT),
+                        )
+                        .clicked()
+                    {
+                        self.lock();
                     }
                 });
         } else {
@@ -83,9 +237,54 @@ impl eframe::App for GalleryApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(24.0);
+                if self.unlocked {
+                    ui.label(
+                        RichText::new(format!(
+                            "Vault unlocked · {} channel(s) in catalog",
+                            self.channel_count
+                        ))
+                        .size(13.0)
+                        .color(color(theme::ACCENT)),
+                    );
+                    ui.add_space(16.0);
+                }
                 empty_state(ui, self.destination);
             });
     }
+
+    fn lock(&mut self) {
+        self.session = None;
+        self.unlocked = false;
+        self.channel_count = 0;
+        self.pin.clear();
+        self.status = "Vault locked. Enter PIN to unlock.".into();
+        self.screen = Screen::Unlock;
+    }
+}
+
+fn default_vault_root() -> PathBuf {
+    if let Ok(custom) = std::env::var("GALLERY_VAULT") {
+        return PathBuf::from(custom);
+    }
+    dirs_next_data()
+}
+
+/// Minimal XDG / Windows-ish data dir without pulling an extra crate if possible.
+fn dirs_next_data() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(appdata).join("GalleryLite").join("vault");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("gallery-lite")
+            .join("vault");
+    }
+    std::env::temp_dir().join("gallery-lite-vault")
 }
 
 fn empty_state(ui: &mut egui::Ui, destination: Destination) {

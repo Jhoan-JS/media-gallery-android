@@ -32,13 +32,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux GUI build deps
+      - name: Install Linux GUI + SQLCipher build deps
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libssl-dev pkg-config
+            libxkbcommon-dev libssl-dev pkg-config \
+            cmake perl build-essential
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
