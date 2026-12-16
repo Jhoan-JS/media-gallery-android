@@ -10,8 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use gallery_core::{
-    decode_rgba, BufferedMediaSource, DownloadQueue, MediaCache, MediaItem, RgbaImage,
-    StepOutcome, VaultSession, CHUNK_BYTES,
+    decode_rgba, open_source, BufferedMediaSource, CacheByteSource, DownloadQueue, MediaCache,
+    MediaItem, RgbaImage, StepOutcome, VaultSession, CHUNK_BYTES,
 };
 
 use crate::ipc_bridge::IpcRemote;
@@ -49,15 +49,26 @@ pub enum ViewerOutcome {
         generation: JobGen,
         note: String,
         buffered_chunks: u32,
-        playhead_bytes: u64,
+        pts_ms: u64,
+        duration_ms: u64,
+    },
+    /// Decoded RGBA frame (play / seek). Session stays on the worker until [`Done`].
+    VideoFrame {
+        generation: JobGen,
+        image: RgbaImage,
+        pts_ms: u64,
+        duration_ms: u64,
+        buffered_chunks: u32,
     },
 }
 
 pub enum ViewerResult {
     Image(RgbaImage),
-    /// Progressive video primed (chunk 0 + optional poster). Full file was **not** fetched.
+    /// Progressive H.264 decode primed (chunk-fed). Full file was **not** assembled.
     Video {
-        poster: Option<RgbaImage>,
+        frame: Option<RgbaImage>,
+        pts_ms: u64,
+        duration_ms: u64,
         note: String,
         buffered_chunks: u32,
     },
@@ -160,6 +171,13 @@ impl MediaJobs {
         self.viewer_gen.fetch_add(1, Ordering::AcqRel);
         // Drop receiver — worker still returns session via a send that may fail; see reclaim.
         self.viewer_rx = None;
+    }
+
+    /// Soft-stop playback but keep the receiver so the worker can return the session.
+    pub fn signal_viewer_cancel(&mut self) {
+        if let Some(c) = &self.viewer_cancel {
+            c.store(true, Ordering::Release);
+        }
     }
 
     pub fn poll_viewer(&mut self) -> Option<ViewerOutcome> {
@@ -363,25 +381,18 @@ fn run_video_job(
         });
     };
 
-    let mut remote = match open_remote(&session) {
-        Ok(r) => Some(r),
-        Err(_) => None,
-    };
-
-    let mut buf = BufferedMediaSource::new(item.clone());
-    buf.set_read_ahead(true);
-    buf.set_ahead_chunks(2);
-    let flag = buf.cancel_flag();
     if cancel.load(Ordering::Acquire) {
-        flag.store(true, Ordering::Release);
         send_done(session, cache, ViewerResult::Failed("cancelled".into()));
         return;
     }
 
-    // Android `BufferedMediaSource.prepare`: await chunk 0 only — never the whole file.
-    let prep = match remote.as_mut() {
-        Some(remote) => buf.prepare(&session, &mut cache, remote),
-        None => buf.prepare(&session, &mut cache, &mut VaultOnlyRemote),
+    let mut remote = open_remote(&session).ok();
+    let prep = {
+        let buf = BufferedMediaSource::new(item.clone());
+        match remote.as_mut() {
+            Some(r) => buf.prepare(&session, &mut cache, r),
+            None => buf.prepare(&session, &mut cache, &mut VaultOnlyRemote),
+        }
     };
     if let Err(e) = prep {
         send_done(session, cache, ViewerResult::Failed(e.to_string()));
@@ -392,47 +403,62 @@ fn run_video_job(
         return;
     }
 
-    // Prime a tiny read-ahead window (≤2 chunks) like Lite playbackReaders — still not full prefetch.
-    let mut scratch = [0u8; 4];
-    let _ = match remote.as_mut() {
-        Some(remote) => buf.read_at(&session, &mut cache, remote, 0, &mut scratch),
-        None => buf.read_at(&session, &mut cache, &mut VaultOnlyRemote, 0, &mut scratch),
-    };
-
-    let poster = fetch_thumb_rgba(&session, &mut cache, &item);
-    let buffered = count_buffered(&cache, &session, &item);
     let _ = tx.send(ViewerOutcome::VideoProgress {
         generation,
-        note: format!(
-            "Ready · chunk 0 prepared · {buffered} chunk(s) buffered · seek/play fetches 128 KiB on demand"
-        ),
-        buffered_chunks: buffered,
-        playhead_bytes: 0,
+        note: "Decoding H.264 from progressive 128 KiB chunks…".into(),
+        buffered_chunks: count_buffered(&cache, &session, &item),
+        pts_ms: 0,
+        duration_ms: u64::from(item.duration).saturating_mul(1000),
     });
 
-    send_done(
-        session,
-        cache,
-        ViewerResult::Video {
-            poster,
-            note: format!(
-                "Streaming playback ready ({}). {}/{} chunk(s) in vault/RAM — full file only via Save offline.",
-                format_bytes_short(item.size),
-                buffered,
-                item.chunks()
-            ),
-            buffered_chunks: buffered,
-        },
+    let decoded = decode_video_at(
+        &session,
+        &mut cache,
+        remote.as_mut(),
+        &item,
+        Arc::clone(&cancel),
+        0,
+        false,
+        &tx,
+        generation,
     );
+
+    match decoded {
+        Ok((frame, pts_ms, duration_ms, buffered)) => {
+            let _ = tx.send(ViewerOutcome::VideoFrame {
+                generation,
+                image: frame.clone(),
+                pts_ms,
+                duration_ms,
+                buffered_chunks: buffered,
+            });
+            send_done(
+                session,
+                cache,
+                ViewerResult::Video {
+                    frame: Some(frame),
+                    pts_ms,
+                    duration_ms,
+                    note: format!(
+                        "Playing · {} · {buffered}/{} chunk(s) · leave cancels",
+                        format_bytes_short(item.size),
+                        item.chunks()
+                    ),
+                    buffered_chunks: buffered,
+                },
+            );
+        }
+        Err(e) => send_done(session, cache, ViewerResult::Failed(e)),
+    }
 }
 
-/// Demand-fetch one playhead window (seek/play). Does not walk the whole object.
-pub fn start_video_range(
+/// Seek to `target_ms` and decode one frame (progressive chunk reads).
+pub fn start_video_seek(
     jobs: &mut MediaJobs,
     session: VaultSession,
     media_cache: MediaCache,
     item: MediaItem,
-    position: u64,
+    target_ms: u64,
 ) -> JobGen {
     jobs.cancel_viewer();
     let generation = jobs.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -451,38 +477,36 @@ pub fn start_video_range(
             });
             return;
         }
-        let mut buf = BufferedMediaSource::new(item.clone());
-        buf.set_read_ahead(true);
-        buf.set_ahead_chunks(2);
         let mut remote = open_remote(&session).ok();
-        let mut scratch = vec![0u8; CHUNK_BYTES as usize];
-        let read = match remote.as_mut() {
-            Some(r) => buf.read_at(&session, &mut cache, r, position, &mut scratch),
-            None => buf.read_at(&session, &mut cache, &mut VaultOnlyRemote, position, &mut scratch),
-        };
-        let buffered = count_buffered(&cache, &session, &item);
-        match read {
-            Ok(n) => {
-                let _ = tx.send(ViewerOutcome::VideoProgress {
+        let decoded = decode_video_at(
+            &session,
+            &mut cache,
+            remote.as_mut(),
+            &item,
+            Arc::clone(&cancel),
+            target_ms,
+            true,
+            &tx,
+            generation,
+        );
+        match decoded {
+            Ok((frame, pts_ms, duration_ms, buffered)) => {
+                let _ = tx.send(ViewerOutcome::VideoFrame {
                     generation,
-                    note: format!(
-                        "Seek {} · read {n} B · {buffered} chunk(s) buffered",
-                        format_bytes_short(position)
-                    ),
+                    image: frame.clone(),
+                    pts_ms,
+                    duration_ms,
                     buffered_chunks: buffered,
-                    playhead_bytes: position.saturating_add(n as u64),
                 });
                 let _ = tx.send(ViewerOutcome::Done {
                     generation,
                     session,
                     media_cache: cache,
                     result: ViewerResult::Video {
-                        poster: None,
-                        note: format!(
-                            "On-demand range ok · playhead {} · {buffered}/{} chunks · leave cancels",
-                            format_bytes_short(position),
-                            item.chunks()
-                        ),
+                        frame: Some(frame),
+                        pts_ms,
+                        duration_ms,
+                        note: format!("Seek {pts_ms} ms · {buffered}/{} chunks", item.chunks()),
                         buffered_chunks: buffered,
                     },
                 });
@@ -492,12 +516,251 @@ pub fn start_video_range(
                     generation,
                     session,
                     media_cache: cache,
-                    result: ViewerResult::Failed(e.to_string()),
+                    result: ViewerResult::Failed(e),
                 });
             }
         }
     });
     generation
+}
+
+/// Play forward from `from_ms`, streaming decoded frames until end or cancel.
+pub fn start_video_play(
+    jobs: &mut MediaJobs,
+    session: VaultSession,
+    media_cache: MediaCache,
+    item: MediaItem,
+    from_ms: u64,
+) -> JobGen {
+    jobs.cancel_viewer();
+    let generation = jobs.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let cancel = Arc::new(AtomicBool::new(false));
+    jobs.viewer_cancel = Some(Arc::clone(&cancel));
+    let (tx, rx) = mpsc::channel();
+    jobs.viewer_rx = Some(rx);
+    thread::spawn(move || {
+        let mut cache = media_cache;
+        if cancel.load(Ordering::Acquire) {
+            let _ = tx.send(ViewerOutcome::Done {
+                generation,
+                session,
+                media_cache: cache,
+                result: ViewerResult::Failed("cancelled".into()),
+            });
+            return;
+        }
+
+        let mut remote = match open_remote(&session) {
+            Ok(r) => Some(r),
+            Err(_) => None,
+        };
+
+        let prep = {
+            let buf = BufferedMediaSource::new(item.clone());
+            match remote.as_mut() {
+                Some(r) => buf.prepare(&session, &mut cache, r),
+                None => buf.prepare(&session, &mut cache, &mut VaultOnlyRemote),
+            }
+        };
+        if let Err(e) = prep {
+            let _ = tx.send(ViewerOutcome::Done {
+                generation,
+                session,
+                media_cache: cache,
+                result: ViewerResult::Failed(e.to_string()),
+            });
+            return;
+        }
+
+        let result = match remote.as_mut() {
+            Some(r) => play_video_loop(
+                &session,
+                &mut cache,
+                r,
+                &item,
+                Arc::clone(&cancel),
+                from_ms,
+                &tx,
+                generation,
+            ),
+            None => play_video_loop(
+                &session,
+                &mut cache,
+                &mut VaultOnlyRemote,
+                &item,
+                Arc::clone(&cancel),
+                from_ms,
+                &tx,
+                generation,
+            ),
+        };
+
+        let buffered = count_buffered(&cache, &session, &item);
+        match result {
+            Ok((pts_ms, duration_ms)) => {
+                let _ = tx.send(ViewerOutcome::Done {
+                    generation,
+                    session,
+                    media_cache: cache,
+                    result: ViewerResult::Video {
+                        frame: None,
+                        pts_ms,
+                        duration_ms,
+                        note: format!("Paused/ended · {pts_ms} ms · {buffered}/{} chunks", item.chunks()),
+                        buffered_chunks: buffered,
+                    },
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(ViewerOutcome::Done {
+                    generation,
+                    session,
+                    media_cache: cache,
+                    result: ViewerResult::Failed(e),
+                });
+            }
+        }
+    });
+    generation
+}
+
+fn decode_video_at(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    remote: Option<&mut IpcRemote>,
+    item: &MediaItem,
+    cancel: Arc<AtomicBool>,
+    target_ms: u64,
+    do_seek: bool,
+    tx: &Sender<ViewerOutcome>,
+    generation: JobGen,
+) -> std::result::Result<(RgbaImage, u64, u64, u32), String> {
+    match remote {
+        Some(r) => decode_video_at_inner(session, cache, r, item, cancel, target_ms, do_seek, tx, generation),
+        None => decode_video_at_inner(
+            session,
+            cache,
+            &mut VaultOnlyRemote,
+            item,
+            cancel,
+            target_ms,
+            do_seek,
+            tx,
+            generation,
+        ),
+    }
+}
+
+fn decode_video_at_inner<S: gallery_core::RemoteBytes>(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    remote: &mut S,
+    item: &MediaItem,
+    cancel: Arc<AtomicBool>,
+    target_ms: u64,
+    do_seek: bool,
+    tx: &Sender<ViewerOutcome>,
+    generation: JobGen,
+) -> std::result::Result<(RgbaImage, u64, u64, u32), String> {
+    let (image, pts_ms, duration_ms) = {
+        let source =
+            CacheByteSource::new(session, cache, remote, item.clone(), Arc::clone(&cancel));
+        let mut player = open_source(source, Arc::clone(&cancel)).map_err(|e| e.to_string())?;
+        let duration_ms = player
+            .duration_ms()
+            .max(u64::from(item.duration).saturating_mul(1000));
+        let frame = if do_seek || target_ms > 0 {
+            player
+                .seek_ms(target_ms)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "no frame at seek position".to_string())?
+        } else {
+            player
+                .next_frame()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "no video frame decoded (need H.264/MP4)".to_string())?
+        };
+        (frame.image, frame.pts_ms, duration_ms)
+    };
+    let buffered = count_buffered(cache, session, item);
+    let _ = tx.send(ViewerOutcome::VideoProgress {
+        generation,
+        note: format!("Frame @ {pts_ms} ms / {duration_ms} ms · {buffered} chunk(s)"),
+        buffered_chunks: buffered,
+        pts_ms,
+        duration_ms,
+    });
+    Ok((image, pts_ms, duration_ms, buffered))
+}
+
+fn play_video_loop<S: gallery_core::RemoteBytes>(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    remote: &mut S,
+    item: &MediaItem,
+    cancel: Arc<AtomicBool>,
+    from_ms: u64,
+    tx: &Sender<ViewerOutcome>,
+    generation: JobGen,
+) -> std::result::Result<(u64, u64), String> {
+    let source = CacheByteSource::new(session, cache, remote, item.clone(), Arc::clone(&cancel));
+    let mut player = open_source(source, Arc::clone(&cancel)).map_err(|e| e.to_string())?;
+    let duration_ms = player
+        .duration_ms()
+        .max(u64::from(item.duration).saturating_mul(1000));
+
+    let mut last_pts = 0u64;
+    if from_ms > 0 {
+        if let Some(frame) = player.seek_ms(from_ms).map_err(|e| e.to_string())? {
+            last_pts = frame.pts_ms;
+            let _ = tx.send(ViewerOutcome::VideoFrame {
+                generation,
+                image: frame.image,
+                pts_ms: frame.pts_ms,
+                duration_ms,
+                buffered_chunks: 0,
+            });
+        }
+    }
+
+    let wall_start = std::time::Instant::now();
+    let pts_origin = last_pts;
+
+    while !cancel.load(Ordering::Acquire) {
+        let Some(frame) = player.next_frame().map_err(|e| e.to_string())? else {
+            break;
+        };
+        // Pace to presentation timestamps (cap catch-up sleeps).
+        let target = wall_start + Duration::from_millis(frame.pts_ms.saturating_sub(pts_origin));
+        let now = std::time::Instant::now();
+        if target > now {
+            let wait = (target - now).min(Duration::from_millis(80));
+            let slice = Duration::from_millis(10);
+            let mut left = wait;
+            while left > Duration::ZERO && !cancel.load(Ordering::Acquire) {
+                let step = left.min(slice);
+                thread::sleep(step);
+                left = left.saturating_sub(step);
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        last_pts = frame.pts_ms;
+        if tx
+            .send(ViewerOutcome::VideoFrame {
+                generation,
+                image: frame.image,
+                pts_ms: frame.pts_ms,
+                duration_ms,
+                buffered_chunks: 0,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok((last_pts, duration_ms))
 }
 
 fn count_buffered(cache: &MediaCache, vault: &VaultSession, item: &MediaItem) -> u32 {

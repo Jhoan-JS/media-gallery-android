@@ -32,14 +32,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux GUI + SQLCipher build deps
+      - name: Install Linux GUI + SQLCipher + OpenH264 build deps
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libssl-dev pkg-config \
-            cmake perl build-essential
+            cmake perl build-essential nasm g++
+          # rustc links -lstdc++ via cc; expose GCC's libstdc++.so for the linker.
+          echo "LIBRARY_PATH=/usr/lib/gcc/x86_64-linux-gnu/13${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

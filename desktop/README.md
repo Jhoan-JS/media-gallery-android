@@ -19,12 +19,14 @@ Lite `MediaCache` + `BufferedMediaSource` live in `gallery-core` (Android Lite p
 - Thumb fetch over IPC → AES-GCM vault (`thumb/{channel}/{id}/{revision}`), decoded **async** (JPEG + PNG)
 - Aligned **128 KiB** chunks / protocol-2 ranges (`media/{cacheKey}/{index}`)
 - Viewer **prepare** waits for chunk 0 only; seek/play call `read_at` for on-demand ranges
+- Progressive **H.264/MP4** decode (OpenH264) over those reads — Play / scrub / cancel on leave
 - Decrypt **in RAM** per chunk — **no plaintext temp files**, **no full-file prefetch** before play
 - **Save offline** is the only path that walks every chunk into the vault
 - Revisions isolate cache keys the same way Android `Item.cacheKey()` / `Source` do
 - Connect / thumbs / viewer / download steps run off the egui thread so the shell stays responsive
 
-Gallery stays offline; only `connector-tato` dials out.
+Gallery stays offline; only `connector-tato` dials out. Build needs **nasm** + a C++ toolchain
+(OpenH264 `source` feature) in addition to the SQLCipher deps.
 
 ## Downloads / resume
 
@@ -192,17 +194,19 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
 If `--serve` fails with missing AuthKey or `SESSION_REVOKED`, try another key
 candidate (`extract-authkey.py --save --index N`) or set `TATOTALK_HOME`.
 
-## Windows smoke (lock / strict / auto IPC / progressive)
+## Windows smoke (video decode + DESIGN.md UI + lock/strict)
 
 Two terminals; **no manual secret** (auto file under `%LOCALAPPDATA%\GalleryLite\`).
-Goal: lock/strict options work, thumbs appear without “…”, images decode, videos open
-**immediately** (chunk 0 + bounded read-ahead), UI never freezes waiting for the whole
-file, Downloads header matches the queue.
+Goal: real H.264 decode/playback from progressive 128 KiB chunks, UI matches DESIGN.md
+tokens (rail / Library / full viewer), lock/strict still work, no plaintext temps.
+
+**Build note:** first `cargo build` compiles OpenH264 (needs **nasm** + MSVC C++). SQLCipher
+deps unchanged.
 
 ```powershell
 cd desktop
 $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-thumbs"
-$env:GALLERY_VAULT = "D:\tmp\gallery-vault-thumbs"   # optional portable vault
+$env:GALLERY_VAULT = "D:\tmp\gallery-vault-video"   # optional portable vault
 
 # Terminal 1 — pick ONE:
 cargo run -p connector-tato -- --mock          # no AuthKey / CI
@@ -213,14 +217,14 @@ cargo run -p gallery-ui
 ```
 
 1. Create vault with a PIN (optionally enable strict passphrase ≥20 chars on create).
-2. **Settings** → confirm lock on minimize / idle minutes → **Save lock options**.
-3. Optional: **Enable strict mode** → Lock → unlock requires passphrase only (wrong phrase: no recovery).
+2. Wide window: **rail** shows Library / Saved / Downloads / Sources (selected = `#303A29`); titles 24 sp.
+3. **Settings** → lock on minimize / idle → **Save lock options** (optional strict enable).
 4. **Sources** → **Connect Tato (IPC)** (auto secret; UI stays interactive while sync runs).
 5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbs load async (no permanent “…”).
-6. Open **demo.png** → viewer shows the decoded image (not “format not decoded”).
-7. Open **demo-stream.mp4** → viewer opens in ~1–2s with a poster / ready note; vault gains only a few `*.gcm` chunks (not ~40). Use **Seek +1 MiB** to demand-fetch more; **← Back** cancels in-flight work.
+6. Open **demo.png** → viewer shows the decoded image.
+7. Open **demo-stream.mp4** → first decoded frame appears quickly; vault has only the chunks touched so far (`*.gcm`). Use **Play** / scrubber / **Restart**; **← Back** cancels decode. Confirm motion (not a still poster-only stub).
 8. **Save offline** on a tile → Downloads shows `N queued` matching the list.
-9. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext media files).
+9. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext `.mp4`).
 10. Minimize or click **Lock** → vault key cleared; unlock again (PIN or strict passphrase).
 11. (Admin, optional) `.\scripts\isolate-gallery-windows.ps1 -GalleryExe path\to\gallery.exe`.
 

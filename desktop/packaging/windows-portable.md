@@ -6,7 +6,8 @@ Ship a folder you can unzip anywhere and run. No installer, no MSIX yet.
 
 - Windows 10 or 11 (x64)
 - [Rust](https://rustup.rs/) stable ≥ 1.85 (MSVC toolchain): `rustup default stable-x86_64-pc-windows-msvc`
-- Visual Studio Build Tools with the “Desktop development with C++” workload (MSVC linker + CMake for bundled SQLCipher)
+- Visual Studio Build Tools with the “Desktop development with C++” workload (MSVC linker + CMake for bundled SQLCipher + OpenH264)
+- [NASM](https://www.nasm.us/) on `PATH` (OpenH264 assembly; Chocolatey: `choco install nasm`)
 
 ## Build release binaries
 
