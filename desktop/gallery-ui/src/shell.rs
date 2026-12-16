@@ -6,7 +6,9 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Vec2,
 };
 use gallery_core::{
-    theme, vault_exists, Destination, MediaCache, MediaItem, SourceKind, VaultError, VaultSession,
+    format_bytes, percent, remaining_label, theme, vault_exists, Destination, DownloadQueue,
+    DownloadRow, DownloadStatus, MediaCache, MediaItem, SourceKind, StepOutcome, VaultError,
+    VaultSession, ERROR_CHANGED, ERROR_NO_SPACE,
 };
 
 use crate::ipc_bridge::IpcRemote;
@@ -59,6 +61,9 @@ pub struct GalleryApp {
     import_path: String,
     toast: String,
     media_cache: MediaCache,
+    download_queue: DownloadQueue,
+    download_rows: Vec<DownloadRow>,
+    download_notice: String,
     /// Optional live IPC remote (dropped between ops so mock can accept next client).
     library_items: Vec<MediaItem>,
     thumb_textures: HashMap<String, TextureHandle>,
@@ -94,6 +99,9 @@ impl GalleryApp {
             import_path: String::new(),
             toast: String::new(),
             media_cache: MediaCache::new(),
+            download_queue: DownloadQueue::new(),
+            download_rows: Vec::new(),
+            download_notice: String::new(),
             library_items: Vec::new(),
             thumb_textures: HashMap::new(),
             viewer_item: None,
@@ -107,7 +115,10 @@ impl eframe::App for GalleryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         match self.screen {
             Screen::Unlock => self.unlock_ui(ctx),
-            Screen::Shell => self.shell_ui(ctx),
+            Screen::Shell => {
+                self.tick_downloads(ctx);
+                self.shell_ui(ctx);
+            }
         }
     }
 
@@ -206,8 +217,21 @@ impl GalleryApp {
                     }
                 }
                 self.viewports.hydrate_from_session(self.source, &session);
+                let _ = DownloadQueue::on_unlock(&session);
+                let has_work = session
+                    .catalog()
+                    .next_download()
+                    .ok()
+                    .flatten()
+                    .is_some();
                 self.session = Some(session);
                 self.refresh_counts();
+                self.refresh_download_rows();
+                if has_work {
+                    self.download_queue.wake();
+                    self.download_notice =
+                        "Resuming offline downloads after unlock (IPC → encrypted vault).".into();
+                }
                 self.unlocked = true;
                 self.pin.clear();
                 self.status.clear();
@@ -311,6 +335,9 @@ impl GalleryApp {
         self.destination = dest;
         self.overlay = Overlay::None;
         self.toast.clear();
+        if dest == Destination::Downloads {
+            self.refresh_download_rows();
+        }
     }
 
     fn destination_body(&mut self, ui: &mut egui::Ui) {
@@ -334,23 +361,7 @@ impl GalleryApp {
                     );
                 }
             }
-            Destination::Downloads => {
-                self.directory_header(ui, "Downloads", self.source.label());
-                if self.download_count == 0 {
-                    let _ = empty_block(
-                        ui,
-                        "No downloads",
-                        "Offline copies queued from a source will appear here.",
-                        &[],
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(format!("{} download(s) in queue", self.download_count))
-                            .size(14.0)
-                            .color(color(theme::MUTED)),
-                    );
-                }
-            }
+            Destination::Downloads => self.downloads_page(ui),
             Destination::Sources => self.sources_page(ui),
         }
     }
@@ -366,6 +377,205 @@ impl GalleryApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(16.0);
+    }
+
+    fn downloads_page(&mut self, ui: &mut egui::Ui) {
+        self.directory_header(ui, "Downloads", self.source.label());
+
+        let (total, active, bytes) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.catalog().download_summary().ok())
+            .unwrap_or((0, 0, 0));
+        let saved = self
+            .session
+            .as_ref()
+            .and_then(|s| {
+                s.catalog()
+                    .list_media(None, 500)
+                    .ok()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|i| s.catalog().is_offline(i).unwrap_or(false))
+                            .count()
+                    })
+            })
+            .unwrap_or(0);
+
+        if total == 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Queue empty · {saved} saved offline on this PC"
+                ))
+                .size(14.0)
+                .color(color(theme::MUTED)),
+            );
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "{total} pending · {saved} saved · {}",
+                    format_bytes(bytes)
+                ))
+                .size(14.0)
+                .color(color(theme::MUTED)),
+            );
+        }
+        ui.add_space(8.0);
+
+        let live = self.download_queue.running && active > 0;
+        ui.horizontal(|ui| {
+            let all_label = if live { "Pause all" } else { "Resume all" };
+            if accent_button(ui, all_label, Vec2::new(140.0, TOUCH - 8.0)).clicked() && total > 0 {
+                if live {
+                    self.pause_all_downloads();
+                } else {
+                    self.resume_all_downloads();
+                }
+            }
+            ui.add_space(8.0);
+            if quiet_button(ui, "Cancel queue").clicked() && total > 0 {
+                self.cancel_all_downloads();
+            }
+        });
+        ui.add_space(8.0);
+
+        let notice = if !self.download_notice.is_empty() {
+            self.download_notice.clone()
+        } else if total == 0 {
+            "Offline copies use connector IPC → AES-GCM vault chunks. No plaintext temps."
+                .into()
+        } else if live {
+            "Downloading… progress is chunk-aligned (128 KiB) and resumable after pause or unlock."
+                .into()
+        } else {
+            "Queue stopped. Resume all, or open a file and choose Save offline.".into()
+        };
+        ui.label(
+            RichText::new(notice)
+                .size(12.0)
+                .color(color(theme::MUTED)),
+        );
+        ui.add_space(12.0);
+
+        if self.download_rows.is_empty() && total == 0 {
+            let _ = empty_block(
+                ui,
+                "No downloads",
+                "From the viewer, choose Save offline. Bytes stream over IPC into the encrypted vault.",
+                &[],
+            );
+            return;
+        }
+
+        let rows = self.download_rows.clone();
+        let transfer = self.download_queue.transfer().cloned();
+        let mut action: Option<DlAction> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for row in &rows {
+                ui.add_space(6.0);
+                let name = if row.name.is_empty() {
+                    "Outside catalogue"
+                } else {
+                    row.name.as_str()
+                };
+                ui.label(
+                    RichText::new(name)
+                        .size(16.0)
+                        .color(color(theme::TEXT)),
+                );
+
+                let current = row.status == DownloadStatus::Running && live;
+                let label = if current {
+                    "Downloading"
+                } else {
+                    match row.status {
+                        DownloadStatus::Paused => "Paused",
+                        DownloadStatus::Error => "Stopped",
+                        DownloadStatus::Running => "Interrupted",
+                        DownloadStatus::Queued => "Queued",
+                    }
+                };
+                let pct = percent(row.progress, row.size);
+                ui.label(
+                    RichText::new(format!("{label} · {pct}%"))
+                        .size(13.0)
+                        .color(color(theme::MUTED)),
+                );
+                let bar = egui::ProgressBar::new(pct as f32 / 100.0)
+                    .desired_width(ui.available_width())
+                    .animate(current);
+                ui.add(bar);
+
+                let mut detail = format!(
+                    "{} / {}",
+                    format_bytes(row.progress),
+                    format_bytes(row.size)
+                );
+                if current {
+                    if let Some(t) = &transfer {
+                        if t.channel == row.channel && t.id == row.id {
+                            let elapsed = t.started.elapsed().as_millis() as u64;
+                            let speed = if elapsed > 0 {
+                                ((t.bytes.saturating_sub(t.start_bytes)) as f64 * 1000.0
+                                    / elapsed as f64) as u64
+                            } else {
+                                0
+                            };
+                            detail = format!(
+                                "{detail} · {}/s · {}",
+                                format_bytes(speed),
+                                remaining_label(t.remaining_seconds())
+                            );
+                        }
+                    }
+                }
+                ui.label(
+                    RichText::new(detail)
+                        .size(12.0)
+                        .color(color(theme::MUTED)),
+                );
+                if row.status == DownloadStatus::Error && !row.error.is_empty() {
+                    ui.label(
+                        RichText::new(download_error_label(&row.error))
+                            .size(13.0)
+                            .color(Color32::from_rgb(0xE0, 0x6C, 0x75)),
+                    );
+                }
+
+                ui.horizontal(|ui| {
+                    let pausable = (row.status == DownloadStatus::Running
+                        || row.status == DownloadStatus::Queued)
+                        && live;
+                    let toggle = if pausable {
+                        "Pause"
+                    } else if row.status == DownloadStatus::Error {
+                        "Retry"
+                    } else {
+                        "Resume"
+                    };
+                    if quiet_button(ui, toggle).clicked() {
+                        action = Some(if pausable {
+                            DlAction::Pause(row.channel, row.id)
+                        } else {
+                            DlAction::Resume(row.channel, row.id)
+                        });
+                    }
+                    if quiet_button(ui, "Download first").clicked() {
+                        action = Some(DlAction::Prioritize(row.channel, row.id));
+                    }
+                    if quiet_button(ui, "Cancel").clicked() {
+                        action = Some(DlAction::Remove(row.channel, row.id));
+                    }
+                });
+                ui.separator();
+            }
+        });
+
+        if let Some(act) = action {
+            self.apply_download_action(act);
+        }
     }
 
     fn library_page(&mut self, ui: &mut egui::Ui) {
@@ -643,6 +853,20 @@ impl GalleryApp {
                 .color(color(theme::MUTED)),
             );
         }
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            if accent_button(ui, "Save offline", Vec2::new(140.0, TOUCH - 8.0)).clicked() {
+                if let Some(item) = self.viewer_item.clone() {
+                    self.enqueue_offline(item);
+                }
+            }
+            ui.label(
+                RichText::new("Queues a resumable encrypted copy (Downloads tab).")
+                    .size(12.0)
+                    .color(color(theme::MUTED)),
+            );
+        });
         ui.add_space(12.0);
 
         if let Some(tex) = &self.viewer_texture {
@@ -1043,6 +1267,9 @@ impl GalleryApp {
         self.favorite_count = 0;
         self.pin.clear();
         self.toast.clear();
+        self.download_notice.clear();
+        self.download_rows.clear();
+        self.download_queue = DownloadQueue::new();
         self.overlay = Overlay::None;
         self.library_items.clear();
         self.thumb_textures.clear();
@@ -1051,6 +1278,147 @@ impl GalleryApp {
         self.viewer_texture = None;
         self.status = "Vault locked. Enter PIN to unlock.".into();
         self.screen = Screen::Unlock;
+    }
+
+    fn refresh_download_rows(&mut self) {
+        self.download_rows = self
+            .session
+            .as_ref()
+            .and_then(|s| s.catalog().list_downloads(48, 0).ok())
+            .unwrap_or_default();
+    }
+
+    fn tick_downloads(&mut self, ctx: &egui::Context) {
+        if !self.download_queue.running || self.session.is_none() {
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let mut remote = match IpcRemote::connect_from_env() {
+            Ok(mut r) => {
+                let _ = r.hydrate_channels_from_catalog(session.catalog());
+                r
+            }
+            Err(e) => {
+                self.session = Some(session);
+                self.download_queue.running = false;
+                self.download_notice =
+                    format!("Downloads paused — connector IPC unavailable: {e}");
+                self.refresh_download_rows();
+                return;
+            }
+        };
+        let outcome = self
+            .download_queue
+            .step(&session, &mut self.media_cache, &mut remote);
+        self.session = Some(session);
+        match outcome {
+            Ok(StepOutcome::Idle) => {
+                self.refresh_counts();
+                self.refresh_download_rows();
+            }
+            Ok(StepOutcome::Progress) | Ok(StepOutcome::Continue) => {
+                self.refresh_counts();
+                self.refresh_download_rows();
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                self.download_notice = format!("Download error: {e}");
+                self.download_queue.running = false;
+                self.refresh_download_rows();
+            }
+        }
+    }
+
+    fn enqueue_offline(&mut self, item: MediaItem) {
+        let Some(session) = self.session.as_ref() else {
+            self.toast = "Unlock the vault first.".into();
+            return;
+        };
+        if session.catalog().is_offline(&item).unwrap_or(false) {
+            self.toast = "Already saved offline in the encrypted vault.".into();
+            return;
+        }
+        match session.catalog().enqueue_downloads(&[item.clone()]) {
+            Ok(0) => {
+                self.toast = "Nothing to queue (missing, changed, or already offline).".into();
+            }
+            Ok(n) => {
+                self.download_queue.wake();
+                self.refresh_counts();
+                self.refresh_download_rows();
+                self.destination = Destination::Downloads;
+                self.overlay = Overlay::None;
+                self.download_notice =
+                    format!("Queued {n} for offline download (IPC → vault ciphertext).");
+                self.toast = self.download_notice.clone();
+            }
+            Err(e) => self.toast = format!("Queue failed: {e}"),
+        }
+    }
+
+    fn pause_all_downloads(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let _ = self.download_queue.pause_all(session);
+        self.download_notice = "Pause requested.".into();
+        self.refresh_download_rows();
+        self.refresh_counts();
+    }
+
+    fn resume_all_downloads(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let _ = self.download_queue.resume_all(session);
+        self.download_notice = "Resume requested.".into();
+        self.refresh_download_rows();
+        self.refresh_counts();
+    }
+
+    fn cancel_all_downloads(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let _ = self
+            .download_queue
+            .cancel_all(&session, &mut self.media_cache);
+        self.session = Some(session);
+        self.download_notice = "Queue cancelled; partial ciphertext discarded.".into();
+        self.refresh_download_rows();
+        self.refresh_counts();
+    }
+
+    fn apply_download_action(&mut self, action: DlAction) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        match action {
+            DlAction::Pause(ch, id) => {
+                let _ = self.download_queue.pause_one(&session, ch, id);
+                self.download_notice = "Pause requested.".into();
+            }
+            DlAction::Resume(ch, id) => {
+                let _ = self.download_queue.resume_one(&session, ch, id);
+                self.download_notice = "Resume requested.".into();
+            }
+            DlAction::Remove(ch, id) => {
+                let _ = self
+                    .download_queue
+                    .remove(&session, &mut self.media_cache, ch, id);
+                self.download_notice = "Download cancelled.".into();
+            }
+            DlAction::Prioritize(ch, id) => {
+                let _ = session.catalog().prioritize_download(ch, id);
+                self.download_queue.wake();
+                self.download_notice = "Moved to front of queue.".into();
+            }
+        }
+        self.session = Some(session);
+        self.refresh_download_rows();
+        self.refresh_counts();
     }
 
     fn run_action(&mut self, action: Action) {
@@ -1072,6 +1440,24 @@ impl GalleryApp {
                     .clear();
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DlAction {
+    Pause(i64, i64),
+    Resume(i64, i64),
+    Remove(i64, i64),
+    Prioritize(i64, i64),
+}
+
+fn download_error_label(value: &str) -> String {
+    if value == ERROR_NO_SPACE {
+        "Free up disk space to continue.".into()
+    } else if value == ERROR_CHANGED {
+        "File changed on the source; re-queue to download again.".into()
+    } else {
+        value.to_string()
     }
 }
 

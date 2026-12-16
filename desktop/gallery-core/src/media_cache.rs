@@ -298,6 +298,22 @@ impl MediaCache {
         Ok(buf)
     }
 
+    /// Unpin media + thumb ciphertext for a cancelled / superseded download.
+    pub fn remove_download(&mut self, vault: &VaultSession, item: &MediaItem) -> Result<()> {
+        if self.memory_only {
+            return Ok(());
+        }
+        for i in 0..item.chunks() {
+            let _ = vault.remove_chunk(&item.media_chunk_id(i));
+        }
+        let _ = vault.remove_chunk(&item.thumb_chunk_id());
+        self.previews.remove_key(&item.cache_key());
+        for i in 0..item.chunks() {
+            self.decoded.remove_key(&item.media_chunk_id(i));
+        }
+        Ok(())
+    }
+
     fn write_cache(&self, vault: &VaultSession, id: &str, bytes: &[u8]) -> Result<()> {
         if self.memory_only {
             return Ok(());
@@ -364,6 +380,13 @@ impl LruBytes {
         self.used += size;
         self.order.push_back(key.clone());
         self.map.insert(key, value);
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        if let Some(old) = self.map.remove(key) {
+            self.used = self.used.saturating_sub(old.len());
+        }
+        self.order.retain(|k| k != key);
     }
 }
 
