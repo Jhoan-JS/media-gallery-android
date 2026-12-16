@@ -74,8 +74,10 @@ fn auth_and_channels_roundtrip() {
     let page = client
         .page(&id.account, "ch-demo-1", None, Some(50))
         .unwrap();
-    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items.len(), 3);
     assert_eq!(page.items[0].id, "1001");
+    assert_eq!(page.items[1].mime, "image/png");
+    assert_eq!(page.items[2].mime, "video/mp4");
 
     let thumb = client
         .thumb(

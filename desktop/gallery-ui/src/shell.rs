@@ -9,11 +9,14 @@ use eframe::egui::{
 };
 use gallery_core::{
     format_bytes, percent, remaining_label, theme, vault_exists, Destination, DownloadQueue,
-    DownloadRow, DownloadStatus, MediaCache, MediaItem, SourceKind, StepOutcome, VaultError,
-    VaultSession, ERROR_CHANGED, ERROR_NO_SPACE,
+    DownloadRow, DownloadStatus, MediaCache, MediaItem, RgbaImage, SourceKind, StepOutcome,
+    VaultError, VaultSession, ERROR_CHANGED, ERROR_NO_SPACE,
 };
 
 use crate::ipc_bridge::IpcRemote;
+use crate::media_jobs::{
+    start_video_range, MediaJobs, ViewerOutcome, ViewerResult,
+};
 use crate::viewport_state::LocalViewports;
 
 /// Result of a background Connect Tato / catalog sync job.
@@ -76,9 +79,15 @@ pub struct GalleryApp {
     /// Optional live IPC remote (dropped between ops so mock can accept next client).
     library_items: Vec<MediaItem>,
     thumb_textures: HashMap<String, TextureHandle>,
+    /// Keys that failed decode / fetch — show placeholder, do not spin forever.
+    thumb_miss: HashMap<String, ()>,
     viewer_item: Option<MediaItem>,
     viewer_texture: Option<TextureHandle>,
     viewer_note: String,
+    viewer_generation: u64,
+    video_playhead: u64,
+    video_buffered: u32,
+    media_jobs: MediaJobs,
     /// Background Connect Tato job (keeps the egui thread responsive).
     connect_rx: Option<Receiver<ConnectOutcome>>,
 }
@@ -115,9 +124,14 @@ impl GalleryApp {
             download_notice: String::new(),
             library_items: Vec::new(),
             thumb_textures: HashMap::new(),
+            thumb_miss: HashMap::new(),
             viewer_item: None,
             viewer_texture: None,
             viewer_note: String::new(),
+            viewer_generation: 0,
+            video_playhead: 0,
+            video_buffered: 0,
+            media_jobs: MediaJobs::new(),
             connect_rx: None,
         }
     }
@@ -126,6 +140,7 @@ impl GalleryApp {
 impl eframe::App for GalleryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_connect_job(ctx);
+        self.poll_media_jobs(ctx);
         match self.screen {
             Screen::Unlock => self.unlock_ui(ctx),
             Screen::Shell => {
@@ -395,11 +410,27 @@ impl GalleryApp {
     fn downloads_page(&mut self, ui: &mut egui::Ui) {
         self.directory_header(ui, "Downloads", self.source.label());
 
-        let (total, active, bytes) = self
+        // Prefer live catalog when the session is present; otherwise keep last
+        // refreshed rows so a background download step cannot flash "Queue empty".
+        let (total, pending, bytes) = self
             .session
             .as_ref()
             .and_then(|s| s.catalog().download_summary().ok())
-            .unwrap_or((0, 0, 0));
+            .unwrap_or_else(|| {
+                let n = self.download_rows.len() as i64;
+                let pend = self
+                    .download_rows
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.status,
+                            DownloadStatus::Queued | DownloadStatus::Running
+                        )
+                    })
+                    .count() as i64;
+                let prog = self.download_rows.iter().map(|r| r.progress).sum();
+                (n, pend, prog)
+            });
         let saved = self
             .session
             .as_ref()
@@ -416,7 +447,7 @@ impl GalleryApp {
             })
             .unwrap_or(0);
 
-        if total == 0 {
+        if total == 0 && self.download_rows.is_empty() {
             ui.label(
                 RichText::new(format!(
                     "Queue empty · {saved} saved offline on this PC"
@@ -427,7 +458,7 @@ impl GalleryApp {
         } else {
             ui.label(
                 RichText::new(format!(
-                    "{total} pending · {saved} saved · {}",
+                    "{pending} queued · {total} in list · {saved} saved · {}",
                     format_bytes(bytes)
                 ))
                 .size(14.0)
@@ -436,7 +467,7 @@ impl GalleryApp {
         }
         ui.add_space(8.0);
 
-        let live = self.download_queue.running && active > 0;
+        let live = self.download_queue.running && pending > 0;
         ui.horizontal(|ui| {
             let all_label = if live { "Pause all" } else { "Resume all" };
             if accent_button(ui, all_label, Vec2::new(140.0, TOUCH - 8.0)).clicked() && total > 0 {
@@ -880,6 +911,36 @@ impl GalleryApp {
                     .color(color(theme::MUTED)),
             );
         });
+
+        if self
+            .viewer_item
+            .as_ref()
+            .map(|i| i.is_video())
+            .unwrap_or(false)
+        {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if quiet_button(ui, "Seek +1 MiB").clicked() {
+                    let next = self
+                        .video_playhead
+                        .saturating_add(1024 * 1024);
+                    self.request_video_seek(next);
+                }
+                if quiet_button(ui, "Seek start").clicked() {
+                    self.request_video_seek(0);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "playhead {} · {} chunk(s) buffered",
+                        format_bytes(self.video_playhead),
+                        self.video_buffered
+                    ))
+                    .size(12.0)
+                    .color(color(theme::MUTED)),
+                );
+            });
+        }
+
         ui.add_space(12.0);
 
         if let Some(tex) = &self.viewer_texture {
@@ -890,7 +951,9 @@ impl GalleryApp {
             ui.centered_and_justified(|ui| {
                 ui.image((tex.id(), show));
             });
-        } else {
+        }
+        if !self.viewer_note.is_empty() {
+            ui.add_space(8.0);
             ui.label(
                 RichText::new(&self.viewer_note)
                     .size(14.0)
@@ -1080,6 +1143,7 @@ impl GalleryApp {
         }
         self.library_items.clear();
         self.thumb_textures.clear();
+        self.thumb_miss.clear();
         self.refresh_counts();
         self.toast = format!("Source: {}", kind.label());
     }
@@ -1107,10 +1171,24 @@ impl GalleryApp {
     }
 
     fn prefetch_one_thumb(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
+        if self.media_jobs.thumb_busy() || self.session.is_none() {
+            return;
+        }
+        // Don't steal the session while Connect / viewer / download worker holds it.
+        if self.connect_rx.is_some()
+            || self.media_jobs.viewer_busy()
+            || self.media_jobs.download_busy()
+        {
+            return;
+        }
         let Some(item) = self
             .library_items
             .iter()
-            .find(|i| !self.thumb_textures.contains_key(&i.cache_key()))
+            .find(|i| {
+                let k = i.cache_key();
+                !self.thumb_textures.contains_key(&k) && !self.thumb_miss.contains_key(&k)
+            })
             .cloned()
         else {
             return;
@@ -1118,32 +1196,8 @@ impl GalleryApp {
         let Some(session) = self.session.take() else {
             return;
         };
-        let key = item.cache_key();
-        let bytes = match self
-            .media_cache
-            .thumbnail(&session, &mut VaultOnlyRemote, &item)
-        {
-            Ok(b) => Some(b),
-            Err(_) => match IpcRemote::connect_from_env() {
-                Ok(mut remote) => {
-                    let _ = remote.hydrate_channels_from_catalog(session.catalog());
-                    self.media_cache
-                        .thumbnail(&session, &mut remote, &item)
-                        .ok()
-                }
-                Err(_) => None,
-            },
-        };
-        self.session = Some(session);
-        if let Some(bytes) = bytes {
-            if let Some(tex) = texture_from_image_bytes(ctx, &format!("thumb-{key}"), &bytes) {
-                self.thumb_textures.insert(key, tex);
-            }
-        } else {
-            let img = ColorImage::new([1, 1], color(theme::SURFACE_RAISED));
-            let tex = ctx.load_texture(format!("thumb-miss-{key}"), img, TextureOptions::LINEAR);
-            self.thumb_textures.insert(key, tex);
-        }
+        let cache = std::mem::take(&mut self.media_cache);
+        self.media_jobs.start_thumb(session, cache, item);
     }
 
     fn connect_tato(&mut self) {
@@ -1206,6 +1260,7 @@ impl GalleryApp {
                         self.source = SourceKind::Tato;
                         self.library_items.clear();
                         self.thumb_textures.clear();
+                        self.thumb_miss.clear();
                         self.refresh_counts();
                         self.destination = Destination::Library;
                         self.overlay = Overlay::None;
@@ -1232,75 +1287,208 @@ impl GalleryApp {
     }
 
     fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
+        let _ = ctx;
+        self.media_jobs.cancel_viewer();
         self.viewer_item = Some(item.clone());
         self.viewer_texture = None;
-        self.viewer_note = "Loading from MediaCache (IPC → vault ciphertext → RAM decrypt)…".into();
+        self.video_playhead = 0;
+        self.video_buffered = 0;
+        self.viewer_note = if item.is_video() {
+            "Opening video — prepare chunk 0 only (no full-file wait)…".into()
+        } else {
+            "Loading image (background IPC → vault ciphertext → RAM decrypt)…".into()
+        };
         self.overlay = Overlay::Viewer;
+
+        if self.connect_rx.is_some() || self.media_jobs.download_busy() || self.media_jobs.thumb_busy()
+        {
+            // Wait until session is free; poll will retry via note.
+            self.viewer_note =
+                "Waiting for background Connect/download/thumb to finish, then opening…".into();
+            return;
+        }
 
         let Some(session) = self.session.take() else {
             self.viewer_note = "Vault locked.".into();
             return;
         };
+        let cache = std::mem::take(&mut self.media_cache);
+        self.viewer_generation = self.media_jobs.open_viewer(session, cache, item);
+    }
 
-        let blocks = item.chunks().max(1).min(8);
-        let load = match self
-            .media_cache
-            .fill_range(&session, &mut VaultOnlyRemote, &item, 0, blocks)
-            .and_then(|_| self.media_cache.read_all(&session, &mut VaultOnlyRemote, &item))
-        {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => match IpcRemote::connect_from_env() {
-                Ok(mut remote) => {
-                    let _ = remote.hydrate_channels_from_catalog(session.catalog());
-                    self.media_cache
-                        .fill_range(&session, &mut remote, &item, 0, blocks)
-                        .and_then(|_| self.media_cache.read_all(&session, &mut remote, &item))
-                        .map_err(|e| e.to_string())
-                }
-                Err(e) => Err(e),
-            },
+    fn request_video_seek(&mut self, position: u64) {
+        let Some(item) = self.viewer_item.clone() else {
+            return;
         };
-
-        let chunks_dir = session.root().join("chunks");
-        self.session = Some(session);
-
-        match load {
-            Ok(bytes) => {
-                if let Ok(entries) = std::fs::read_dir(&chunks_dir) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if !(name.ends_with(".gcm") || name.ends_with(".part")) {
-                            self.viewer_note =
-                                format!("unexpected vault file {name} (expected .gcm only)");
-                        }
-                    }
-                }
-                if let Some(tex) = texture_from_image_bytes(ctx, "viewer", &bytes) {
-                    self.viewer_texture = Some(tex);
-                    self.viewer_note.clear();
-                } else if item.is_video() {
-                    self.viewer_note = format!(
-                        "Video: {} encrypted chunk(s) in vault/RAM. Still-image decode only in this phase; full video decode follows.",
-                        item.chunks()
-                    );
-                } else {
-                    self.viewer_note = format!(
-                        "Loaded {} bytes via decrypt-in-RAM (format not decoded as image).",
-                        bytes.len()
-                    );
-                }
-            }
-            Err(e) => self.viewer_note = format!("Playback failed: {e}"),
+        if !item.is_video() {
+            return;
         }
+        if self.session.is_none()
+            || self.media_jobs.viewer_busy()
+            || self.media_jobs.download_busy()
+            || self.media_jobs.thumb_busy()
+            || self.connect_rx.is_some()
+        {
+            self.viewer_note = "Seek queued when the media worker is free…".into();
+            self.video_playhead = position;
+            return;
+        }
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let cache = std::mem::take(&mut self.media_cache);
+        self.video_playhead = position;
+        self.viewer_note = format!("Seeking to {}…", format_bytes(position));
+        self.viewer_generation =
+            start_video_range(&mut self.media_jobs, session, cache, item, position);
     }
 
     fn close_viewer(&mut self) {
+        self.media_jobs.cancel_viewer();
         self.overlay = Overlay::None;
         self.viewer_item = None;
         self.viewer_texture = None;
         self.viewer_note.clear();
+        self.video_playhead = 0;
+        self.video_buffered = 0;
         // Restore grid scroll position for this PC.
         let _ = self.viewports.view(self.source, Destination::Library);
+    }
+
+    fn poll_media_jobs(&mut self, ctx: &egui::Context) {
+        if let Some(out) = self.media_jobs.poll_thumb() {
+            self.session = Some(out.session);
+            self.media_cache = out.media_cache;
+            match out.image {
+                Some(img) => {
+                    if let Some(tex) =
+                        texture_from_rgba(ctx, &format!("thumb-{}", out.cache_key), &img)
+                    {
+                        self.thumb_textures.insert(out.cache_key, tex);
+                    } else {
+                        self.thumb_miss.insert(out.cache_key, ());
+                    }
+                }
+                None => {
+                    self.thumb_miss.insert(out.cache_key.clone(), ());
+                    let img = ColorImage::new([1, 1], color(theme::SURFACE_RAISED));
+                    let tex = ctx.load_texture(
+                        format!("thumb-miss-{}", out.cache_key),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.thumb_textures.insert(out.cache_key, tex);
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        while let Some(out) = self.media_jobs.poll_viewer() {
+            match out {
+                ViewerOutcome::VideoProgress {
+                    generation,
+                    note,
+                    buffered_chunks,
+                    playhead_bytes,
+                } => {
+                    if generation == self.viewer_generation
+                        || generation + 1 == self.viewer_generation
+                    {
+                        self.viewer_note = note;
+                        self.video_buffered = buffered_chunks;
+                        self.video_playhead = playhead_bytes;
+                        ctx.request_repaint();
+                    }
+                }
+                ViewerOutcome::Done {
+                    generation,
+                    session,
+                    media_cache,
+                    result,
+                } => {
+                    self.session = Some(session);
+                    self.media_cache = media_cache;
+                    if generation != self.viewer_generation {
+                        continue;
+                    }
+                    match result {
+                        ViewerResult::Image(img) => {
+                            if let Some(tex) = texture_from_rgba(ctx, "viewer", &img) {
+                                self.viewer_texture = Some(tex);
+                                self.viewer_note.clear();
+                            } else {
+                                self.viewer_note = "Image decoded but texture upload failed.".into();
+                            }
+                        }
+                        ViewerResult::Video {
+                            poster,
+                            note,
+                            buffered_chunks,
+                        } => {
+                            self.video_buffered = buffered_chunks;
+                            self.viewer_note = note;
+                            if let Some(img) = poster {
+                                if let Some(tex) = texture_from_rgba(ctx, "viewer-poster", &img) {
+                                    self.viewer_texture = Some(tex);
+                                }
+                            }
+                        }
+                        ViewerResult::Failed(e) => {
+                            if e != "cancelled" {
+                                self.viewer_note = format!("Playback failed: {e}");
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if let Some(out) = self.media_jobs.poll_download() {
+            self.session = Some(out.session);
+            self.media_cache = out.media_cache;
+            self.download_queue = out.queue;
+            match out.step {
+                Ok(StepOutcome::Idle) => {
+                    self.refresh_counts();
+                    self.refresh_download_rows();
+                    if self.download_count == 0 {
+                        self.download_notice.clear();
+                    }
+                }
+                Ok(StepOutcome::Progress) | Ok(StepOutcome::Continue) => {
+                    self.refresh_counts();
+                    self.refresh_download_rows();
+                    ctx.request_repaint();
+                }
+                Err(e) => {
+                    self.download_notice = format!("Download error: {e}");
+                    self.download_queue.running = false;
+                    self.refresh_download_rows();
+                }
+            }
+        }
+
+        // Retry deferred viewer open once the session is free.
+        if matches!(self.overlay, Overlay::Viewer)
+            && self.viewer_item.is_some()
+            && self.session.is_some()
+            && !self.media_jobs.viewer_busy()
+            && self.viewer_texture.is_none()
+            && self.viewer_note.contains("Waiting for background")
+        {
+            if let Some(item) = self.viewer_item.clone() {
+                self.open_viewer(ctx, item);
+            }
+        }
+
+        if self.media_jobs.thumb_busy()
+            || self.media_jobs.viewer_busy()
+            || self.media_jobs.download_busy()
+            || self.connect_rx.is_some()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 
     fn persist_active_viewport(&mut self) {
@@ -1334,9 +1522,13 @@ impl GalleryApp {
         self.overlay = Overlay::None;
         self.library_items.clear();
         self.thumb_textures.clear();
+        self.thumb_miss.clear();
         self.media_cache.clear_memory();
+        self.media_jobs.cancel_viewer();
+        self.media_jobs = MediaJobs::new();
         self.viewer_item = None;
         self.viewer_texture = None;
+        self.viewer_note.clear();
         self.status = "Vault locked. Enter PIN to unlock.".into();
         self.screen = Screen::Unlock;
     }
@@ -1350,46 +1542,25 @@ impl GalleryApp {
     }
 
     fn tick_downloads(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
         if !self.download_queue.running || self.session.is_none() {
+            return;
+        }
+        if self.media_jobs.download_busy()
+            || self.media_jobs.viewer_busy()
+            || self.media_jobs.thumb_busy()
+            || self.connect_rx.is_some()
+        {
             return;
         }
         let Some(session) = self.session.take() else {
             return;
         };
-        let mut remote = match IpcRemote::connect_from_env() {
-            Ok(mut r) => {
-                let _ = r.hydrate_channels_from_catalog(session.catalog());
-                r
-            }
-            Err(e) => {
-                self.session = Some(session);
-                self.download_queue.running = false;
-                self.download_notice =
-                    format!("Downloads paused — connector IPC unavailable: {e}");
-                self.refresh_download_rows();
-                return;
-            }
-        };
-        let outcome = self
-            .download_queue
-            .step(&session, &mut self.media_cache, &mut remote);
-        self.session = Some(session);
-        match outcome {
-            Ok(StepOutcome::Idle) => {
-                self.refresh_counts();
-                self.refresh_download_rows();
-            }
-            Ok(StepOutcome::Progress) | Ok(StepOutcome::Continue) => {
-                self.refresh_counts();
-                self.refresh_download_rows();
-                ctx.request_repaint();
-            }
-            Err(e) => {
-                self.download_notice = format!("Download error: {e}");
-                self.download_queue.running = false;
-                self.refresh_download_rows();
-            }
-        }
+        let cache = std::mem::take(&mut self.media_cache);
+        let queue = std::mem::take(&mut self.download_queue);
+        // Keep running flag: worker returns the queue with state.
+        self.download_queue.running = true;
+        self.media_jobs.start_download_step(session, cache, queue);
     }
 
     fn enqueue_offline(&mut self, item: MediaItem) {
@@ -1411,8 +1582,19 @@ impl GalleryApp {
                 self.refresh_download_rows();
                 self.destination = Destination::Downloads;
                 self.overlay = Overlay::None;
-                self.download_notice =
-                    format!("Queued {n} for offline download (IPC → vault ciphertext).");
+                let pending = self
+                    .download_rows
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.status,
+                            DownloadStatus::Queued | DownloadStatus::Running
+                        )
+                    })
+                    .count();
+                self.download_notice = format!(
+                    "Queued {n} · {pending} in Downloads (IPC → vault ciphertext)."
+                );
                 self.toast = self.download_notice.clone();
             }
             Err(e) => self.toast = format!("Queue failed: {e}"),
@@ -1522,30 +1704,6 @@ fn download_error_label(value: &str) -> String {
     }
 }
 
-/// Remote that never fetches — forces MediaCache to use vault/RAM only.
-struct VaultOnlyRemote;
-
-impl gallery_core::RemoteBytes for VaultOnlyRemote {
-    fn max_range(&self) -> u32 {
-        gallery_core::CHUNK_BYTES
-    }
-
-    fn thumbnail(
-        &mut self,
-        _item: &MediaItem,
-    ) -> gallery_core::Result<Vec<u8>> {
-        Err(VaultError::Catalog("vault-only".into()))
-    }
-
-    fn chunk(
-        &mut self,
-        _item: &MediaItem,
-        _index: u32,
-    ) -> gallery_core::Result<Vec<u8>> {
-        Err(VaultError::Catalog("vault-only".into()))
-    }
-}
-
 fn truncate(s: &str, max: usize) -> String {
     let mut t = s.chars().take(max).collect::<String>();
     if s.chars().count() > max {
@@ -1554,34 +1712,17 @@ fn truncate(s: &str, max: usize) -> String {
     t
 }
 
-fn texture_from_image_bytes(
+fn texture_from_rgba(
     ctx: &egui::Context,
     name: &str,
-    bytes: &[u8],
+    img: &RgbaImage,
 ) -> Option<TextureHandle> {
-    // JPEG only in this phase (mock fixture + typical Tato thumbs). No `image` crate —
-    // keeps the lockfile on rustc 1.85 without edition2024 transitive deps.
-    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
-    let pixels = decoder.decode().ok()?;
-    let info = decoder.info()?;
-    let w = info.width as usize;
-    let h = info.height as usize;
-    let rgba = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => pixels
-            .into_iter()
-            .flat_map(|y| [y, y, y, 255])
-            .collect::<Vec<_>>(),
-        jpeg_decoder::PixelFormat::L16 => return None,
-        jpeg_decoder::PixelFormat::RGB24 => pixels
-            .chunks(3)
-            .flat_map(|c| [c[0], c[1], c[2], 255])
-            .collect::<Vec<_>>(),
-        jpeg_decoder::PixelFormat::CMYK32 => return None,
-    };
-    if rgba.len() != w * h * 4 {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if img.pixels.len() != w * h * 4 {
         return None;
     }
-    let color = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    let color = ColorImage::from_rgba_unmultiplied([w, h], &img.pixels);
     Some(ctx.load_texture(name, color, TextureOptions::LINEAR))
 }
 
