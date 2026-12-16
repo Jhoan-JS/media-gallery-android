@@ -21,3 +21,5 @@ rand = { workspace = true }
 zeroize = { workspace = true }
 hex = { workspace = true }
 rusqlite = { workspace = true }
+jpeg-decoder = { workspace = true }
+png = { workspace = true }

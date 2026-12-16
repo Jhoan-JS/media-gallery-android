@@ -25,7 +25,7 @@ pub use client::GalleryClient;
 pub use error::{
     max_ipc_binary_bytes, IpcError, Result, MAX_FRAME_BYTES, PREFERRED_MAX_FRAME_BYTES,
 };
-pub use fixture::DEMO_JPEG;
+pub use fixture::{DEMO_JPEG, DEMO_PNG, DEMO_VIDEO_SIZE};
 pub use pairing::{
     default_secret_path, load_or_create as load_or_create_secret, resolve_install_secret,
 };

@@ -5,6 +5,7 @@
 //! arrive over gallery-ipc only (MediaCache decrypts in RAM).
 
 mod ipc_bridge;
+mod media_jobs;
 mod shell;
 mod viewport_state;
 

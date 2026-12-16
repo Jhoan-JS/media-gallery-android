@@ -5,7 +5,7 @@ use crate::auth::{
 };
 use crate::codec::{recv_envelope, send_envelope};
 use crate::error::{IpcError, Result};
-use crate::fixture::DEMO_JPEG;
+use crate::fixture::{DEMO_JPEG, DEMO_PNG, DEMO_VIDEO_SIZE};
 use crate::proto::{
     Capabilities, ChannelInfo, ConnectorOp, Envelope, ErrorBody, HelloAck, Identity, MediaRow,
     PeerRole, Ready, Request, Response, PROTOCOL_VERSION,
@@ -47,6 +47,7 @@ pub struct SmokeHandler {
 impl SmokeHandler {
     pub fn demo() -> Self {
         let jpeg = DEMO_JPEG.to_vec();
+        let png = DEMO_PNG.to_vec();
         let size = jpeg.len() as u64;
         Self {
             account: "smoke-account-tato-001".into(),
@@ -63,23 +64,65 @@ impl SmokeHandler {
                 },
             ],
             caps: Capabilities::default(),
-            page_items: vec![MediaRow {
-                id: "1001".into(),
-                channel: "ch-demo-1".into(),
-                name: "demo.jpg".into(),
-                mime: "image/jpeg".into(),
-                size,
-                date: 1_700_000_000,
-                width: 64,
-                height: 48,
-                duration: 0,
-                revision: "rev-demo-1001".into(),
-                content_key: Some("ck-demo-1001".into()),
-            }],
-            // Real JPEG fixture — thumb + full body (aligned chunk semantics).
+            page_items: vec![
+                MediaRow {
+                    id: "1001".into(),
+                    channel: "ch-demo-1".into(),
+                    name: "demo.jpg".into(),
+                    mime: "image/jpeg".into(),
+                    size,
+                    date: 1_700_000_000,
+                    width: 64,
+                    height: 48,
+                    duration: 0,
+                    revision: "rev-demo-1001".into(),
+                    content_key: Some("ck-demo-1001".into()),
+                },
+                MediaRow {
+                    id: "1002".into(),
+                    channel: "ch-demo-1".into(),
+                    name: "demo.png".into(),
+                    mime: "image/png".into(),
+                    size: png.len() as u64,
+                    date: 1_700_000_001,
+                    width: 1,
+                    height: 1,
+                    duration: 0,
+                    revision: "rev-demo-1002".into(),
+                    content_key: Some("ck-demo-1002".into()),
+                },
+                MediaRow {
+                    id: "1003".into(),
+                    channel: "ch-demo-1".into(),
+                    name: "demo-stream.mp4".into(),
+                    mime: "video/mp4".into(),
+                    size: DEMO_VIDEO_SIZE,
+                    date: 1_700_000_002,
+                    width: 1280,
+                    height: 720,
+                    duration: 30,
+                    revision: "rev-demo-1003".into(),
+                    content_key: Some("ck-demo-1003".into()),
+                },
+            ],
+            // Default thumb/range body for JPEG (tests mutate these).
             thumb_bytes: jpeg.clone(),
             range_bytes: jpeg,
         }
+    }
+
+    fn body_for(&self, row: &MediaRow) -> Vec<u8> {
+        if row.mime.starts_with("video/") {
+            // Synthetic payload — never materialize the full DEMO_VIDEO_SIZE in RAM.
+            return Vec::new();
+        }
+        if row.mime == "image/png" {
+            return DEMO_PNG.to_vec();
+        }
+        if row.id == "1001" || row.mime.contains("jpeg") {
+            return self.range_bytes.clone();
+        }
+        self.range_bytes.clone()
     }
 }
 
@@ -136,14 +179,20 @@ impl ConnectorHandler for SmokeHandler {
             .as_deref()
             .ok_or_else(|| IpcError::Other("revision required".into()))?;
         validate_revision(rev)?;
-        if let Some(row) = self.page_items.iter().find(|m| {
+        let row = self.page_items.iter().find(|m| {
             Some(m.id.as_str()) == req.message_id.as_deref()
                 && Some(m.channel.as_str()) == req.channel.as_deref()
-        }) {
+        });
+        if let Some(row) = row {
             if row.revision != rev {
                 return Err(IpcError::Other("revision mismatch".into()));
             }
         }
+        let bytes = match row {
+            Some(row) if row.mime == "image/png" => DEMO_PNG.to_vec(),
+            Some(row) if row.mime.starts_with("video/") => self.thumb_bytes.clone(),
+            _ => self.thumb_bytes.clone(),
+        };
         Ok(Response {
             id: req.id,
             ok: true,
@@ -152,7 +201,7 @@ impl ConnectorHandler for SmokeHandler {
             capabilities: None,
             channels: None,
             page: None,
-            data_hex: Some(hex::encode(&self.thumb_bytes)),
+            data_hex: Some(hex::encode(bytes)),
         })
     }
 
@@ -162,10 +211,15 @@ impl ConnectorHandler for SmokeHandler {
             .as_deref()
             .ok_or_else(|| IpcError::Other("revision required".into()))?;
         validate_revision(rev)?;
-        if let Some(row) = self.page_items.iter().find(|m| {
-            Some(m.id.as_str()) == req.message_id.as_deref()
-                && Some(m.channel.as_str()) == req.channel.as_deref()
-        }) {
+        let row = self
+            .page_items
+            .iter()
+            .find(|m| {
+                Some(m.id.as_str()) == req.message_id.as_deref()
+                    && Some(m.channel.as_str()) == req.channel.as_deref()
+            })
+            .cloned();
+        if let Some(ref row) = row {
             if row.revision != rev {
                 return Err(IpcError::Other("revision mismatch".into()));
             }
@@ -175,10 +229,37 @@ impl ConnectorHandler for SmokeHandler {
         if length == 0 {
             return Err(IpcError::Other("length required".into()));
         }
-        let end = offset.saturating_add(length).min(self.range_bytes.len());
+
+        // Large mock video: synthesize the window (zeros) so open never waits on a full file.
+        if let Some(ref row) = row {
+            if row.mime.starts_with("video/") {
+                let size = row.size as usize;
+                if offset >= size {
+                    return Err(IpcError::Other("E_TRANSFER_INCOMPLETE".into()));
+                }
+                let n = length.min(size - offset);
+                let slice = vec![0u8; n];
+                return Ok(Response {
+                    id: req.id,
+                    ok: true,
+                    error: None,
+                    identity: None,
+                    capabilities: None,
+                    channels: None,
+                    page: None,
+                    data_hex: Some(hex::encode(slice)),
+                });
+            }
+        }
+
+        let body = match row.as_ref() {
+            Some(row) => self.body_for(row),
+            None => self.range_bytes.clone(),
+        };
+        let end = offset.saturating_add(length).min(body.len());
         let start = offset.min(end);
-        let slice = &self.range_bytes[start..end];
-        if slice.len() != length.min(self.range_bytes.len().saturating_sub(offset)) {
+        let slice = &body[start..end];
+        if slice.len() != length.min(body.len().saturating_sub(offset)) {
             return Err(IpcError::Other("E_TRANSFER_INCOMPLETE".into()));
         }
         Ok(Response {
