@@ -32,26 +32,24 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn map_read_err(e: std::io::Error) -> IpcError {
+    match e.kind() {
+        // Peer closed: Unix usually UnexpectedEof; Windows named pipes BrokenPipe.
+        std::io::ErrorKind::UnexpectedEof
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::ConnectionReset => IpcError::Incomplete,
+        _ => IpcError::Io(e),
+    }
+}
+
 /// Read one framed payload from `r`.
 pub fn read_frame<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     let mut header = [0u8; FRAME_LEN_SIZE];
-    r.read_exact(&mut header).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            IpcError::Incomplete
-        } else {
-            IpcError::Io(e)
-        }
-    })?;
+    r.read_exact(&mut header).map_err(map_read_err)?;
     let len = decode_frame_len(&header)?;
     let mut buf = vec![0u8; len];
     if len > 0 {
-        r.read_exact(&mut buf).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                IpcError::Incomplete
-            } else {
-                IpcError::Io(e)
-            }
-        })?;
+        r.read_exact(&mut buf).map_err(map_read_err)?;
     }
     Ok(buf)
 }

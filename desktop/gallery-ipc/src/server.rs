@@ -261,7 +261,16 @@ fn serve_requests<H: ConnectorHandler>(
         let env = match recv_envelope(stream) {
             Ok(e) => e,
             Err(IpcError::Incomplete) => return Ok(()),
-            Err(IpcError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(IpcError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(())
+            }
             Err(e) => return Err(e),
         };
         match env {
