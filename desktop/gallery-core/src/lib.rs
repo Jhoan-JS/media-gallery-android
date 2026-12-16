@@ -10,10 +10,12 @@
 //! - Master key wrapped with **PIN** (PBKDF2) and optional **passphrase** (Argon2id)
 //! - Streaming decrypt-in-RAM API — **no plaintext temp files**
 
+pub mod buffered_source;
 pub mod catalog;
 pub mod crypto;
 pub mod download;
 pub mod error;
+pub mod image_decode;
 pub mod media;
 pub mod media_cache;
 pub mod source;
@@ -21,12 +23,14 @@ pub mod theme;
 pub mod vault;
 pub mod viewport;
 
+pub use buffered_source::BufferedMediaSource;
 pub use catalog::{Catalog, ChannelRow};
 pub use download::{
     format_bytes, percent, remaining_label, remaining_seconds, resume_bytes, DownloadQueue,
     DownloadRow, DownloadStatus, StepOutcome, Transfer, ERROR_CHANGED, ERROR_NO_SPACE,
 };
 pub use error::{Result, VaultError};
+pub use image_decode::{decode_rgba, RgbaImage};
 pub use media::MediaItem;
 pub use media_cache::{MediaCache, RemoteBytes};
 pub use source::SourceKind;

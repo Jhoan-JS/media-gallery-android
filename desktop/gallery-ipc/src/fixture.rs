@@ -1,5 +1,11 @@
 //! Deterministic mock media bytes for CI / `--mock` (no network).
 
+/// 1×1 RGB PNG for still-image decode smoke (not JPEG).
+pub const DEMO_PNG: &[u8] = include_bytes!("testdata_1x1.png");
+
+/// Synthetic “video” size for progressive streaming smoke (~40 × 128 KiB).
+pub const DEMO_VIDEO_SIZE: u64 = 40 * 131_072;
+
 /// 64×48 JPEG used as mock thumb + full file body.
 pub const DEMO_JPEG: &[u8] = &[
     0xff, 0xd8, 0xff, 0xfe, 0x00, 0x10, 0x4c, 0x61, 0x76, 0x63, 0x36, 0x30, 0x2e, 0x33, 0x31, 0x2e,
