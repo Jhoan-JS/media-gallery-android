@@ -35,6 +35,22 @@ Compress-Archive -Path "$stage\*" -DestinationPath "packaging\GalleryLite-win-x6
 
 Unzip on a test PC and run `gallery.exe`. First launch: create a PIN to initialize the encrypted vault under `%LOCALAPPDATA%\GalleryLite\vault` (or set `GALLERY_VAULT`). The connector stub is included so the process boundary is already part of the artifact; it does nothing useful until a later phase embeds tatotalk-cli.
 
-## Network isolation note
+## Network isolation
 
-Gallery is designed never to dial out. OS firewall / WFP rules that block `gallery.exe` while allowing `connector-tato.exe` will be documented when connectors gain real networking. CI also runs `scripts/check-gallery-no-network.sh` so gallery crates cannot quietly depend on HTTP/MTProto libraries.
+Gallery is designed never to dial out. For a daily-driver Windows install, block outbound traffic for `gallery.exe` (admin PowerShell):
+
+```powershell
+.\scripts\isolate-gallery-windows.ps1 -GalleryExe "$pwd\packaging\stage\GalleryLite-win-x64\gallery.exe"
+```
+
+Leave `connector-tato.exe` unrestricted. Full Linux/Windows notes:
+[network-isolation.md](network-isolation.md). CI also runs
+`scripts/check-gallery-no-network.sh` so gallery crates cannot quietly depend on
+HTTP/MTProto libraries.
+
+## IPC secret (auto)
+
+First run of gallery or `connector-tato` creates
+`%LOCALAPPDATA%\GalleryLite\ipc.secret` (owner file). Both processes load it —
+no manual `$env:GALLERY_IPC_SECRET` for normal use. Override with that env var
+or `GALLERY_IPC_SECRET_FILE` for CI.

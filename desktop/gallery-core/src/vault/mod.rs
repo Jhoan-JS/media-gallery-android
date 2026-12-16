@@ -51,7 +51,15 @@ impl VaultSession {
         let master = MasterKey::random();
         let pin_wrap = wrap_master_key_pbkdf2(&master, pin, KdfKind::Pbkdf2Pin)?;
         let passphrase_wrap = match passphrase {
-            Some(secret) if !secret.is_empty() => Some(wrap_master_key_argon2id(&master, secret)?),
+            Some(secret) if !secret.is_empty() => {
+                if secret.len() < crate::session_lock::STRICT_PASSPHRASE_MIN_LEN {
+                    return Err(VaultError::Metadata(format!(
+                        "strict passphrase must be at least {} characters",
+                        crate::session_lock::STRICT_PASSPHRASE_MIN_LEN
+                    )));
+                }
+                Some(wrap_master_key_argon2id(&master, secret)?)
+            }
             _ => None,
         };
         let meta = VaultMeta {
@@ -77,6 +85,57 @@ impl VaultSession {
     /// Unlock with the Argon2id passphrase wrap (when configured at create time).
     pub fn unlock_with_passphrase(root: impl AsRef<Path>, passphrase: &[u8]) -> Result<Self> {
         Self::unlock(root, UnlockMethod::Passphrase(passphrase))
+    }
+
+    /// True when `meta.json` has a strict-mode passphrase wrap.
+    pub fn strict_enabled(root: impl AsRef<Path>) -> bool {
+        VaultMeta::load(root.as_ref())
+            .map(|m| m.passphrase.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Whether this unlocked session's on-disk meta has a passphrase wrap.
+    pub fn is_strict(&self) -> bool {
+        Self::strict_enabled(&self.root)
+    }
+
+    /// Enable strict mode: wrap the in-RAM master key with an Argon2id passphrase.
+    ///
+    /// There is **no recovery** if the passphrase is forgotten — the PIN wrap
+    /// remains for returning to standard mode only after the user confirms the
+    /// passphrase via [`Self::disable_strict`]. The unlock UI must not offer PIN
+    /// while strict mode is on (no bypass).
+    pub fn enable_strict(&self, passphrase: &[u8]) -> Result<()> {
+        if passphrase.len() < crate::session_lock::STRICT_PASSPHRASE_MIN_LEN {
+            return Err(VaultError::Metadata(format!(
+                "strict passphrase must be at least {} characters",
+                crate::session_lock::STRICT_PASSPHRASE_MIN_LEN
+            )));
+        }
+        let mut meta = VaultMeta::load(&self.root)?;
+        if meta.passphrase.is_some() {
+            return Err(VaultError::Metadata(
+                "strict mode is already enabled".into(),
+            ));
+        }
+        meta.passphrase = Some(wrap_master_key_argon2id(&self.master, passphrase)?);
+        meta.save(&self.root)
+    }
+
+    /// Disable strict mode after verifying the passphrase. Restores PIN-only unlock.
+    ///
+    /// No alternate recovery path — wrong passphrase fails closed.
+    pub fn disable_strict(&self, passphrase: &[u8]) -> Result<()> {
+        let mut meta = VaultMeta::load(&self.root)?;
+        let wrapped = meta.passphrase.as_ref().ok_or_else(|| {
+            VaultError::Metadata("strict mode is not enabled".into())
+        })?;
+        let opened = unwrap_master_key(wrapped, passphrase)?;
+        if opened.as_bytes() != self.master.as_bytes() {
+            return Err(VaultError::WrongCredentials);
+        }
+        meta.passphrase = None;
+        meta.save(&self.root)
     }
 
     fn unlock(root: impl AsRef<Path>, method: UnlockMethod<'_>) -> Result<Self> {

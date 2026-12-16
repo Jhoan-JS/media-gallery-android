@@ -9,7 +9,7 @@ use gallery_core::{
     media_cache::RemoteBytes, Catalog, MediaCache, MediaItem, Result as CoreResult, VaultError,
     VaultSession, CHUNK_BYTES,
 };
-use gallery_ipc::{GalleryClient, InstallSecret, IpcError};
+use gallery_ipc::{resolve_install_secret, GalleryClient, IpcError};
 
 /// Live IPC session used as the MediaCache remote.
 pub struct IpcRemote {
@@ -21,10 +21,9 @@ pub struct IpcRemote {
 }
 
 impl IpcRemote {
+    /// Connect using auto-managed IPC secret (or `GALLERY_IPC_SECRET` override).
     pub fn connect_from_env() -> Result<Self, String> {
-        let secret_hex = env::var("GALLERY_IPC_SECRET")
-            .map_err(|_| "GALLERY_IPC_SECRET (64 hex chars) is required".to_string())?;
-        let secret = InstallSecret::from_hex(&secret_hex).map_err(|e| e.to_string())?;
+        let secret = resolve_install_secret().map_err(|e| e.to_string())?;
         let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
         let mut client =
             GalleryClient::connect(endpoint.as_deref(), &secret).map_err(|e| e.to_string())?;
