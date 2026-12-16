@@ -63,7 +63,7 @@ dependency (not a PATH spawn). The gallery binary talks **only** over gallery-ip
 | IPC op | CLI mapping (as far as CLI supports) |
 | --- | --- |
 | `identity` | `status` / `users.getUsers` → opaque `tato:user_<id>` |
-| `capabilities` | protocol 2, `max_range` 1 MiB, `rpc_block` 128 KiB |
+| `capabilities` | protocol 2, `max_range` 128 KiB (one `rpc_block`; hex IPC stays ≤ ~1 MiB frames), `rpc_block` 128 KiB |
 | `channels` | `dialogs` → `{ptype}_{id}`, title, optional `peer_key` |
 | `page` | `history` media rows; cursor = older `real_id` |
 | `thumb` / `range` | `upload.getFile` byte window streamed over IPC (hex); **no** plaintext path handed to gallery |

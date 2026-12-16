@@ -2,8 +2,8 @@
 
 use crate::media_loc::{extract_media_location, fetch_range};
 use gallery_ipc::{
-    validate_account, validate_channel_id, Capabilities, ChannelInfo, ConnectorHandler, Identity,
-    IpcError, MediaRow, PageResult, Request, Response, Result,
+    max_ipc_binary_bytes, validate_account, validate_channel_id, Capabilities, ChannelInfo,
+    ConnectorHandler, Identity, IpcError, MediaRow, PageResult, Request, Response, Result,
 };
 use tatotalk_cli::commands::{build_get_dialogs_req, resolve_or_name, write_input_peer};
 use tatotalk_cli::schema;
@@ -251,8 +251,22 @@ fn fetch_bytes(
             loc.revision
         )));
     }
-    let bytes = fetch_range(&mut handler.conn, &loc.location, offset, length)
+    let mut bytes = fetch_range(&mut handler.conn, &loc.location, offset, length)
         .map_err(|e| IpcError::Other(e))?;
+    // If MTProto returned more than asked (or a buggy length), never put a
+    // multi-MiB hex blob into one IPC frame — trim to the requested window and
+    // refuse anything that still exceeds the preferred hex budget.
+    let want = length as usize;
+    if bytes.len() > want {
+        bytes.truncate(want);
+    }
+    if bytes.len() > max_ipc_binary_bytes() {
+        return Err(IpcError::Other(format!(
+            "range payload {} bytes exceeds IPC hex frame budget {}",
+            bytes.len(),
+            max_ipc_binary_bytes()
+        )));
+    }
     Ok(Response {
         id: req.id,
         ok: true,

@@ -21,7 +21,9 @@ mod validate;
 
 pub use auth::{fresh_challenge, InstallSecret};
 pub use client::GalleryClient;
-pub use error::{IpcError, Result, MAX_FRAME_BYTES};
+pub use error::{
+    max_ipc_binary_bytes, IpcError, Result, MAX_FRAME_BYTES, PREFERRED_MAX_FRAME_BYTES,
+};
 pub use fixture::DEMO_JPEG;
 pub use frame::{decode_frame_len, encode_frame_len, read_frame, write_frame, FRAME_LEN_SIZE};
 pub use proto::{

@@ -53,11 +53,14 @@ impl IpcRemote {
             .ok_or_else(|| VaultError::Catalog(format!("no remote channel for {catalog_id}")))
     }
 
-    /// Pull channels + first page into the SQLCipher catalog; prefetch thumbs into MediaCache.
+    /// Pull channels + first page into the SQLCipher catalog.
+    ///
+    /// Thumbs are **not** prefetched here — the Library grid loads them on
+    /// demand so Connect/sync does not block the UI thread on every item.
     pub fn sync_catalog(
         &mut self,
         vault: &VaultSession,
-        cache: &mut MediaCache,
+        _cache: &mut MediaCache,
         limit_channels: usize,
     ) -> Result<(usize, usize), String> {
         let channels = self
@@ -99,8 +102,6 @@ impl IpcRemote {
                 };
                 catalog.upsert_media(&item).map_err(|e| e.to_string())?;
                 media_count += 1;
-                // Best-effort thumb prefetch (encrypted into vault).
-                let _ = cache.thumbnail(vault, self, &item);
             }
         }
         let _ = catalog.set_setting("tato_account", &self.account);
@@ -120,7 +121,9 @@ impl IpcRemote {
 
 impl RemoteBytes for IpcRemote {
     fn max_range(&self) -> u32 {
-        self.max_range
+        // Never request more than one 128 KiB block over hex IPC, even if a
+        // peer advertises a larger max_range (hex of 1 MiB blows the frame cap).
+        self.max_range.min(CHUNK_BYTES)
     }
 
     fn thumbnail(&mut self, item: &MediaItem) -> CoreResult<Vec<u8>> {
@@ -147,6 +150,8 @@ impl RemoteBytes for IpcRemote {
         ))
     }
 
+    /// One IPC frame per 128 KiB chunk (default walk). Do not batch into a
+    /// multi-MiB hex payload — that crashes the connector on FrameTooLarge.
     fn range_blocks(
         &mut self,
         item: &MediaItem,
@@ -156,41 +161,13 @@ impl RemoteBytes for IpcRemote {
         if count < 1 || count > 8 {
             return Err(VaultError::InvalidChunk("invalid range"));
         }
-        let offset = u64::from(first) * u64::from(CHUNK_BYTES);
-        let mut length = 0u32;
+        let mut out = Vec::with_capacity(count as usize);
         for i in 0..count {
-            match item.chunk_len(first + i) {
-                Some(n) => length = length.saturating_add(n),
-                None => break,
-            }
-        }
-        if length == 0 || length > self.max_range {
-            return Err(VaultError::InvalidChunk("invalid range length"));
-        }
-        let channel = self.remote_channel(item.channel)?.to_string();
-        let bytes = map_ipc(self.client.range(
-            &self.account,
-            &channel,
-            &item.id.to_string(),
-            &item.revision,
-            offset,
-            length,
-        ))?;
-        let mut out = Vec::new();
-        let mut cursor = 0usize;
-        for i in 0..count {
-            let Some(n) = item.chunk_len(first + i) else {
+            let idx = first + i;
+            if item.chunk_len(idx).is_none() {
                 break;
-            };
-            let n = n as usize;
-            if cursor + n > bytes.len() {
-                return Err(VaultError::InvalidChunk("incomplete range"));
             }
-            out.push((first + i, bytes[cursor..cursor + n].to_vec()));
-            cursor += n;
-        }
-        if cursor != bytes.len() {
-            return Err(VaultError::InvalidChunk("range length mismatch"));
+            out.push((idx, self.chunk(item, idx)?));
         }
         Ok(out)
     }
