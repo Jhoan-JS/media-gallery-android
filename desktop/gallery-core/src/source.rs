@@ -43,7 +43,7 @@ impl SourceKind {
         }
         match self {
             SourceKind::Local => "Import files into the encrypted vault on this PC",
-            SourceKind::Tato => "Set up via connector-tato (IPC) — not connected yet",
+            SourceKind::Tato => "Connect via connector-tato --mock / --serve (IPC only)",
             SourceKind::Telegram => "Set up via a separate connector — not connected yet",
         }
     }

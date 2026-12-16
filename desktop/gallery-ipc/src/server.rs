@@ -5,6 +5,7 @@ use crate::auth::{
 };
 use crate::codec::{recv_envelope, send_envelope};
 use crate::error::{IpcError, Result};
+use crate::fixture::DEMO_JPEG;
 use crate::proto::{
     Capabilities, ChannelInfo, ConnectorOp, Envelope, ErrorBody, HelloAck, Identity, MediaRow,
     PeerRole, Ready, Request, Response, PROTOCOL_VERSION,
@@ -45,6 +46,8 @@ pub struct SmokeHandler {
 
 impl SmokeHandler {
     pub fn demo() -> Self {
+        let jpeg = DEMO_JPEG.to_vec();
+        let size = jpeg.len() as u64;
         Self {
             account: "smoke-account-tato-001".into(),
             channels: vec![
@@ -65,17 +68,17 @@ impl SmokeHandler {
                 channel: "ch-demo-1".into(),
                 name: "demo.jpg".into(),
                 mime: "image/jpeg".into(),
-                size: 131_072,
+                size,
                 date: 1_700_000_000,
-                width: 640,
-                height: 480,
+                width: 64,
+                height: 48,
                 duration: 0,
                 revision: "rev-demo-1001".into(),
                 content_key: Some("ck-demo-1001".into()),
             }],
-            // Deterministic fixture bytes (not real media).
-            thumb_bytes: b"SMOKE-THUMB".to_vec(),
-            range_bytes: vec![0xABu8; 4096],
+            // Real JPEG fixture — thumb + full body (aligned chunk semantics).
+            thumb_bytes: jpeg.clone(),
+            range_bytes: jpeg,
         }
     }
 }
@@ -128,6 +131,19 @@ impl ConnectorHandler for SmokeHandler {
     }
 
     fn thumb(&mut self, req: &Request) -> Result<Response> {
+        let rev = req
+            .revision
+            .as_deref()
+            .ok_or_else(|| IpcError::Other("revision required".into()))?;
+        validate_revision(rev)?;
+        if let Some(row) = self.page_items.iter().find(|m| {
+            Some(m.id.as_str()) == req.message_id.as_deref()
+                && Some(m.channel.as_str()) == req.channel.as_deref()
+        }) {
+            if row.revision != rev {
+                return Err(IpcError::Other("revision mismatch".into()));
+            }
+        }
         Ok(Response {
             id: req.id,
             ok: true,
@@ -141,11 +157,30 @@ impl ConnectorHandler for SmokeHandler {
     }
 
     fn range(&mut self, req: &Request) -> Result<Response> {
+        let rev = req
+            .revision
+            .as_deref()
+            .ok_or_else(|| IpcError::Other("revision required".into()))?;
+        validate_revision(rev)?;
+        if let Some(row) = self.page_items.iter().find(|m| {
+            Some(m.id.as_str()) == req.message_id.as_deref()
+                && Some(m.channel.as_str()) == req.channel.as_deref()
+        }) {
+            if row.revision != rev {
+                return Err(IpcError::Other("revision mismatch".into()));
+            }
+        }
         let offset = req.offset.unwrap_or(0) as usize;
         let length = req.length.unwrap_or(0) as usize;
+        if length == 0 {
+            return Err(IpcError::Other("length required".into()));
+        }
         let end = offset.saturating_add(length).min(self.range_bytes.len());
         let start = offset.min(end);
         let slice = &self.range_bytes[start..end];
+        if slice.len() != length.min(self.range_bytes.len().saturating_sub(offset)) {
+            return Err(IpcError::Other("E_TRANSFER_INCOMPLETE".into()));
+        }
         Ok(Response {
             id: req.id,
             ok: true,

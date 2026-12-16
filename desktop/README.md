@@ -8,9 +8,20 @@ binaries.
 | Crate | Binary | Role |
 | --- | --- | --- |
 | `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-256-GCM vault, PIN/passphrase key wrap |
-| `gallery-ui` | `gallery` | egui/eframe shell + PIN unlock, rail nav, source picker, empty states, local viewport stubs |
+| `gallery-ui` | `gallery` | egui/eframe shell + PIN unlock, MediaCache thumbs/viewer, rail nav, Sources → Connect Tato |
 | `gallery-ipc` | (lib) + `smoke_client` example | Length-prefixed IPC over UDS (Linux) / named pipes (Windows); mutual auth; capability negotiation |
 | `connector-tato` | `connector-tato` | Separate networked process; **embeds** tatotalk-cli; AuthKey + MTProto stay here |
+
+## Thumbs / chunks / playback
+
+Lite `MediaCache` lives in `gallery-core`:
+
+- Thumb fetch over IPC → AES-GCM vault (`thumb/{channel}/{id}/{revision}`)
+- Aligned **128 KiB** chunks / protocol-2 ranges (`media/{cacheKey}/{index}`)
+- Decrypt **in RAM** into the local player path — **no plaintext temp files**
+- Revisions isolate cache keys the same way Android `Item.cacheKey()` / `Source` do
+
+Gallery stays offline; only `connector-tato` dials out.
 
 ## Vault / crypto
 
@@ -136,13 +147,43 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
    cargo run -p gallery-ipc --example smoke_client
    ```
 
-5. Separately, run the offline gallery UI (`cargo run -p gallery-ui`). It must
-   **not** open `TATOTALK_HOME` or `authkey.bin`; wiring Sources → IPC client lands
-   in a later thumbs/chunks phase. Until then, `smoke_client` is the gallery-side
-   IPC stand-in.
+5. Run the gallery UI with the **same** `GALLERY_IPC_SECRET` / `GALLERY_IPC_ENDPOINT`
+   (gallery never opens `TATOTALK_HOME` or `authkey.bin`):
+
+   ```powershell
+   cargo run -p gallery-ui
+   ```
+
+   Unlock vault → **Sources** → **Connect Tato (IPC)** → Library grid shows thumbs →
+   open an item for decrypt-in-RAM playback. Or use `--mock` instead of `--serve`
+   when no AuthKey is available (see below).
 
 If `--serve` fails with missing AuthKey or `SESSION_REVOKED`, try another key
 candidate (`extract-authkey.py --save --index N`) or set `TATOTALK_HOME`.
+
+## Windows thumbs smoke (AuthKey **or** mock)
+
+Two terminals; same secret/endpoint.
+
+```powershell
+cd desktop
+$env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
+$env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-thumbs"
+$env:GALLERY_VAULT = "D:\tmp\gallery-vault-thumbs"   # optional portable vault
+
+# Terminal 1 — pick ONE:
+cargo run -p connector-tato -- --mock          # no AuthKey / CI
+# cargo run -p connector-tato -- --serve       # real AuthKey (after --authkey-check)
+
+# Terminal 2
+cargo run -p gallery-ui
+```
+
+1. Create/unlock vault with a PIN.
+2. **Sources** → **Connect Tato (IPC)** (uses env secret; gallery stays offline).
+3. Library shows the demo JPEG (mock) or live channel media (AuthKey).
+4. Click a tile → full-window viewer from MediaCache (vault ciphertext + RAM decrypt).
+5. Confirm `chunks\` under the vault contains only `*.gcm` (no plaintext media files).
 
 ## UI smoke (Windows)
 

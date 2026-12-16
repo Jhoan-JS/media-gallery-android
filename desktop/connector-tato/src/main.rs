@@ -96,16 +96,16 @@ fn run_mock() -> ExitCode {
     println!("connector-tato mock IPC server listening");
     println!("  endpoint: {}", server.endpoint());
     println!("  serving fixture identity/capabilities/channels/page/thumb/range (no network)");
+    println!("  accepting sessions until killed (gallery may reconnect for thumbs/chunks)");
 
     let mut handler = SmokeHandler::demo();
-    match server.serve_one(&mut handler) {
-        Ok(()) => {
-            println!("session closed");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("session error: {e}");
-            ExitCode::FAILURE
+    loop {
+        match server.serve_one(&mut handler) {
+            Ok(()) => println!("session closed; waiting for next gallery client"),
+            Err(e) => {
+                eprintln!("session error: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     }
 }

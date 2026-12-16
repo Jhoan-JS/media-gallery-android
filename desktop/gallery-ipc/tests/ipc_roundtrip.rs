@@ -82,8 +82,9 @@ fn auth_and_channels_roundtrip() {
             "rev-demo-1001",
         )
         .unwrap();
-    assert_eq!(thumb, b"SMOKE-THUMB");
+    assert_eq!(thumb, gallery_ipc::DEMO_JPEG);
 
+    let length = page.items[0].size as u32;
     let range = client
         .range(
             &id.account,
@@ -91,10 +92,10 @@ fn auth_and_channels_roundtrip() {
             "1001",
             "rev-demo-1001",
             0,
-            4096,
+            length,
         )
         .unwrap();
-    assert_eq!(range.len(), 4096);
+    assert_eq!(range, gallery_ipc::DEMO_JPEG);
 
     // Closing the client ends the server read loop.
     drop(client);
