@@ -6,8 +6,8 @@ use crate::auth::{
 use crate::codec::{recv_envelope, send_envelope};
 use crate::error::{IpcError, Result};
 use crate::proto::{
-    Capabilities, ChannelInfo, ConnectorOp, Envelope, ErrorBody, HelloAck, Identity, PeerRole,
-    Ready, Request, Response, PROTOCOL_VERSION,
+    Capabilities, ChannelInfo, ConnectorOp, Envelope, ErrorBody, HelloAck, Identity, MediaRow,
+    PeerRole, Ready, Request, Response, PROTOCOL_VERSION,
 };
 use crate::transport::{resolve_endpoint, IpcListener, IpcStream};
 use crate::validate::{validate_account, validate_channel_id, validate_range, validate_revision};
@@ -38,6 +38,9 @@ pub struct SmokeHandler {
     pub account: String,
     pub channels: Vec<ChannelInfo>,
     pub caps: Capabilities,
+    pub page_items: Vec<MediaRow>,
+    pub thumb_bytes: Vec<u8>,
+    pub range_bytes: Vec<u8>,
 }
 
 impl SmokeHandler {
@@ -57,6 +60,22 @@ impl SmokeHandler {
                 },
             ],
             caps: Capabilities::default(),
+            page_items: vec![MediaRow {
+                id: "1001".into(),
+                channel: "ch-demo-1".into(),
+                name: "demo.jpg".into(),
+                mime: "image/jpeg".into(),
+                size: 131_072,
+                date: 1_700_000_000,
+                width: 640,
+                height: 480,
+                duration: 0,
+                revision: "rev-demo-1001".into(),
+                content_key: Some("ck-demo-1001".into()),
+            }],
+            // Deterministic fixture bytes (not real media).
+            thumb_bytes: b"SMOKE-THUMB".to_vec(),
+            range_bytes: vec![0xABu8; 4096],
         }
     }
 }
@@ -78,6 +97,65 @@ impl ConnectorHandler for SmokeHandler {
             return Err(IpcError::Other("account mismatch".into()));
         }
         Ok(self.channels.clone())
+    }
+
+    fn page(&mut self, req: &Request) -> Result<Response> {
+        let channel = req
+            .channel
+            .as_deref()
+            .ok_or_else(|| IpcError::Other("channel required".into()))?;
+        validate_channel_id(channel)?;
+        let items: Vec<MediaRow> = self
+            .page_items
+            .iter()
+            .filter(|m| m.channel == channel)
+            .cloned()
+            .collect();
+        Ok(Response {
+            id: req.id,
+            ok: true,
+            error: None,
+            identity: None,
+            capabilities: None,
+            channels: None,
+            page: Some(crate::proto::PageResult {
+                items,
+                next: None,
+                newest: Some("1001".into()),
+            }),
+            data_hex: None,
+        })
+    }
+
+    fn thumb(&mut self, req: &Request) -> Result<Response> {
+        Ok(Response {
+            id: req.id,
+            ok: true,
+            error: None,
+            identity: None,
+            capabilities: None,
+            channels: None,
+            page: None,
+            data_hex: Some(hex::encode(&self.thumb_bytes)),
+        })
+    }
+
+    fn range(&mut self, req: &Request) -> Result<Response> {
+        let offset = req.offset.unwrap_or(0) as usize;
+        let length = req.length.unwrap_or(0) as usize;
+        let end = offset.saturating_add(length).min(self.range_bytes.len());
+        let start = offset.min(end);
+        let slice = &self.range_bytes[start..end];
+        Ok(Response {
+            id: req.id,
+            ok: true,
+            error: None,
+            identity: None,
+            capabilities: None,
+            channels: None,
+            page: None,
+            data_hex: Some(hex::encode(slice)),
+        })
     }
 }
 
@@ -183,7 +261,16 @@ fn serve_requests<H: ConnectorHandler>(
         let env = match recv_envelope(stream) {
             Ok(e) => e,
             Err(IpcError::Incomplete) => return Ok(()),
-            Err(IpcError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(IpcError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(())
+            }
             Err(e) => return Err(e),
         };
         match env {

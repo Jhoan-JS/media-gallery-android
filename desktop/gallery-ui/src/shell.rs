@@ -498,7 +498,7 @@ impl GalleryApp {
         ui.add_space(16.0);
         if accent_button(ui, "Set up Tato connector", Vec2::new(220.0, TOUCH - 8.0)).clicked() {
             self.toast =
-                "connector-tato IPC arrives in the next phase. AuthKey stays in the connector process."
+                "Run connector-tato --serve (AuthKey) or --mock; gallery talks over IPC only."
                     .into();
         }
 
