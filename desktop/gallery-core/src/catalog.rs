@@ -1,15 +1,25 @@
 //! SQLCipher catalog (subset of Android Lite `Library` schema).
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 
 use crate::crypto::MasterKey;
 use crate::error::{Result, VaultError};
+use crate::viewport::{desktop_key, Viewport};
 
 /// Open SQLCipher database holding channels / media / downloads / viewport state.
 pub struct Catalog {
     conn: Connection,
+}
+
+/// Channel row used by the Sources / Library headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRow {
+    pub id: i64,
+    pub title: String,
+    pub remote_key: String,
 }
 
 impl Catalog {
@@ -163,6 +173,154 @@ impl Catalog {
             .query_row("SELECT count(*) FROM channels", [], |r| r.get(0))
             .map_err(VaultError::catalog)
     }
+
+    pub fn list_channels(&self) -> Result<Vec<ChannelRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, title, remote_key FROM channels ORDER BY title COLLATE NOCASE, id")
+            .map_err(VaultError::catalog)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ChannelRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    remote_key: row.get(2)?,
+                })
+            })
+            .map_err(VaultError::catalog)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(VaultError::catalog)?);
+        }
+        Ok(out)
+    }
+
+    pub fn media_count(&self) -> Result<i64> {
+        self.conn
+            .query_row("SELECT count(*) FROM media", [], |r| r.get(0))
+            .map_err(VaultError::catalog)
+    }
+
+    pub fn download_count(&self) -> Result<i64> {
+        self.conn
+            .query_row("SELECT count(*) FROM downloads", [], |r| r.get(0))
+            .map_err(VaultError::catalog)
+    }
+
+    pub fn favorite_count(&self) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM media_state WHERE favorite=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(VaultError::catalog)
+    }
+
+    /// Stub media row for local import until the thumbs/chunks catalog API lands.
+    pub fn insert_media_stub(
+        &self,
+        channel: i64,
+        content_key: &str,
+        name: &str,
+        size: i64,
+    ) -> Result<()> {
+        let now = now_ms() / 1000;
+        // Stable negative-ish id from content key hash is overkill; use max+1.
+        let next_id: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM media WHERE channel=?1",
+                params![channel],
+                |r| r.get(0),
+            )
+            .map_err(VaultError::catalog)?;
+        self.conn
+            .execute(
+                "INSERT INTO media(id, channel, name, mime, size, date, content_key, offline)
+                 VALUES (?1, ?2, ?3, 'application/octet-stream', ?4, ?5, ?6, 1)
+                 ON CONFLICT(channel, id) DO UPDATE SET
+                   name=excluded.name,
+                   size=excluded.size,
+                   content_key=excluded.content_key,
+                   offline=1",
+                params![next_id, channel, name, size, now, content_key],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    /// Persist a grid/list viewport for this PC only (`desktop:` prefixed key).
+    pub fn save_viewport(
+        &self,
+        query_key: &str,
+        channel: i64,
+        id: i64,
+        position: i64,
+        top: i64,
+    ) -> Result<()> {
+        if query_key.is_empty() || position < 0 {
+            return Ok(());
+        }
+        let scoped = desktop_key(query_key);
+        let updated = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO viewports(query_key, channel, id, position, top, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(query_key) DO UPDATE SET
+                   channel=excluded.channel,
+                   id=excluded.id,
+                   position=excluded.position,
+                   top=excluded.top,
+                   updated=excluded.updated",
+                params![scoped, channel, id, position, top, updated],
+            )
+            .map_err(VaultError::catalog)?;
+        // Keep the 64 most recent desktop viewports (Android Library.saveViewport parity).
+        self.conn
+            .execute(
+                "DELETE FROM viewports WHERE query_key LIKE 'desktop:%'
+                 AND query_key NOT IN (
+                   SELECT query_key FROM viewports
+                   WHERE query_key LIKE 'desktop:%'
+                   ORDER BY updated DESC LIMIT 64
+                 )",
+                [],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn viewport(&self, query_key: &str) -> Result<Option<Viewport>> {
+        let scoped = desktop_key(query_key);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT query_key, channel, id, position, top, updated
+                 FROM viewports WHERE query_key=?1",
+            )
+            .map_err(VaultError::catalog)?;
+        let mut rows = stmt.query(params![scoped]).map_err(VaultError::catalog)?;
+        match rows.next().map_err(VaultError::catalog)? {
+            Some(row) => Ok(Some(Viewport {
+                query_key: row.get(0).map_err(VaultError::catalog)?,
+                channel: row.get(1).map_err(VaultError::catalog)?,
+                id: row.get(2).map_err(VaultError::catalog)?,
+                position: row.get(3).map_err(VaultError::catalog)?,
+                top: row.get(4).map_err(VaultError::catalog)?,
+                updated: row.get(5).map_err(VaultError::catalog)?,
+            })),
+            None => Ok(None),
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn apply_key(conn: &Connection, master: &MasterKey) -> Result<()> {

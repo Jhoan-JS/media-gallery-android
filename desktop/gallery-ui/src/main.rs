@@ -4,6 +4,7 @@
 //! stay out of this binary; connectors are separate processes.
 
 mod shell;
+mod viewport_state;
 
 use eframe::egui;
 

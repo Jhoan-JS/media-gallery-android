@@ -8,7 +8,7 @@ binaries.
 | Crate | Binary | Role |
 | --- | --- | --- |
 | `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-256-GCM vault, PIN/passphrase key wrap |
-| `gallery-ui` | `gallery` | egui/eframe shell + PIN unlock (Library / Saved / Downloads / Sources) |
+| `gallery-ui` | `gallery` | egui/eframe shell + PIN unlock, rail nav, source picker, empty states, local viewport stubs |
 | `gallery-ipc` | (lib) | Framed IPC message stubs (UDS / named pipes later) |
 | `connector-tato` | `connector-tato` | Stub process; tatotalk-cli embed comes later |
 
@@ -51,10 +51,13 @@ cargo run -p gallery-ui
 cargo run -p connector-tato
 ```
 
-1. On first launch, enter a PIN and click **Create vault**.
-2. The shell should open with “Vault unlocked”.
-3. Quit, relaunch, enter the same PIN → **Unlock**; a wrong PIN shows “Incorrect PIN”.
-4. Optional: `$env:GALLERY_VAULT="D:\tmp\gallery-vault"` for a portable test folder.
+1. Optional portable vault: `$env:GALLERY_VAULT="D:\tmp\gallery-vault"`.
+2. On first launch, enter a PIN and click **Create vault**.
+3. Confirm the **rail** (wide window) shows Library / Saved / Downloads / Sources in that order with DESIGN colors (dark green surface `#141715`, accent `#BDC9A4`).
+4. Library empty state → **Import local files** → paste a file path → **Import into vault** (ciphertext only under `chunks\`).
+5. Open the source chip (**On this device ▾**) → source picker lists Tato / Telegram / On this device (PC-only; not phone sync).
+6. Visit **Saved**, **Downloads**, **Sources** empty states; Sources row actions stay local.
+7. Click **Lock**, relaunch, enter the same PIN → **Unlock**; a wrong PIN shows “Incorrect PIN”.
 
 Or after a release build, run `target\release\gallery.exe`. See
 [packaging/windows-portable.md](packaging/windows-portable.md) for the portable

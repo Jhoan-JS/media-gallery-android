@@ -1,4 +1,4 @@
-//! Shared gallery types, DESIGN.md theme tokens, and encrypted vault.
+//! Shared gallery types, DESIGN.md theme tokens, source stubs, viewports, and encrypted vault.
 //!
 //! This crate must never depend on network or MTProto libraries. Connectors
 //! live in separate binaries and talk over IPC only.
@@ -13,12 +13,16 @@
 pub mod catalog;
 pub mod crypto;
 pub mod error;
+pub mod source;
 pub mod theme;
 pub mod vault;
+pub mod viewport;
 
-pub use catalog::Catalog;
+pub use catalog::{Catalog, ChannelRow};
 pub use error::{Result, VaultError};
+pub use source::SourceKind;
 pub use vault::{vault_exists, VaultSession};
+pub use viewport::{desktop_key, query_key_for, Viewport, DESKTOP_PREFIX};
 
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +165,34 @@ mod tests {
         }
         let other = MasterKey::random();
         assert!(Catalog::open(&db, &other).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewport_persists_under_desktop_prefix_only() {
+        use crate::catalog::Catalog;
+        use crate::crypto::MasterKey;
+        use crate::viewport::desktop_key;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gallery-viewport-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.db");
+        let key = MasterKey::random();
+        let cat = Catalog::create(&db, &key).unwrap();
+        cat.save_viewport("local|library", 1, 42, 7, 12)
+            .expect("save");
+        let loaded = cat.viewport("local|library").unwrap().expect("row");
+        assert_eq!(loaded.query_key, desktop_key("local|library"));
+        assert_eq!(loaded.channel, 1);
+        assert_eq!(loaded.id, 42);
+        assert_eq!(loaded.position, 7);
+        assert_eq!(loaded.top, 12);
+        // Phone-style key without prefix must not collide with PC rows.
+        assert!(cat.viewport("phone-only").unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
