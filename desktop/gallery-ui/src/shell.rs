@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use eframe::egui::{
     self, Color32, ColorImage, Frame, Margin, RichText, Rounding, Sense, Stroke, TextEdit,
@@ -13,6 +15,13 @@ use gallery_core::{
 
 use crate::ipc_bridge::IpcRemote;
 use crate::viewport_state::LocalViewports;
+
+/// Result of a background Connect Tato / catalog sync job.
+struct ConnectOutcome {
+    session: VaultSession,
+    media_cache: MediaCache,
+    result: Result<(String, usize, usize), String>,
+}
 
 /// Approximate DESIGN.md rail breakpoint (600 dp wide, 340 dp high) in egui points.
 const RAIL_MIN_WIDTH: f32 = 600.0;
@@ -70,6 +79,8 @@ pub struct GalleryApp {
     viewer_item: Option<MediaItem>,
     viewer_texture: Option<TextureHandle>,
     viewer_note: String,
+    /// Background Connect Tato job (keeps the egui thread responsive).
+    connect_rx: Option<Receiver<ConnectOutcome>>,
 }
 
 impl GalleryApp {
@@ -107,12 +118,14 @@ impl GalleryApp {
             viewer_item: None,
             viewer_texture: None,
             viewer_note: String::new(),
+            connect_rx: None,
         }
     }
 }
 
 impl eframe::App for GalleryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_connect_job(ctx);
         match self.screen {
             Screen::Unlock => self.unlock_ui(ctx),
             Screen::Shell => {
@@ -1134,39 +1147,86 @@ impl GalleryApp {
     }
 
     fn connect_tato(&mut self) {
+        if self.connect_rx.is_some() {
+            self.toast = "Connect already in progress…".into();
+            return;
+        }
         let Some(session) = self.session.take() else {
             self.toast = "Unlock the vault first.".into();
             return;
         };
-        let mut remote = match IpcRemote::connect_from_env() {
-            Ok(r) => r,
-            Err(e) => {
-                self.session = Some(session);
-                self.toast = format!("IPC connect failed: {e}");
-                return;
-            }
+        let mut media_cache = std::mem::take(&mut self.media_cache);
+        let (tx, rx) = mpsc::channel();
+        self.connect_rx = Some(rx);
+        self.toast = "Connecting to Tato (background)…".into();
+
+        thread::spawn(move || {
+            let outcome = match IpcRemote::connect_from_env() {
+                Ok(mut remote) => {
+                    let account = remote.account().to_string();
+                    match remote.sync_catalog(&session, &mut media_cache, 8) {
+                        Ok((channels, media)) => {
+                            let _ = session
+                                .catalog()
+                                .set_setting("active_source", SourceKind::Tato.key());
+                            ConnectOutcome {
+                                session,
+                                media_cache,
+                                result: Ok((account, channels, media)),
+                            }
+                        }
+                        Err(e) => ConnectOutcome {
+                            session,
+                            media_cache,
+                            result: Err(format!("Sync failed: {e}")),
+                        },
+                    }
+                }
+                Err(e) => ConnectOutcome {
+                    session,
+                    media_cache,
+                    result: Err(format!("IPC connect failed: {e}")),
+                },
+            };
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn poll_connect_job(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.connect_rx.as_ref() else {
+            return;
         };
-        let account = remote.account().to_string();
-        let sync = remote.sync_catalog(&session, &mut self.media_cache, 8);
-        match sync {
-            Ok((channels, media)) => {
-                let _ = session
-                    .catalog()
-                    .set_setting("active_source", SourceKind::Tato.key());
-                self.session = Some(session);
-                self.source = SourceKind::Tato;
-                self.library_items.clear();
-                self.thumb_textures.clear();
-                self.refresh_counts();
-                self.destination = Destination::Library;
-                self.overlay = Overlay::None;
-                self.toast = format!(
-                    "Connected as {account}: {channels} channel(s), {media} media; thumbs cached encrypted."
-                );
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.connect_rx = None;
+                self.media_cache = outcome.media_cache;
+                match outcome.result {
+                    Ok((account, channels, media)) => {
+                        self.session = Some(outcome.session);
+                        self.source = SourceKind::Tato;
+                        self.library_items.clear();
+                        self.thumb_textures.clear();
+                        self.refresh_counts();
+                        self.destination = Destination::Library;
+                        self.overlay = Overlay::None;
+                        self.toast = format!(
+                            "Connected as {account}: {channels} channel(s), {media} media. Thumbs load on demand."
+                        );
+                    }
+                    Err(e) => {
+                        self.session = Some(outcome.session);
+                        self.toast = e;
+                    }
+                }
+                ctx.request_repaint();
             }
-            Err(e) => {
-                self.session = Some(session);
-                self.toast = format!("Sync failed: {e}");
+            Err(mpsc::TryRecvError::Empty) => {
+                // Keep animating so the UI stays responsive while IPC syncs.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.connect_rx = None;
+                self.toast = "Connect job ended unexpectedly.".into();
             }
         }
     }
@@ -1259,6 +1319,7 @@ impl GalleryApp {
 
     fn lock(&mut self) {
         self.persist_active_viewport();
+        self.connect_rx = None;
         self.session = None;
         self.unlocked = false;
         self.channel_count = 0;

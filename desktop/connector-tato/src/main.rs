@@ -13,7 +13,7 @@ mod media_loc;
 mod tato;
 
 use gallery_ipc::{
-    Capabilities, ConnectorServer, InstallSecret, SmokeHandler, PROTOCOL_VERSION,
+    Capabilities, ConnectorServer, InstallSecret, IpcError, SmokeHandler, PROTOCOL_VERSION,
 };
 use std::env;
 use std::process::ExitCode;
@@ -102,6 +102,11 @@ fn run_mock() -> ExitCode {
     loop {
         match server.serve_one(&mut handler) {
             Ok(()) => println!("session closed; waiting for next gallery client"),
+            // Oversized frames are answered as RPC errors inside serve_one; if
+            // one still escapes, keep the process alive for the next client.
+            Err(IpcError::FrameTooLarge) => {
+                eprintln!("session warning: oversized frame rejected; waiting for next gallery client");
+            }
             Err(e) => {
                 eprintln!("session error: {e}");
                 return ExitCode::FAILURE;
@@ -151,6 +156,9 @@ fn run_serve() -> ExitCode {
     loop {
         match server.serve_one(&mut handler) {
             Ok(()) => println!("session closed; waiting for next gallery client"),
+            Err(IpcError::FrameTooLarge) => {
+                eprintln!("session warning: oversized frame rejected; waiting for next gallery client");
+            }
             Err(e) => {
                 eprintln!("session error: {e}");
                 return ExitCode::FAILURE;

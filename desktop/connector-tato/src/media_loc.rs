@@ -196,7 +196,10 @@ pub fn fetch_range(
     let mut out = Vec::with_capacity(length as usize);
     let mut cur = offset as u32;
     let end = offset.saturating_add(u64::from(length));
-    const CHUNK: u32 = 512 * 1024;
+    // Match gallery-ipc rpc_block (128 KiB). Larger MTProto windows are fine on
+    // the wire to Telegram, but we assemble only what the IPC range asked for
+    // and never forward a multi-MiB blob as one hex frame.
+    const CHUNK: u32 = 128 * 1024;
 
     while (cur as u64) < end {
         let want = ((end - cur as u64) as u32).min(CHUNK).min(length);

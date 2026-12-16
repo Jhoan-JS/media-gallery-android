@@ -20,7 +20,7 @@ const PREVIEW_BUDGET: usize = 2 * 1024 * 1024;
 /// Implementations must honor protocol-2 alignment: offsets multiples of
 /// [`CHUNK_BYTES`], lengths ≤ negotiated `max_range`, and include `revision`.
 pub trait RemoteBytes {
-    /// Negotiated max range length (bytes), typically 1 MiB.
+    /// Negotiated max range length (bytes). Hex IPC uses one 128 KiB block.
     fn max_range(&self) -> u32;
 
     fn thumbnail(&mut self, item: &MediaItem) -> Result<Vec<u8>>;

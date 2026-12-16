@@ -136,7 +136,8 @@ pub fn validate_response(resp: &Response, caps: &Capabilities) -> Result<()> {
         validate_page(page)?;
     }
     if let Some(hex_data) = &resp.data_hex {
-        if hex_data.len() > MAX_FRAME_BYTES * 2 {
+        // Hex is already the wire form; it must fit inside one framed payload.
+        if hex_data.len() > MAX_FRAME_BYTES {
             return Err(IpcError::Untrusted("data_hex too large".into()));
         }
         if hex_data.len() % 2 != 0 {
@@ -149,6 +150,11 @@ pub fn validate_response(resp: &Response, caps: &Capabilities) -> Result<()> {
         if nbytes > caps.max_range as usize {
             return Err(IpcError::Untrusted(
                 "returned byte length exceeds max_range".into(),
+            ));
+        }
+        if nbytes > crate::error::max_ipc_binary_bytes() {
+            return Err(IpcError::Untrusted(
+                "returned byte length exceeds IPC hex frame budget".into(),
             ));
         }
     }
@@ -173,7 +179,15 @@ mod tests {
     fn aligned_range_ok() {
         let caps = Capabilities::default();
         validate_range(0, 131_072, &caps).unwrap();
-        validate_range(131_072, 1_048_576, &caps).unwrap();
+        validate_range(131_072, 131_072, &caps).unwrap();
+    }
+
+    #[test]
+    fn default_max_range_is_one_rpc_block() {
+        let caps = Capabilities::default();
+        assert_eq!(caps.max_range, CHUNK_BYTES);
+        assert_eq!(caps.rpc_block, CHUNK_BYTES);
+        assert!(caps.max_range as usize <= crate::error::max_ipc_binary_bytes());
     }
 
     #[test]

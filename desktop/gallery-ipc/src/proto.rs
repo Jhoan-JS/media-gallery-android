@@ -28,9 +28,11 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            // Android Lite protocol-2 range rules (128 KiB aligned, ≤1 MiB).
+            // Protocol-2 alignment (128 KiB). Cap max_range to one rpc_block so
+            // hex-encoded IPC responses stay under the preferred ~1 MiB frame
+            // budget (1 MiB binary → 2 MiB hex exceeds MAX_FRAME_BYTES).
             protocol: 2,
-            max_range: 1_048_576,
+            max_range: CHUNK_BYTES,
             rpc_block: CHUNK_BYTES,
         }
     }

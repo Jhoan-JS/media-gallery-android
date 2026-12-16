@@ -1,7 +1,10 @@
-//! End-to-end framed IPC: auth success, auth failure, identity/channels.
+//! End-to-end framed IPC: auth success, auth failure, identity/channels,
+//! frame-size limits / chunked ranges.
 
 use gallery_ipc::{
-    ConnectorServer, GalleryClient, InstallSecret, SmokeHandler, MAX_FRAME_BYTES,
+    max_ipc_binary_bytes, Capabilities, ChannelInfo, ConnectorHandler, ConnectorServer,
+    GalleryClient, Identity, InstallSecret, IpcError, Request, Response, Result, SmokeHandler,
+    MAX_FRAME_BYTES, PREFERRED_MAX_FRAME_BYTES,
 };
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -134,4 +137,161 @@ fn auth_fails_with_wrong_secret() {
     );
 
     let _ = server.join();
+}
+
+#[test]
+fn negotiated_max_range_fits_preferred_hex_frame() {
+    let caps = Capabilities::default();
+    assert_eq!(caps.max_range, caps.rpc_block);
+    assert!(caps.max_range as usize <= max_ipc_binary_bytes());
+    // Hex of max_range binary stays under preferred ~1 MiB wire budget.
+    assert!(
+        (caps.max_range as usize) * 2 + 4096 <= PREFERRED_MAX_FRAME_BYTES,
+        "hex of max_range must fit preferred frame"
+    );
+    assert!(max_ipc_binary_bytes() * 2 + 4096 <= MAX_FRAME_BYTES);
+}
+
+#[test]
+fn chunked_128kib_range_roundtrip() {
+    let endpoint = test_endpoint();
+    let secret = InstallSecret::generate();
+    let barrier = Arc::new(Barrier::new(2));
+
+    let endpoint_s = endpoint.clone();
+    let secret_s = InstallSecret::from_bytes(*secret.as_bytes());
+    let barrier_s = Arc::clone(&barrier);
+    let block = vec![0x5Au8; 131_072];
+    let block_s = block.clone();
+    let server = thread::spawn(move || {
+        let mut srv = ConnectorServer::bind(Some(&endpoint_s), secret_s).unwrap();
+        barrier_s.wait();
+        let mut handler = SmokeHandler::demo();
+        handler.range_bytes = block_s;
+        // Keep page revision aligned so range checks pass.
+        if let Some(row) = handler.page_items.first_mut() {
+            row.size = 131_072;
+        }
+        srv.serve_one(&mut handler).unwrap();
+    });
+
+    barrier.wait();
+    thread::sleep(Duration::from_millis(50));
+
+    let mut client = GalleryClient::connect(Some(&endpoint), &secret).unwrap();
+    assert_eq!(client.capabilities().max_range, 131_072);
+    let id = client.identity().unwrap();
+    let got = client
+        .range(
+            &id.account,
+            "ch-demo-1",
+            "1001",
+            "rev-demo-1001",
+            0,
+            131_072,
+        )
+        .unwrap();
+    assert_eq!(got, block);
+    drop(client);
+    server.join().unwrap();
+}
+
+/// Handler that returns a deliberately oversized `data_hex` (simulates a buggy
+/// connector putting an entire MTProto payload into one IPC frame).
+struct OversizedRangeHandler {
+    inner: SmokeHandler,
+}
+
+impl ConnectorHandler for OversizedRangeHandler {
+    fn identity(&mut self) -> Result<Identity> {
+        self.inner.identity()
+    }
+
+    fn capabilities(&mut self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn channels(&mut self, account: &str) -> Result<Vec<ChannelInfo>> {
+        self.inner.channels(account)
+    }
+
+    fn range(&mut self, req: &Request) -> Result<Response> {
+        // Binary payload of MAX_FRAME_BYTES → hex doubles → frame encode fails.
+        Ok(Response {
+            id: req.id,
+            ok: true,
+            error: None,
+            identity: None,
+            capabilities: None,
+            channels: None,
+            page: None,
+            data_hex: Some(hex::encode(vec![0u8; MAX_FRAME_BYTES])),
+        })
+    }
+}
+
+#[test]
+fn oversized_range_returns_error_without_killing_session() {
+    let endpoint = test_endpoint();
+    let secret = InstallSecret::generate();
+    let barrier = Arc::new(Barrier::new(2));
+
+    let endpoint_s = endpoint.clone();
+    let secret_s = InstallSecret::from_bytes(*secret.as_bytes());
+    let barrier_s = Arc::clone(&barrier);
+    let server = thread::spawn(move || {
+        let mut srv = ConnectorServer::bind(Some(&endpoint_s), secret_s).unwrap();
+        barrier_s.wait();
+        let mut handler = OversizedRangeHandler {
+            inner: SmokeHandler::demo(),
+        };
+        // Must complete cleanly (Ok) when the client disconnects — not FrameTooLarge.
+        srv.serve_one(&mut handler).expect("session must survive oversized response");
+    });
+
+    barrier.wait();
+    thread::sleep(Duration::from_millis(50));
+
+    let mut client = GalleryClient::connect(Some(&endpoint), &secret).unwrap();
+    let id = client.identity().unwrap();
+    // First call: error response (session still alive).
+    let err = client
+        .range(
+            &id.account,
+            "ch-demo-1",
+            "1001",
+            "rev-demo-1001",
+            0,
+            131_072,
+        )
+        .expect_err("oversized response must surface as RPC error");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("MAX_FRAME_BYTES") || msg.contains("exceeds"),
+        "unexpected error: {msg}"
+    );
+
+    // Second call: session still accepts requests (still oversized → error, not hang/die).
+    let err2 = client
+        .range(
+            &id.account,
+            "ch-demo-1",
+            "1001",
+            "rev-demo-1001",
+            0,
+            131_072,
+        )
+        .expect_err("session must still respond");
+    assert!(err2.to_string().contains("exceeds") || err2.to_string().contains("MAX_FRAME"));
+
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn encode_frame_len_rejects_over_max() {
+    assert!(matches!(
+        gallery_ipc::encode_frame_len(MAX_FRAME_BYTES + 1),
+        Err(IpcError::FrameTooLarge)
+    ));
 }

@@ -1,7 +1,20 @@
 use thiserror::Error;
 
-/// Soft upper bound for a single IPC payload.
+/// Hard upper bound for a single IPC payload (reject / never allocate beyond this).
 pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Preferred wire budget for framed JSON+hex responses (~1 MiB).
+///
+/// Hex encoding doubles binary payloads, so protocol-2 1 MiB ranges do not fit.
+/// Gallery and connectors should keep binary range bodies ≤ [`max_ipc_binary_bytes`].
+pub const PREFERRED_MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Max plaintext bytes that fit hex-encoded under [`PREFERRED_MAX_FRAME_BYTES`]
+/// (JSON envelope headroom reserved). Always ≥ Android Lite `CHUNK_BYTES` (128 KiB).
+pub fn max_ipc_binary_bytes() -> usize {
+    const JSON_HEADROOM: usize = 4096;
+    (PREFERRED_MAX_FRAME_BYTES / 2).saturating_sub(JSON_HEADROOM)
+}
 
 #[derive(Debug, Error)]
 pub enum IpcError {

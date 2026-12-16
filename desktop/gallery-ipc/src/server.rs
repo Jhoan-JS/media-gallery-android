@@ -310,8 +310,30 @@ fn serve_requests<H: ConnectorHandler>(
         };
         match env {
             Envelope::Request(req) => {
+                let req_id = req.id;
                 let resp = dispatch(handler, &req, session_caps);
-                send_envelope(stream, &Envelope::Response(resp))?;
+                // Never tear down the connector process on an oversized response —
+                // tell the gallery and keep the session.
+                match send_envelope(stream, &Envelope::Response(resp)) {
+                    Ok(()) => {}
+                    Err(IpcError::FrameTooLarge) => {
+                        let fail = Response {
+                            id: req_id,
+                            ok: false,
+                            error: Some(format!(
+                                "response exceeds MAX_FRAME_BYTES ({})",
+                                crate::MAX_FRAME_BYTES
+                            )),
+                            identity: None,
+                            capabilities: None,
+                            channels: None,
+                            page: None,
+                            data_hex: None,
+                        };
+                        send_envelope(stream, &Envelope::Response(fail))?;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             other => {
                 send_envelope(
