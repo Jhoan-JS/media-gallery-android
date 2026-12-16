@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "gallery-core",
+    "gallery-ui",
+    "gallery-ipc",
+    "connector-tato",
+]
+default-members = ["gallery-ui", "connector-tato"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+gallery-core = { path = "gallery-core" }
+gallery-ipc = { path = "gallery-ipc" }
+eframe = { version = "0.29", default-features = true }
+egui = "0.29"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

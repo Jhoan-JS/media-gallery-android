@@ -6,6 +6,7 @@
 - `connector-ui/` holds the English and Spanish text shared by the Telegram and Web setup screens.
 - `isolated/` defines the Android interfaces used by the isolated worker.
 - `connectors/tato/` documents the local provider that Gallery talks to for Tato.
+- `desktop/` is the native Windows/Linux Gallery Lite Rust workspace (egui shell and connector stubs). Build outputs stay untracked.
 - `tools/` has the scripts for preparing public models and checking which files can go into the repository.
 - `licenses/` holds the upstream notices.
 

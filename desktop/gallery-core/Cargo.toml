@@ -1,0 +1,12 @@
+[package]
+name = "gallery-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared types and DESIGN.md theme tokens for the native PC gallery (no network)"
+publish = false
+
+[dependencies]
+# Intentionally empty of network crates. Vault/SQLCipher arrive in later phases.
+serde = { workspace = true }
