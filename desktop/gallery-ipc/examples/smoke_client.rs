@@ -96,6 +96,37 @@ fn main() -> ExitCode {
         );
     }
 
+    if let Some(ch) = channels.first() {
+        match client.page(&identity.account, &ch.id, None, Some(50)) {
+            Ok(page) => {
+                println!("  page items: {}", page.items.len());
+                if let Some(row) = page.items.first() {
+                    match client.thumb(
+                        &identity.account,
+                        &row.channel,
+                        &row.id,
+                        &row.revision,
+                    ) {
+                        Ok(bytes) => println!("  thumb bytes: {}", bytes.len()),
+                        Err(e) => println!("  thumb skipped: {e}"),
+                    }
+                    match client.range(
+                        &identity.account,
+                        &row.channel,
+                        &row.id,
+                        &row.revision,
+                        0,
+                        4096,
+                    ) {
+                        Ok(bytes) => println!("  range bytes: {}", bytes.len()),
+                        Err(e) => println!("  range skipped: {e}"),
+                    }
+                }
+            }
+            Err(e) => println!("  page skipped: {e}"),
+        }
+    }
+
     println!("smoke OK");
     ExitCode::SUCCESS
 }

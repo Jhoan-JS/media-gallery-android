@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Tato connector process stub (will embed tatotalk-cli later; separate from gallery)"
+description = "Tato connector process: embeds tatotalk-cli; serves gallery-ipc (gallery never links MTProto)"
 publish = false
 
 [[bin]]
@@ -13,4 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 gallery-ipc = { workspace = true }
-# Phase 0: no tatotalk-cli / MTProto yet. Networking arrives only in this crate later.
+gallery-core = { workspace = true }
+hex = { workspace = true }
+serde_json = { workspace = true }
+# Embedded MTProto stack — only this binary may pull networking/MTProto.
+# Pin a commit so desktop CI stays reproducible; bump intentionally.
+tatotalk-cli = { git = "https://github.com/Jhoan-JS/tatotalk-cli", rev = "83c8604b1fd077ce4465f25a42fb8e1d0784717c" }

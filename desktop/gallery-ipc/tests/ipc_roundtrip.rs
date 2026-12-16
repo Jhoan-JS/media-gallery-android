@@ -68,6 +68,34 @@ fn auth_and_channels_roundtrip() {
     assert_eq!(channels.len(), 2);
     assert_eq!(channels[0].id, "ch-demo-1");
 
+    let page = client
+        .page(&id.account, "ch-demo-1", None, Some(50))
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "1001");
+
+    let thumb = client
+        .thumb(
+            &id.account,
+            "ch-demo-1",
+            "1001",
+            "rev-demo-1001",
+        )
+        .unwrap();
+    assert_eq!(thumb, b"SMOKE-THUMB");
+
+    let range = client
+        .range(
+            &id.account,
+            "ch-demo-1",
+            "1001",
+            "rev-demo-1001",
+            0,
+            4096,
+        )
+        .unwrap();
+    assert_eq!(range.len(), 4096);
+
     // Closing the client ends the server read loop.
     drop(client);
     server.join().unwrap();

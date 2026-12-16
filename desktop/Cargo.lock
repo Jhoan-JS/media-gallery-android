@@ -731,7 +731,11 @@ dependencies = [
 name = "connector-tato"
 version = "0.1.0"
 dependencies = [
+ "gallery-core",
  "gallery-ipc",
+ "hex",
+ "serde_json",
+ "tatotalk-cli",
 ]
 
 [[package]]
@@ -3124,6 +3128,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tatotalk-cli"
+version = "0.2.0"
+source = "git+https://github.com/Jhoan-JS/tatotalk-cli?rev=83c8604b1fd077ce4465f25a42fb8e1d0784717c#83c8604b1fd077ce4465f25a42fb8e1d0784717c"
+dependencies = [
+ "flate2",
+ "serde_json",
 ]
 
 [[package]]

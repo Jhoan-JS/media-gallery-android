@@ -86,6 +86,75 @@ impl GalleryClient {
             .ok_or_else(|| IpcError::BadPayload("missing capabilities".into()))
     }
 
+    pub fn page(
+        &mut self,
+        account: &str,
+        channel: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<crate::proto::PageResult> {
+        let resp = self.call(Request {
+            id: 0,
+            op: ConnectorOp::Page,
+            account: Some(account.to_string()),
+            channel: Some(channel.to_string()),
+            message_id: None,
+            cursor: cursor.map(|c| c.to_string()),
+            limit,
+            offset: None,
+            length: None,
+            revision: None,
+        })?;
+        resp.page
+            .ok_or_else(|| IpcError::BadPayload("missing page".into()))
+    }
+
+    pub fn thumb(
+        &mut self,
+        account: &str,
+        channel: &str,
+        message_id: &str,
+        revision: &str,
+    ) -> Result<Vec<u8>> {
+        let resp = self.call(Request {
+            id: 0,
+            op: ConnectorOp::Thumb,
+            account: Some(account.to_string()),
+            channel: Some(channel.to_string()),
+            message_id: Some(message_id.to_string()),
+            cursor: None,
+            limit: None,
+            offset: None,
+            length: None,
+            revision: Some(revision.to_string()),
+        })?;
+        decode_data_hex(resp.data_hex.as_deref())
+    }
+
+    pub fn range(
+        &mut self,
+        account: &str,
+        channel: &str,
+        message_id: &str,
+        revision: &str,
+        offset: u64,
+        length: u32,
+    ) -> Result<Vec<u8>> {
+        let resp = self.call(Request {
+            id: 0,
+            op: ConnectorOp::Range,
+            account: Some(account.to_string()),
+            channel: Some(channel.to_string()),
+            message_id: Some(message_id.to_string()),
+            cursor: None,
+            limit: None,
+            offset: Some(offset),
+            length: Some(length),
+            revision: Some(revision.to_string()),
+        })?;
+        decode_data_hex(resp.data_hex.as_deref())
+    }
+
     fn call(&mut self, mut req: Request) -> Result<Response> {
         req.id = self.next_id;
         self.next_id += 1;
@@ -170,4 +239,9 @@ fn decode_32(hex_str: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&raw);
     Ok(out)
+}
+
+fn decode_data_hex(data_hex: Option<&str>) -> Result<Vec<u8>> {
+    let hex_str = data_hex.ok_or_else(|| IpcError::BadPayload("missing data_hex".into()))?;
+    hex::decode(hex_str).map_err(|e| IpcError::BadPayload(format!("bad data_hex: {e}")))
 }

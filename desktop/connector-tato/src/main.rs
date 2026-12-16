@@ -1,9 +1,16 @@
-//! Tato connector process.
+//! Tato connector — separate networked process.
 //!
-//! Phase IPC: `--ipc-smoke` serves fake identity/capabilities/channels over the
-//! framed local IPC (UDS / named pipe). No network and no tatotalk-cli yet.
-//! Embedding tatotalk-cli (AuthKey + MTProto) comes in a later phase and stays
-//! out of the gallery binary.
+//! Embeds `tatotalk-cli` (AuthKey + MTProto). Speaks only gallery-ipc to the
+//! gallery binary; the gallery never reads AuthKey or links MTProto/network.
+//!
+//! Modes:
+//! - `--mock` / `--ipc-smoke` — fixture server (CI / no secrets)
+//! - `--serve` — live AuthKey-backed server (optional real smoke)
+//! - (default) print usage + AuthKey search paths
+
+mod authkey;
+mod media_loc;
+mod tato;
 
 use gallery_ipc::{
     Capabilities, ConnectorServer, InstallSecret, SmokeHandler, PROTOCOL_VERSION,
@@ -12,44 +19,72 @@ use std::env;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    if env::args().any(|a| a == "--ipc-smoke") {
-        return run_ipc_smoke();
+    let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--mock" || a == "--ipc-smoke") {
+        return run_mock();
+    }
+    if args.iter().any(|a| a == "--serve") {
+        return run_serve();
+    }
+    if args.iter().any(|a| a == "--authkey-check") {
+        return run_authkey_check();
     }
 
-    let caps = Capabilities::default();
-    println!("connector-tato stub");
-    println!("  gallery IPC protocol: {PROTOCOL_VERSION}");
-    println!(
-        "  advertised capabilities (unused until --ipc-smoke): protocol={}, max_range={}, rpc_block={}",
-        caps.protocol, caps.max_range, caps.rpc_block
-    );
-    println!("  tatotalk-cli is not embedded yet; this process does not dial out.");
-    println!("  Gallery must never link this connector or any MTProto crate.");
-    println!();
-    println!("IPC smoke server:");
-    println!("  set GALLERY_IPC_SECRET to 64 hex chars (openssl rand -hex 32)");
-    println!("  optional GALLERY_IPC_ENDPOINT (UDS path or \\\\.\\pipe\\name)");
-    println!("  then: connector-tato --ipc-smoke");
+    print_help();
     ExitCode::SUCCESS
 }
 
-fn run_ipc_smoke() -> ExitCode {
+fn print_help() {
+    let caps = Capabilities::default();
+    println!("connector-tato — TatoTalk bridge for Gallery Lite (separate process)");
+    println!("  gallery IPC protocol: {PROTOCOL_VERSION}");
+    println!(
+        "  capabilities: protocol={}, max_range={}, rpc_block={}",
+        caps.protocol, caps.max_range, caps.rpc_block
+    );
+    println!();
+    println!("Usage:");
+    println!("  connector-tato --mock|--ipc-smoke   fixture IPC (no AuthKey / no network)");
+    println!("  connector-tato --serve              live IPC using AuthKey + embedded tatotalk-cli");
+    println!("  connector-tato --authkey-check      print AuthKey search paths (no key bytes)");
+    println!();
+    println!("Env:");
+    println!("  GALLERY_IPC_SECRET     required for --mock/--serve (64 hex chars)");
+    println!("  GALLERY_IPC_ENDPOINT   optional UDS path or \\\\.\\pipe\\name");
+    println!("  TATOTALK_HOME          optional data dir containing authkey.bin");
+    println!();
+    println!("AuthKey load order (connector-only; gallery never opens these):");
+    println!("  {}", authkey::describe_search());
+    println!();
+    println!("Windows AuthKey extract (once, while desktop signed in):");
+    println!("  python <tatotalk-cli>/scripts/extract-authkey.py --save");
+    println!("  then set TATOTALK_HOME or use %APPDATA%\\tatotalk-cli\\authkey.bin");
+}
+
+fn require_secret() -> Result<InstallSecret, ExitCode> {
     let secret_hex = match env::var("GALLERY_IPC_SECRET") {
         Ok(s) if !s.is_empty() => s,
         _ => {
-            eprintln!("GALLERY_IPC_SECRET (64 hex chars) is required for --ipc-smoke");
-            return ExitCode::FAILURE;
+            eprintln!("GALLERY_IPC_SECRET (64 hex chars) is required");
+            return Err(ExitCode::FAILURE);
         }
     };
-    let secret = match InstallSecret::from_hex(&secret_hex) {
+    InstallSecret::from_hex(&secret_hex).map_err(|e| {
+        eprintln!("bad secret: {e}");
+        ExitCode::FAILURE
+    })
+}
+
+fn run_mock() -> ExitCode {
+    let secret = match require_secret() {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("bad secret: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(c) => return c,
     };
     let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
-
     let mut server = match ConnectorServer::bind(endpoint.as_deref(), secret) {
         Ok(s) => s,
         Err(e) => {
@@ -58,12 +93,11 @@ fn run_ipc_smoke() -> ExitCode {
         }
     };
 
-    println!("connector-tato IPC smoke server listening");
+    println!("connector-tato mock IPC server listening");
     println!("  endpoint: {}", server.endpoint());
-    println!("  serving fake Tato identity/capabilities/channels (no network)");
+    println!("  serving fixture identity/capabilities/channels/page/thumb/range (no network)");
 
     let mut handler = SmokeHandler::demo();
-    // Serve a single gallery client session (smoke), then exit.
     match server.serve_one(&mut handler) {
         Ok(()) => {
             println!("session closed");
@@ -73,5 +107,65 @@ fn run_ipc_smoke() -> ExitCode {
             eprintln!("session error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run_serve() -> ExitCode {
+    let secret = match require_secret() {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+
+    if !authkey::authkey_present() {
+        eprintln!("AuthKey not found ({})", authkey::describe_search());
+        eprintln!("Extract on Windows: python scripts/extract-authkey.py --save");
+        eprintln!("Or set TATOTALK_HOME to a directory with a 256-byte authkey.bin");
+        eprintln!("For CI without secrets: connector-tato --mock");
+        return ExitCode::FAILURE;
+    }
+
+    println!("connecting with embedded tatotalk-cli…");
+    let mut handler = match tato::TatoHandler::connect(25) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("MTProto connect failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("  identity.account = {}", handler.account());
+
+    let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
+    let mut server = match ConnectorServer::bind(endpoint.as_deref(), secret) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("bind failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("connector-tato live IPC server listening");
+    println!("  endpoint: {}", server.endpoint());
+    println!("  gallery talks over IPC only; AuthKey stays in this process");
+
+    // Serve sessions until a fatal bind/session error.
+    loop {
+        match server.serve_one(&mut handler) {
+            Ok(()) => println!("session closed; waiting for next gallery client"),
+            Err(e) => {
+                eprintln!("session error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+}
+
+fn run_authkey_check() -> ExitCode {
+    println!("AuthKey search ({})", authkey::describe_search());
+    if authkey::authkey_present() {
+        println!("status: present (256-byte file found; bytes not printed)");
+        ExitCode::SUCCESS
+    } else {
+        println!("status: missing");
+        ExitCode::FAILURE
     }
 }

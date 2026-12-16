@@ -10,7 +10,7 @@ binaries.
 | `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-256-GCM vault, PIN/passphrase key wrap |
 | `gallery-ui` | `gallery` | egui/eframe shell + PIN unlock, rail nav, source picker, empty states, local viewport stubs |
 | `gallery-ipc` | (lib) + `smoke_client` example | Length-prefixed IPC over UDS (Linux) / named pipes (Windows); mutual auth; capability negotiation |
-| `connector-tato` | `connector-tato` | Separate process; `--ipc-smoke` serves fake Tato data over IPC (no network / no tatotalk yet) |
+| `connector-tato` | `connector-tato` | Separate networked process; **embeds** tatotalk-cli; AuthKey + MTProto stay here |
 
 ## Vault / crypto
 
@@ -42,26 +42,107 @@ Release:
 cargo build --release -p gallery-ui -p connector-tato
 ```
 
-## IPC smoke (Windows)
+## connector-tato (embedded tatotalk-cli)
 
-No network — framed messages over a named pipe with a shared install secret.
+`connector-tato` is the **only** process that may dial Tato DCs or open `authkey.bin`.
+It links [tatotalk-cli](https://github.com/Jhoan-JS/tatotalk-cli) as a Cargo git
+dependency (not a PATH spawn). The gallery binary talks **only** over gallery-ipc
+(UDS / named pipe) and never reads AuthKey or links MTProto/network crates.
+
+| IPC op | CLI mapping (as far as CLI supports) |
+| --- | --- |
+| `identity` | `status` / `users.getUsers` → opaque `tato:user_<id>` |
+| `capabilities` | protocol 2, `max_range` 1 MiB, `rpc_block` 128 KiB |
+| `channels` | `dialogs` → `{ptype}_{id}`, title, optional `peer_key` |
+| `page` | `history` media rows; cursor = older `real_id` |
+| `thumb` / `range` | `upload.getFile` byte window streamed over IPC (hex); **no** plaintext path handed to gallery |
+
+### AuthKey paths (connector-only)
+
+Load order (same as tatotalk-cli):
+
+1. `$TATOTALK_HOME/authkey.bin` (or `$POTATO_CLI_HOME`)
+2. Windows: `%APPDATA%\tatotalk-cli\authkey.bin` · Linux: `$XDG_DATA_HOME/tatotalk-cli` else `~/.local/share/tatotalk-cli/authkey.bin`
+3. Windows lab fallback: `%LOCALAPPDATA%\tatotalk-lab\authkey.bin`
+
+```powershell
+cargo run -p connector-tato -- --authkey-check
+```
+
+## IPC mock smoke (CI / no secrets)
+
+No AuthKey and no DC traffic — fixture handler answers identity / capabilities /
+channels / page / thumb / range.
 
 ```powershell
 cd desktop
 
 # 64 hex chars (32 bytes). Keep this private; later it lives in the vault.
 $env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
-# Optional override; default is \\.\pipe\gallery-lite-connector
 $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-smoke"
 
-# Terminal 1 — connector stub server (fake identity / capabilities / channels)
-cargo run -p connector-tato -- --ipc-smoke
+# Terminal 1 — mock connector
+cargo run -p connector-tato -- --mock
 
 # Terminal 2 — gallery-side client (same env vars)
 cargo run -p gallery-ipc --example smoke_client
 ```
 
-Expect `smoke OK` and two demo channels. Wrong `GALLERY_IPC_SECRET` must fail auth.
+Expect `smoke OK`, two demo channels, and mock page/thumb/range counts.
+Wrong `GALLERY_IPC_SECRET` must fail auth. (`--ipc-smoke` is an alias of `--mock`.)
+
+### Linux mock
+
+```sh
+cd desktop
+export GALLERY_IPC_SECRET="$(openssl rand -hex 32)"
+export GALLERY_IPC_ENDPOINT="/tmp/gallery-lite-smoke.sock"
+cargo run -p connector-tato -- --mock &
+sleep 0.3
+cargo run -p gallery-ipc --example smoke_client
+```
+
+## Windows live smoke (optional AuthKey)
+
+Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
+**Optional** — CI uses `--mock` when no secrets are present.
+
+1. On Windows, sign in to **Tato Talk** / **Potato Desktop**.
+2. From a checkout of [tatotalk-cli](https://github.com/Jhoan-JS/tatotalk-cli):
+
+   ```powershell
+   python scripts/extract-authkey.py --save
+   # writes %APPDATA%\tatotalk-cli\authkey.bin (owner-only ACL)
+   ```
+
+3. Confirm the connector sees it (never prints key bytes):
+
+   ```powershell
+   cd desktop
+   cargo run -p connector-tato -- --authkey-check
+   ```
+
+4. Start the live connector and gallery-side client:
+
+   ```powershell
+   $env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
+   $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-tato"
+   # optional: $env:TATOTALK_HOME = "D:\path\to\tatotalk-data"
+
+   # Terminal 1
+   cargo run -p connector-tato -- --serve
+
+   # Terminal 2 (same env)
+   cargo run -p gallery-ipc --example smoke_client
+   ```
+
+5. Separately, run the offline gallery UI (`cargo run -p gallery-ui`). It must
+   **not** open `TATOTALK_HOME` or `authkey.bin`; wiring Sources → IPC client lands
+   in a later thumbs/chunks phase. Until then, `smoke_client` is the gallery-side
+   IPC stand-in.
+
+If `--serve` fails with missing AuthKey or `SESSION_REVOKED`, try another key
+candidate (`extract-authkey.py --save --index N`) or set `TATOTALK_HOME`.
 
 ## UI smoke (Windows)
 
@@ -89,20 +170,9 @@ cd desktop
 cargo run -p gallery-ui
 ```
 
-### IPC smoke (Linux)
-
-```sh
-cd desktop
-export GALLERY_IPC_SECRET="$(openssl rand -hex 32)"
-export GALLERY_IPC_ENDPOINT="/tmp/gallery-lite-smoke.sock"
-cargo run -p connector-tato -- --ipc-smoke &
-sleep 0.3
-cargo run -p gallery-ipc --example smoke_client
-```
-
 ## No-network check
 
-Gallery crates must not link HTTP/MTProto stacks:
+Gallery crates must not link HTTP/MTProto stacks (including `tatotalk-cli`):
 
 ```sh
 ./scripts/check-gallery-no-network.sh
@@ -112,3 +182,4 @@ CI runs the same script on Linux and Windows. `eframe`/`egui-winit` still
 enable the optional `links` feature (`webbrowser`), which only hands URLs to
 the OS browser—it is not an in-process HTTP or MTProto client. OS firewall
 rules for `gallery.exe` remain the hard isolation backstop in later phases.
+Networking belongs only in `connector-*` binaries.
