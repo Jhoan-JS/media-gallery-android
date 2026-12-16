@@ -32,3 +32,5 @@ hex = "0.4"
 # Real SQLCipher (bundled + vendored OpenSSL) so Windows portable builds need no system SQLCipher.
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 serde_json = "1"
+# Pinned for rustc 1.85 CI — do not float to crates that need edition2024 / rustc 1.88.
+jpeg-decoder = "=0.3.1"

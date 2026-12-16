@@ -7,6 +7,7 @@ use rusqlite::{params, Connection};
 
 use crate::crypto::MasterKey;
 use crate::error::{Result, VaultError};
+use crate::media::MediaItem;
 use crate::viewport::{desktop_key, Viewport};
 
 /// Open SQLCipher database holding channels / media / downloads / viewport state.
@@ -217,7 +218,7 @@ impl Catalog {
             .map_err(VaultError::catalog)
     }
 
-    /// Stub media row for local import until the thumbs/chunks catalog API lands.
+    /// Stub media row for local import.
     pub fn insert_media_stub(
         &self,
         channel: i64,
@@ -226,7 +227,6 @@ impl Catalog {
         size: i64,
     ) -> Result<()> {
         let now = now_ms() / 1000;
-        // Stable negative-ish id from content key hash is overkill; use max+1.
         let next_id: i64 = self
             .conn
             .query_row(
@@ -248,6 +248,126 @@ impl Catalog {
             )
             .map_err(VaultError::catalog)?;
         Ok(())
+    }
+
+    /// Ensure a channel exists for an IPC remote key; returns the integer catalog id.
+    pub fn ensure_channel(&self, remote_key: &str, title: &str) -> Result<i64> {
+        if remote_key.is_empty() {
+            return Err(VaultError::Catalog("remote_key required".into()));
+        }
+        if let Some(id) = self.channel_id_for_remote(remote_key)? {
+            self.upsert_channel(id, title, remote_key)?;
+            return Ok(id);
+        }
+        let next_id: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM channels",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(VaultError::catalog)?;
+        self.upsert_channel(next_id, title, remote_key)?;
+        Ok(next_id)
+    }
+
+    pub fn channel_id_for_remote(&self, remote_key: &str) -> Result<Option<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM channels WHERE remote_key=?1 LIMIT 1")
+            .map_err(VaultError::catalog)?;
+        let mut rows = stmt.query(params![remote_key]).map_err(VaultError::catalog)?;
+        match rows.next().map_err(VaultError::catalog)? {
+            Some(row) => Ok(Some(row.get(0).map_err(VaultError::catalog)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_media(&self, item: &MediaItem) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO media(id, channel, name, mime, size, date, width, height, duration, revision, content_key, offline)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+                 ON CONFLICT(channel, id) DO UPDATE SET
+                   name=excluded.name,
+                   mime=excluded.mime,
+                   size=excluded.size,
+                   date=excluded.date,
+                   width=excluded.width,
+                   height=excluded.height,
+                   duration=excluded.duration,
+                   revision=excluded.revision,
+                   content_key=excluded.content_key",
+                params![
+                    item.id,
+                    item.channel,
+                    item.name,
+                    item.mime,
+                    item.size as i64,
+                    item.date,
+                    item.width as i64,
+                    item.height as i64,
+                    item.duration as i64,
+                    item.revision,
+                    item.content_key,
+                ],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn list_media(&self, channel: Option<i64>, limit: i64) -> Result<Vec<MediaItem>> {
+        let limit = limit.clamp(1, 500);
+        let mut out = Vec::new();
+        if let Some(ch) = channel {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, channel, name, mime, size, date, width, height, duration, revision, content_key
+                     FROM media WHERE channel=?1
+                     ORDER BY date DESC, id DESC LIMIT ?2",
+                )
+                .map_err(VaultError::catalog)?;
+            let rows = stmt
+                .query_map(params![ch, limit], map_media_row)
+                .map_err(VaultError::catalog)?;
+            for row in rows {
+                out.push(row.map_err(VaultError::catalog)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, channel, name, mime, size, date, width, height, duration, revision, content_key
+                     FROM media
+                     ORDER BY date DESC, id DESC LIMIT ?1",
+                )
+                .map_err(VaultError::catalog)?;
+            let rows = stmt
+                .query_map(params![limit], map_media_row)
+                .map_err(VaultError::catalog)?;
+            for row in rows {
+                out.push(row.map_err(VaultError::catalog)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_media(&self, channel: i64, id: i64) -> Result<Option<MediaItem>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, channel, name, mime, size, date, width, height, duration, revision, content_key
+                 FROM media WHERE channel=?1 AND id=?2",
+            )
+            .map_err(VaultError::catalog)?;
+        let mut rows = stmt
+            .query(params![channel, id])
+            .map_err(VaultError::catalog)?;
+        match rows.next().map_err(VaultError::catalog)? {
+            Some(row) => Ok(Some(map_media_row(row).map_err(VaultError::catalog)?)),
+            None => Ok(None),
+        }
     }
 
     /// Persist a grid/list viewport for this PC only (`desktop:` prefixed key).
@@ -314,6 +434,22 @@ impl Catalog {
             None => Ok(None),
         }
     }
+}
+
+fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
+    Ok(MediaItem {
+        id: row.get(0)?,
+        channel: row.get(1)?,
+        name: row.get(2)?,
+        mime: row.get(3)?,
+        size: row.get::<_, i64>(4)? as u64,
+        date: row.get(5)?,
+        width: row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0) as u32,
+        height: row.get::<_, Option<i64>>(7)?.unwrap_or(0).max(0) as u32,
+        duration: row.get::<_, Option<i64>>(8)?.unwrap_or(0).max(0) as u32,
+        revision: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        content_key: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+    })
 }
 
 fn now_ms() -> i64 {

@@ -110,15 +110,16 @@ fn main() -> ExitCode {
                         Ok(bytes) => println!("  thumb bytes: {}", bytes.len()),
                         Err(e) => println!("  thumb skipped: {e}"),
                     }
+                    let length = row.size.min(u64::from(gallery_core::CHUNK_BYTES)) as u32;
                     match client.range(
                         &identity.account,
                         &row.channel,
                         &row.id,
                         &row.revision,
                         0,
-                        4096,
+                        length,
                     ) {
-                        Ok(bytes) => println!("  range bytes: {}", bytes.len()),
+                        Ok(bytes) => println!("  range bytes: {} (aligned request {length})", bytes.len()),
                         Err(e) => println!("  range skipped: {e}"),
                     }
                 }

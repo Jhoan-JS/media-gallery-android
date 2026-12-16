@@ -13,6 +13,8 @@
 pub mod catalog;
 pub mod crypto;
 pub mod error;
+pub mod media;
+pub mod media_cache;
 pub mod source;
 pub mod theme;
 pub mod vault;
@@ -20,6 +22,8 @@ pub mod viewport;
 
 pub use catalog::{Catalog, ChannelRow};
 pub use error::{Result, VaultError};
+pub use media::MediaItem;
+pub use media_cache::{MediaCache, RemoteBytes};
 pub use source::SourceKind;
 pub use vault::{vault_exists, VaultSession};
 pub use viewport::{desktop_key, query_key_for, Viewport, DESKTOP_PREFIX};

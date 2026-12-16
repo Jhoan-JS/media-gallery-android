@@ -1,10 +1,15 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Color32, Frame, Margin, RichText, Rounding, Sense, Stroke, TextEdit, Vec2,
+    self, Color32, ColorImage, Frame, Margin, RichText, Rounding, Sense, Stroke, TextEdit,
+    TextureHandle, TextureOptions, Vec2,
 };
-use gallery_core::{theme, vault_exists, Destination, SourceKind, VaultError, VaultSession};
+use gallery_core::{
+    theme, vault_exists, Destination, MediaCache, MediaItem, SourceKind, VaultError, VaultSession,
+};
 
+use crate::ipc_bridge::IpcRemote;
 use crate::viewport_state::LocalViewports;
 
 /// Approximate DESIGN.md rail breakpoint (600 dp wide, 340 dp high) in egui points.
@@ -24,6 +29,7 @@ enum Overlay {
     SourcePicker,
     Filters,
     Import,
+    Viewer,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +38,7 @@ enum Action {
     OpenSources,
     SelectLocal,
     ClearSearch,
+    ConnectTato,
 }
 
 pub struct GalleryApp {
@@ -51,6 +58,13 @@ pub struct GalleryApp {
     favorite_count: i64,
     import_path: String,
     toast: String,
+    media_cache: MediaCache,
+    /// Optional live IPC remote (dropped between ops so mock can accept next client).
+    library_items: Vec<MediaItem>,
+    thumb_textures: HashMap<String, TextureHandle>,
+    viewer_item: Option<MediaItem>,
+    viewer_texture: Option<TextureHandle>,
+    viewer_note: String,
 }
 
 impl GalleryApp {
@@ -79,6 +93,12 @@ impl GalleryApp {
             favorite_count: 0,
             import_path: String::new(),
             toast: String::new(),
+            media_cache: MediaCache::new(),
+            library_items: Vec::new(),
+            thumb_textures: HashMap::new(),
+            viewer_item: None,
+            viewer_texture: None,
+            viewer_note: String::new(),
         }
     }
 }
@@ -268,6 +288,7 @@ impl GalleryApp {
                     Overlay::SourcePicker => self.source_picker(ui),
                     Overlay::Filters => self.filters_panel(ui),
                     Overlay::Import => self.import_panel(ui),
+                    Overlay::Viewer => self.viewer_panel(ui),
                     Overlay::None => self.destination_body(ui),
                 }
             });
@@ -392,39 +413,95 @@ impl GalleryApp {
                 empty_block(
                     ui,
                     "Nothing here yet",
-                    "This source is not connected on this PC yet. Set it up from Sources, or switch to On this device.",
+                    "Connect the Tato connector over IPC (Sources → Connect Tato), or switch to On this device.",
                     &[
-                        ("Set up this source", Action::OpenSources),
-                        ("Switch to On this device", Action::SelectLocal),
+                        ("Connect Tato (IPC)", Action::ConnectTato),
+                        ("Sources", Action::OpenSources),
+                        ("On this device", Action::SelectLocal),
                     ],
                 )
             }
         } else {
             ui.label(
                 RichText::new(format!(
-                    "{} item(s) in catalog · {} channel(s) · viewport pos {}",
-                    self.media_count,
-                    self.channel_count,
-                    self.viewports
-                        .view(self.source, Destination::Library)
-                        .list_position
+                    "{} item(s) · {} channel(s) · decrypt-in-RAM · no plaintext temps",
+                    self.media_count, self.channel_count,
                 ))
                 .size(13.0)
                 .color(color(theme::MUTED)),
             );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(
-                    "Grid playback arrives with the thumbs/chunks phase. Scroll position is already saved on this PC.",
-                )
-                .size(13.0)
-                .color(color(theme::MUTED)),
-            );
+            ui.add_space(10.0);
+            self.library_grid(ui);
             None
         };
 
         if let Some(action) = action {
             self.run_action(action);
+        }
+    }
+
+    fn library_grid(&mut self, ui: &mut egui::Ui) {
+        self.ensure_library_items();
+        if self.library_items.is_empty() {
+            ui.label(
+                RichText::new("Catalog has rows but none matched this source filter.")
+                    .size(13.0)
+                    .color(color(theme::MUTED)),
+            );
+            return;
+        }
+
+        let mut open: Option<MediaItem> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let width = ui.available_width();
+            let cell = 120.0;
+            let cols = ((width / (cell + 8.0)).floor() as usize).max(1);
+            let items = self.library_items.clone();
+            for row in items.chunks(cols) {
+                ui.horizontal(|ui| {
+                    for item in row {
+                        let wanted = Vec2::new(cell, cell + 28.0);
+                        let (rect, response) = ui.allocate_exact_size(wanted, Sense::click());
+                        ui.painter()
+                            .rect_filled(rect, 4.0, color(theme::SURFACE_RAISED));
+                        if let Some(tex) = self.thumb_textures.get(&item.cache_key()) {
+                            let img = rect.shrink2(Vec2::new(4.0, 18.0));
+                            ui.painter().image(
+                                tex.id(),
+                                img,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "…",
+                                egui::FontId::proportional(18.0),
+                                color(theme::MUTED),
+                            );
+                        }
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 4.0, rect.bottom() - 14.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            truncate(&item.name, 14),
+                            egui::FontId::proportional(11.0),
+                            color(theme::TEXT),
+                        );
+                        if response.clicked() {
+                            open = Some(item.clone());
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+
+        // Prefetch missing thumbs (one per frame to stay responsive).
+        self.prefetch_one_thumb(ui.ctx());
+
+        if let Some(item) = open {
+            self.open_viewer(ui.ctx(), item);
         }
     }
 
@@ -496,19 +573,91 @@ impl GalleryApp {
         }
 
         ui.add_space(16.0);
-        if accent_button(ui, "Set up Tato connector", Vec2::new(220.0, TOUCH - 8.0)).clicked() {
-            self.toast =
-                "Run connector-tato --serve (AuthKey) or --mock; gallery talks over IPC only."
-                    .into();
-        }
+        ui.label(
+            RichText::new(
+                "Start connector-tato --mock or --serve in another terminal (same GALLERY_IPC_SECRET / ENDPOINT), then connect:",
+            )
+            .size(13.0)
+            .color(color(theme::MUTED)),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if accent_button(ui, "Connect Tato (IPC)", Vec2::new(200.0, TOUCH - 8.0)).clicked() {
+                self.connect_tato();
+            }
+            if quiet_button(ui, "How to run connector").clicked() {
+                self.toast =
+                    "connector-tato --mock (CI) or --serve (AuthKey). Gallery never reads authkey.bin."
+                        .into();
+            }
+        });
 
         if let Some(kind) = chosen {
             self.select_source(kind);
         }
         if let Some(kind) = setup {
-            self.toast = format!(
-                "{} is not connected yet. Use a separate connector process — gallery stays offline.",
-                kind.label()
+            if kind == SourceKind::Tato {
+                self.toast =
+                    "Tato uses a separate connector process. Click Connect Tato (IPC) after --mock/--serve."
+                        .into();
+            } else {
+                self.toast = format!(
+                    "{} is not connected yet. Use a separate connector process — gallery stays offline.",
+                    kind.label()
+                );
+            }
+        }
+    }
+
+    fn viewer_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if quiet_button(ui, "← Back").clicked() {
+                self.close_viewer();
+            }
+            ui.add_space(12.0);
+            let title = self
+                .viewer_item
+                .as_ref()
+                .map(|i| i.name.as_str())
+                .unwrap_or("Viewer");
+            ui.label(
+                RichText::new(title)
+                    .size(20.0)
+                    .color(color(theme::TEXT)),
+            );
+        });
+        ui.add_space(8.0);
+        if let Some(item) = &self.viewer_item {
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} bytes · rev {} · streamed from vault/RAM (no plaintext temp)",
+                    item.mime,
+                    item.size,
+                    if item.revision.is_empty() {
+                        "(none)"
+                    } else {
+                        &item.revision
+                    }
+                ))
+                .size(12.0)
+                .color(color(theme::MUTED)),
+            );
+        }
+        ui.add_space(12.0);
+
+        if let Some(tex) = &self.viewer_texture {
+            let avail = ui.available_size();
+            let size = tex.size_vec2();
+            let scale = (avail.x / size.x).min(avail.y / size.y).min(1.0);
+            let show = size * scale;
+            ui.centered_and_justified(|ui| {
+                ui.image((tex.id(), show));
+            });
+        } else {
+            ui.label(
+                RichText::new(&self.viewer_note)
+                    .size(14.0)
+                    .color(color(theme::MUTED)),
             );
         }
     }
@@ -692,8 +841,182 @@ impl GalleryApp {
             let _ = session.catalog().set_setting("active_source", kind.key());
             self.viewports.hydrate_from_session(kind, session);
         }
+        self.library_items.clear();
+        self.thumb_textures.clear();
         self.refresh_counts();
         self.toast = format!("Source: {}", kind.label());
+    }
+
+    fn ensure_library_items(&mut self) {
+        if !self.library_items.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        // Tato rows live under remote channels; local imports use channel 1.
+        let items = if self.source.is_local() {
+            session.catalog().list_media(Some(1), 200).unwrap_or_default()
+        } else {
+            session.catalog().list_media(None, 200).unwrap_or_default()
+                .into_iter()
+                .filter(|m| {
+                    // Exclude the local import channel when browsing Tato/Telegram.
+                    m.channel != 1 || self.source.is_local()
+                })
+                .collect()
+        };
+        self.library_items = items;
+    }
+
+    fn prefetch_one_thumb(&mut self, ctx: &egui::Context) {
+        let Some(item) = self
+            .library_items
+            .iter()
+            .find(|i| !self.thumb_textures.contains_key(&i.cache_key()))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let key = item.cache_key();
+        let bytes = match self
+            .media_cache
+            .thumbnail(&session, &mut VaultOnlyRemote, &item)
+        {
+            Ok(b) => Some(b),
+            Err(_) => match IpcRemote::connect_from_env() {
+                Ok(mut remote) => {
+                    let _ = remote.hydrate_channels_from_catalog(session.catalog());
+                    self.media_cache
+                        .thumbnail(&session, &mut remote, &item)
+                        .ok()
+                }
+                Err(_) => None,
+            },
+        };
+        self.session = Some(session);
+        if let Some(bytes) = bytes {
+            if let Some(tex) = texture_from_image_bytes(ctx, &format!("thumb-{key}"), &bytes) {
+                self.thumb_textures.insert(key, tex);
+            }
+        } else {
+            let img = ColorImage::new([1, 1], color(theme::SURFACE_RAISED));
+            let tex = ctx.load_texture(format!("thumb-miss-{key}"), img, TextureOptions::LINEAR);
+            self.thumb_textures.insert(key, tex);
+        }
+    }
+
+    fn connect_tato(&mut self) {
+        let Some(session) = self.session.take() else {
+            self.toast = "Unlock the vault first.".into();
+            return;
+        };
+        let mut remote = match IpcRemote::connect_from_env() {
+            Ok(r) => r,
+            Err(e) => {
+                self.session = Some(session);
+                self.toast = format!("IPC connect failed: {e}");
+                return;
+            }
+        };
+        let account = remote.account().to_string();
+        let sync = remote.sync_catalog(&session, &mut self.media_cache, 8);
+        match sync {
+            Ok((channels, media)) => {
+                let _ = session
+                    .catalog()
+                    .set_setting("active_source", SourceKind::Tato.key());
+                self.session = Some(session);
+                self.source = SourceKind::Tato;
+                self.library_items.clear();
+                self.thumb_textures.clear();
+                self.refresh_counts();
+                self.destination = Destination::Library;
+                self.overlay = Overlay::None;
+                self.toast = format!(
+                    "Connected as {account}: {channels} channel(s), {media} media; thumbs cached encrypted."
+                );
+            }
+            Err(e) => {
+                self.session = Some(session);
+                self.toast = format!("Sync failed: {e}");
+            }
+        }
+    }
+
+    fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
+        self.viewer_item = Some(item.clone());
+        self.viewer_texture = None;
+        self.viewer_note = "Loading from MediaCache (IPC → vault ciphertext → RAM decrypt)…".into();
+        self.overlay = Overlay::Viewer;
+
+        let Some(session) = self.session.take() else {
+            self.viewer_note = "Vault locked.".into();
+            return;
+        };
+
+        let blocks = item.chunks().max(1).min(8);
+        let load = match self
+            .media_cache
+            .fill_range(&session, &mut VaultOnlyRemote, &item, 0, blocks)
+            .and_then(|_| self.media_cache.read_all(&session, &mut VaultOnlyRemote, &item))
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => match IpcRemote::connect_from_env() {
+                Ok(mut remote) => {
+                    let _ = remote.hydrate_channels_from_catalog(session.catalog());
+                    self.media_cache
+                        .fill_range(&session, &mut remote, &item, 0, blocks)
+                        .and_then(|_| self.media_cache.read_all(&session, &mut remote, &item))
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e),
+            },
+        };
+
+        let chunks_dir = session.root().join("chunks");
+        self.session = Some(session);
+
+        match load {
+            Ok(bytes) => {
+                if let Ok(entries) = std::fs::read_dir(&chunks_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !(name.ends_with(".gcm") || name.ends_with(".part")) {
+                            self.viewer_note =
+                                format!("unexpected vault file {name} (expected .gcm only)");
+                        }
+                    }
+                }
+                if let Some(tex) = texture_from_image_bytes(ctx, "viewer", &bytes) {
+                    self.viewer_texture = Some(tex);
+                    self.viewer_note.clear();
+                } else if item.is_video() {
+                    self.viewer_note = format!(
+                        "Video: {} encrypted chunk(s) in vault/RAM. Still-image decode only in this phase; full video decode follows.",
+                        item.chunks()
+                    );
+                } else {
+                    self.viewer_note = format!(
+                        "Loaded {} bytes via decrypt-in-RAM (format not decoded as image).",
+                        bytes.len()
+                    );
+                }
+            }
+            Err(e) => self.viewer_note = format!("Playback failed: {e}"),
+        }
+    }
+
+    fn close_viewer(&mut self) {
+        self.overlay = Overlay::None;
+        self.viewer_item = None;
+        self.viewer_texture = None;
+        self.viewer_note.clear();
+        // Restore grid scroll position for this PC.
+        let _ = self.viewports.view(self.source, Destination::Library);
     }
 
     fn persist_active_viewport(&mut self) {
@@ -721,12 +1044,18 @@ impl GalleryApp {
         self.pin.clear();
         self.toast.clear();
         self.overlay = Overlay::None;
+        self.library_items.clear();
+        self.thumb_textures.clear();
+        self.media_cache.clear_memory();
+        self.viewer_item = None;
+        self.viewer_texture = None;
         self.status = "Vault locked. Enter PIN to unlock.".into();
         self.screen = Screen::Unlock;
     }
 
     fn run_action(&mut self, action: Action) {
         match action {
+            Action::ConnectTato => self.connect_tato(),
             Action::OpenImport => {
                 self.source = SourceKind::Local;
                 self.overlay = Overlay::Import;
@@ -744,6 +1073,69 @@ impl GalleryApp {
             }
         }
     }
+}
+
+/// Remote that never fetches — forces MediaCache to use vault/RAM only.
+struct VaultOnlyRemote;
+
+impl gallery_core::RemoteBytes for VaultOnlyRemote {
+    fn max_range(&self) -> u32 {
+        gallery_core::CHUNK_BYTES
+    }
+
+    fn thumbnail(
+        &mut self,
+        _item: &MediaItem,
+    ) -> gallery_core::Result<Vec<u8>> {
+        Err(VaultError::Catalog("vault-only".into()))
+    }
+
+    fn chunk(
+        &mut self,
+        _item: &MediaItem,
+        _index: u32,
+    ) -> gallery_core::Result<Vec<u8>> {
+        Err(VaultError::Catalog("vault-only".into()))
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let mut t = s.chars().take(max).collect::<String>();
+    if s.chars().count() > max {
+        t.push('…');
+    }
+    t
+}
+
+fn texture_from_image_bytes(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+) -> Option<TextureHandle> {
+    // JPEG only in this phase (mock fixture + typical Tato thumbs). No `image` crate —
+    // keeps the lockfile on rustc 1.85 without edition2024 transitive deps.
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    let rgba = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => pixels
+            .into_iter()
+            .flat_map(|y| [y, y, y, 255])
+            .collect::<Vec<_>>(),
+        jpeg_decoder::PixelFormat::L16 => return None,
+        jpeg_decoder::PixelFormat::RGB24 => pixels
+            .chunks(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect::<Vec<_>>(),
+        jpeg_decoder::PixelFormat::CMYK32 => return None,
+    };
+    if rgba.len() != w * h * 4 {
+        return None;
+    }
+    let color = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    Some(ctx.load_texture(name, color, TextureOptions::LINEAR))
 }
 
 fn empty_block(

@@ -136,6 +136,16 @@ impl VaultSession {
         Ok(Some(decrypt_chunk(&self.master, chunk_id, &sealed)?))
     }
 
+    /// True when a ciphertext blob exists for `chunk_id` (presence hint only).
+    pub fn has_chunk(&self, chunk_id: &str) -> bool {
+        self.store.path_for(chunk_id).is_file()
+    }
+
+    /// Drop a cached chunk (wrong revision / corrupt).
+    pub fn remove_chunk(&self, chunk_id: &str) -> Result<()> {
+        self.store.remove(chunk_id)
+    }
+
     /// Streaming decrypt-in-RAM: for each chunk id, decrypt one block and hand it to `on_block`.
     ///
     /// `on_block(index, plaintext)` — plaintext is dropped after the callback returns.
