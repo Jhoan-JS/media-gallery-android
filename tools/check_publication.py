@@ -6,7 +6,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN_PARTS = {
-    ".qa", ".gradle", "build", "dist", "desktop", "private", "evidence",
+    # Path segments that must not appear in the published tree.
+    # Native PC Gallery Lite source lives under desktop/ (tracked); keep
+    # forbidding binaries via FORBIDDEN_SUFFIXES (.exe/.dll/.zip/…).
+    ".qa", ".gradle", "build", "dist", "private", "evidence",
     "__pycache__", "node_modules",
 }
 FORBIDDEN_SUFFIXES = {
