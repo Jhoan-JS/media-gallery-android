@@ -2,17 +2,102 @@
 
 Windows + Linux Rust workspace for the native Gallery Lite port. Visual and
 navigation contracts come from the Android [`DESIGN.md`](../DESIGN.md)—this is
-not a redesign. The gallery process stays offline; connectors are separate
-binaries.
+not a redesign. The gallery process stays offline; connectors are a **separate**
+process (`gallery-connector`).
 
 Agents / Codex picking up UI work: see [`AGENTS.md`](AGENTS.md).
 
 | Crate | Binary | Role |
 | --- | --- | --- |
-| `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-256-GCM vault, PIN/passphrase key wrap |
-| `gallery-ui` | `gallery` | egui/eframe shell + PIN/strict unlock, session lock, MediaCache, Downloads, Sources → Connect Tato |
-| `gallery-ipc` | (lib) + `smoke_client` example | Length-prefixed IPC over UDS (Linux) / named pipes (Windows); mutual auth; auto IPC secret pairing |
-| `connector-tato` | `connector-tato` | Separate networked process; **embeds** tatotalk-cli; AuthKey + MTProto stay here |
+| `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-GCM vault, PIN/passphrase key wrap |
+| `gallery-ui` | `gallery` | egui/eframe shell; may **spawn** `gallery-connector` (never embeds network) |
+| `gallery-ipc` | (lib) + `smoke_client` example | Length-prefixed IPC over UDS (Linux) / named pipes (Windows); mutual auth; auto IPC secret |
+| `gallery-connector` | `gallery-connector` | Networked process; Tato source today (embeds tatotalk-cli); Telegram later in the same binary |
+
+**Rename:** `connector-tato` → `gallery-connector` (crate + binary). Old target name removed (no alias).
+
+## Daily use (Windows cmd + PowerShell)
+
+Normal path: build once, run **only** `gallery`. Defaults cover IPC + secret. On
+**Sources → Connect Tato**, gallery reuses a live connector if one is already
+listening; otherwise it starts `gallery-connector --serve` from next to
+`gallery.exe`, `PATH`, or `GALLERY_CONNECTOR`. Gallery kills only a child **it**
+started (never an externally started connector).
+
+Default IPC when `GALLERY_IPC_ENDPOINT` is unset:
+
+- Windows: `\\.\pipe\gallery-lite`
+- Linux: `/tmp/gallery-lite.sock`
+
+Auto `ipc.secret` pairing is unchanged (no manual secret for daily use).
+
+### Example tree
+
+```text
+C:\Users\jmarte\Desktop\media-gallery-android\desktop
+```
+
+### PowerShell (recommended)
+
+```powershell
+cd C:\Users\jmarte\Desktop\media-gallery-android\desktop
+cargo build -p gallery-ui -p gallery-connector
+# Daily: one process — gallery brings up the connector with defaults
+.\target\debug\gallery.exe
+# Or release:
+# cargo build --release -p gallery-ui -p gallery-connector
+# .\target\release\gallery.exe
+```
+
+Unlock the vault → **Sources** → **Connect Tato**. Live Tato needs AuthKey
+visible to the connector (`gallery-connector --authkey-check`). Gallery never
+opens `authkey.bin`.
+
+### cmd.exe
+
+```bat
+cd /d C:\Users\jmarte\Desktop\media-gallery-android\desktop
+cargo build -p gallery-ui -p gallery-connector
+target\debug\gallery.exe
+```
+
+Optional overrides (not needed daily):
+
+| Env | Purpose |
+| --- | --- |
+| `GALLERY_CONNECTOR` | Full path to `gallery-connector.exe` |
+| `GALLERY_IPC_ENDPOINT` | Override default pipe / socket |
+| `GALLERY_IPC_SECRET` / `GALLERY_IPC_SECRET_FILE` | CI / secret override |
+| `GALLERY_VAULT` | Vault directory |
+| `TATOTALK_HOME` | Connector-only AuthKey dir |
+
+## Manual two-process / mock (CI)
+
+For CI or when you want `--mock` (no AuthKey / no DC traffic), start the
+connector yourself. Gallery will detect it and **will not** kill it on exit.
+
+```powershell
+cd C:\Users\jmarte\Desktop\media-gallery-android\desktop
+# Optional smoke endpoint (otherwise both use the daily default):
+# $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-smoke"
+
+# Terminal 1
+cargo run -p gallery-connector -- --mock
+
+# Terminal 2
+cargo run -p gallery-ui
+```
+
+Linux mock:
+
+```sh
+cd desktop
+# export GALLERY_IPC_ENDPOINT="/tmp/gallery-lite-smoke.sock"   # optional
+cargo run -p gallery-connector -- --mock &
+sleep 0.3
+cargo run -p gallery-ui
+# or: cargo run -p gallery-ipc --example smoke_client
+```
 
 ## Thumbs / chunks / playback
 
@@ -27,7 +112,7 @@ Lite `MediaCache` + `BufferedMediaSource` live in `gallery-core` (Android Lite p
 - Revisions isolate cache keys the same way Android `Item.cacheKey()` / `Source` do
 - Connect / thumbs / viewer / download steps run off the egui thread so the shell stays responsive
 
-Gallery stays offline; only `connector-tato` dials out. Build needs **nasm** + a C++ toolchain
+Gallery stays offline; only `gallery-connector` dials out. Build needs **nasm** + a C++ toolchain
 (OpenH264 `source` feature) in addition to the SQLCipher deps.
 
 ## Downloads / resume
@@ -55,7 +140,7 @@ Offline queue mirrors Android Lite `DownloadService` / Downloads tab:
 
 ### Auto IPC secret
 
-Gallery and `connector-tato` share a per-install secret without manual `$env`:
+Gallery and `gallery-connector` share a per-install secret without manual `$env`:
 
 1. `GALLERY_IPC_SECRET` (64 hex) if set — CI / override
 2. Else load-or-create `%LOCALAPPDATA%\GalleryLite\ipc.secret` (Windows) / `~/.local/share/gallery-lite/ipc.secret` (Linux), or `{GALLERY_VAULT}/ipc.secret`
@@ -67,6 +152,11 @@ See [packaging/network-isolation.md](packaging/network-isolation.md):
 
 - Linux: `PrivateNetwork=yes` / `scripts/isolate-gallery-linux.sh` (`unshare -n`)
 - Windows: `scripts/isolate-gallery-windows.ps1` (outbound firewall block for `gallery.exe`)
+
+When using Linux `PrivateNetwork` / `unshare -n`, start `gallery-connector` in a
+**normal** (networked) shell first — a child spawned from an isolated gallery
+would inherit the empty netns. Windows firewall blocks only `gallery.exe`, so
+spawned `gallery-connector.exe` stays unrestricted.
 
 Default vault path:
 
@@ -82,21 +172,23 @@ On Linux, also install the usual egui/winit system packages (X11/Wayland + `libx
 ```sh
 cd desktop
 cargo test --workspace
-cargo build -p gallery-ui -p connector-tato
+cargo build -p gallery-ui -p gallery-connector
 ```
 
 Release:
 
 ```sh
-cargo build --release -p gallery-ui -p connector-tato
+cargo build --release -p gallery-ui -p gallery-connector
 ```
 
-## connector-tato (embedded tatotalk-cli)
+## gallery-connector (embedded tatotalk-cli for Tato)
 
-`connector-tato` is the **only** process that may dial Tato DCs or open `authkey.bin`.
-It links [tatotalk-cli](https://github.com/Jhoan-JS/tatotalk-cli) as a Cargo git
-dependency (not a PATH spawn). The gallery binary talks **only** over gallery-ipc
-(UDS / named pipe) and never reads AuthKey or links MTProto/network crates.
+`gallery-connector` is the **only** process that may dial Tato DCs or open
+`authkey.bin`. It links [tatotalk-cli](https://github.com/Jhoan-JS/tatotalk-cli)
+as a Cargo git dependency (not a PATH spawn of the CLI). Source plugins live
+under `gallery-connector/src/sources/` (Tato first; Telegram later). The gallery
+binary talks **only** over gallery-ipc and never reads AuthKey or links
+MTProto/network crates.
 
 | IPC op | CLI mapping (as far as CLI supports) |
 | --- | --- |
@@ -115,39 +207,10 @@ Load order (same as tatotalk-cli):
 3. Windows lab fallback: `%LOCALAPPDATA%\tatotalk-lab\authkey.bin`
 
 ```powershell
-cargo run -p connector-tato -- --authkey-check
+cargo run -p gallery-connector -- --authkey-check
 ```
 
-## IPC mock smoke (CI / no AuthKey)
-
-No AuthKey and no DC traffic — fixture handler answers identity / capabilities /
-channels / page / thumb / range. **IPC secret is auto-paired** (no manual env).
-
-```powershell
-cd desktop
-$env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-smoke"
-# Optional CI override only:
-# $env:GALLERY_IPC_SECRET = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Max 256) })
-
-# Terminal 1 — mock connector (creates/loads ipc.secret automatically)
-cargo run -p connector-tato -- --mock
-
-# Terminal 2 — gallery-side client (same endpoint; same auto secret)
-cargo run -p gallery-ipc --example smoke_client
-```
-
-Expect `smoke OK`, two demo channels, and mock page/thumb/range counts.
-A wrong `GALLERY_IPC_SECRET` override must fail auth. (`--ipc-smoke` ≡ `--mock`.)
-
-### Linux mock
-
-```sh
-cd desktop
-export GALLERY_IPC_ENDPOINT="/tmp/gallery-lite-smoke.sock"
-cargo run -p connector-tato -- --mock &
-sleep 0.3
-cargo run -p gallery-ipc --example smoke_client
-```
+Default (no args) and `--serve` start the live Tato IPC server. `--mock` is CI/dev only.
 
 ## Windows live smoke (optional AuthKey)
 
@@ -165,40 +228,32 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
 3. Confirm the connector sees it (never prints key bytes):
 
    ```powershell
-   cd desktop
-   cargo run -p connector-tato -- --authkey-check
+   cd C:\Users\jmarte\Desktop\media-gallery-android\desktop
+   cargo run -p gallery-connector -- --authkey-check
    ```
 
-4. Start the live connector and gallery-side client (secret auto-pairs):
+4. Daily path (gallery spawns connector):
 
    ```powershell
-   $env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-tato"
-   # optional: $env:TATOTALK_HOME = "D:\path\to\tatotalk-data"
+   cargo build -p gallery-ui -p gallery-connector
+   .\target\debug\gallery.exe
+   # Unlock → Sources → Connect Tato
+   ```
 
+   Or manual two-process live:
+
+   ```powershell
    # Terminal 1
-   cargo run -p connector-tato -- --serve
-
-   # Terminal 2 (same endpoint)
-   cargo run -p gallery-ipc --example smoke_client
-   ```
-
-5. Run the gallery UI (same endpoint; auto IPC secret — gallery never opens
-   `TATOTALK_HOME` or `authkey.bin`):
-
-   ```powershell
+   cargo run -p gallery-connector -- --serve
+   # Terminal 2
    cargo run -p gallery-ui
    ```
-
-   Unlock vault → **Sources** → **Connect Tato** → Library grid shows thumbs →
-   open an item for decrypt-in-RAM playback. Or use `--mock` instead of `--serve`
-   when no AuthKey is available (see below).
 
 If `--serve` fails with missing AuthKey or `SESSION_REVOKED`, try another key
 candidate (`extract-authkey.py --save --index N`) or set `TATOTALK_HOME`.
 
 ## Windows smoke (video decode + DESIGN.md UI + lock/strict)
 
-Two terminals; **no manual secret** (auto file under `%LOCALAPPDATA%\GalleryLite\`).
 Goal: real H.264 decode/playback from progressive 128 KiB chunks, UI matches DESIGN.md
 tokens (rail / Library / full viewer), lock/strict still work, no plaintext temps.
 
@@ -206,22 +261,21 @@ tokens (rail / Library / full viewer), lock/strict still work, no plaintext temp
 deps unchanged.
 
 ```powershell
-cd desktop
-$env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-thumbs"
-$env:GALLERY_VAULT = "D:\tmp\gallery-vault-video"   # optional portable vault
+cd C:\Users\jmarte\Desktop\media-gallery-android\desktop
+cargo build -p gallery-ui -p gallery-connector
 
-# Terminal 1 — pick ONE:
-cargo run -p connector-tato -- --mock          # no AuthKey / CI
-# cargo run -p connector-tato -- --serve       # real AuthKey (after --authkey-check)
+# Daily (AuthKey present): just gallery
+.\target\debug\gallery.exe
 
-# Terminal 2
-cargo run -p gallery-ui
+# Or mock CI path (two terminals):
+# cargo run -p gallery-connector -- --mock
+# cargo run -p gallery-ui
 ```
 
 1. Create vault with a PIN (optionally enable strict passphrase ≥20 chars on create).
 2. Wide window: **rail** shows Library / Saved / Downloads / Sources (selected = `#303A29`); titles 24 sp.
 3. **Settings** → lock on minimize / idle → **Save lock options** (optional strict enable).
-4. **Sources** → **Connect Tato** (auto secret; UI stays interactive while sync runs).
+4. **Sources** → **Connect Tato** (auto secret; spawns connector if needed; UI stays interactive while sync runs).
 5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbnails load asynchronously. Search for `demo`, select **Filters → Videos only → Done**, then clear the filter to see images again.
 6. Open **demo.png** → viewer shows the decoded image.
 7. Open **demo-stream.mp4** → first decoded frame appears quickly; vault has only the chunks touched so far (`*.gcm`). Use **Play** / scrubber / **Restart**; **Back** or **Esc** cancels decode and restores the grid. Confirm motion (not a still poster-only stub).
@@ -232,7 +286,7 @@ cargo run -p gallery-ui
 
 ## Windows downloads smoke (AuthKey **or** mock)
 
-Same two-terminal setup as above (keep connector running; secret stays auto-paired).
+Same daily or two-terminal setup as above (keep a mock connector running if using `--mock`).
 
 1. **Sources** → **Connect Tato** → open a Library tile.
 2. In the viewer click **Save offline** → rail **Downloads** shows the queue row with % / size.
@@ -249,7 +303,8 @@ Or after a release build, run `target\release\gallery.exe`. See
 
 ```sh
 cd desktop
-cargo run -p gallery-ui
+cargo build -p gallery-ui -p gallery-connector
+./target/debug/gallery
 ```
 
 ## No-network check
@@ -265,4 +320,4 @@ enable the optional `links` feature (`webbrowser`), which only hands URLs to
 the OS browser—it is not an in-process HTTP or MTProto client. OS firewall /
 `PrivateNetwork` isolation is documented in
 [packaging/network-isolation.md](packaging/network-isolation.md).
-Networking belongs only in `connector-*` binaries.
+Networking belongs only in `gallery-connector` (and future plugins inside it).

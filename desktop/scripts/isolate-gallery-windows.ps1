@@ -46,5 +46,5 @@ New-NetFirewallRule `
     | Out-Null
 
 Write-Host "Created outbound block for: $full"
-Write-Host "Allow connector-tato.exe separately (no block rule)."
+Write-Host "Allow gallery-connector.exe separately (no block rule)."
 Write-Host "See packaging/network-isolation.md"

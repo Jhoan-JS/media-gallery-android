@@ -4,9 +4,9 @@ members = [
     "gallery-core",
     "gallery-ui",
     "gallery-ipc",
-    "connector-tato",
+    "gallery-connector",
 ]
-default-members = ["gallery-ui", "connector-tato"]
+default-members = ["gallery-ui", "gallery-connector"]
 
 [workspace.package]
 edition = "2021"

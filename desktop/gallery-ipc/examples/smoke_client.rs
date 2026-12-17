@@ -3,7 +3,7 @@
 //! ```text
 //! # terminal 1 — auto IPC secret (or set GALLERY_IPC_SECRET to override)
 //! export GALLERY_IPC_ENDPOINT=/tmp/gallery-lite-smoke.sock   # or omit for default
-//! cargo run -p connector-tato -- --ipc-smoke
+//! cargo run -p gallery-connector -- --ipc-smoke
 //!
 //! # terminal 2 (same endpoint; secret auto-paired)
 //! cargo run -p gallery-ipc --example smoke_client

@@ -741,17 +741,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "connector-tato"
-version = "0.1.0"
-dependencies = [
- "gallery-core",
- "gallery-ipc",
- "hex",
- "serde_json",
- "tatotalk-cli",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1296,6 +1285,17 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gallery-connector"
+version = "0.1.0"
+dependencies = [
+ "gallery-core",
+ "gallery-ipc",
+ "hex",
+ "serde_json",
+ "tatotalk-cli",
 ]
 
 [[package]]

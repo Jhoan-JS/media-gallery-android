@@ -1,20 +1,21 @@
-//! Tato connector — separate networked process.
+//! Gallery connector — separate networked process for Gallery Lite.
 //!
-//! Embeds `tatotalk-cli` (AuthKey + MTProto). Speaks only gallery-ipc to the
-//! gallery binary; the gallery never reads AuthKey or links MTProto/network.
+//! Hosts source plugins behind one IPC surface (see [`sources`]). Tato is first;
+//! Telegram plugs in later without renaming this binary again.
+//!
+//! **Rename note:** previously `connector-tato` / `connector-tato.exe`. That
+//! target name is removed (clean rename, no alias).
 //!
 //! Modes:
+//! - (default) / `--serve` — live AuthKey-backed Tato server (daily use)
 //! - `--mock` / `--ipc-smoke` — fixture server (CI / no secrets)
-//! - `--serve` — live AuthKey-backed server (optional real smoke)
-//! - (default) print usage + AuthKey search paths
+//! - `--authkey-check` — print AuthKey search paths (no key bytes)
 
-mod authkey;
-mod media_loc;
-mod tato;
+mod sources;
 
 use gallery_ipc::{
-    default_secret_path, resolve_install_secret, Capabilities, ConnectorServer, InstallSecret,
-    IpcError, SmokeHandler, PROTOCOL_VERSION,
+    default_endpoint, default_secret_path, resolve_install_secret, Capabilities, ConnectorServer,
+    InstallSecret, IpcError, SmokeHandler, PROTOCOL_VERSION,
 };
 use std::env;
 use std::process::ExitCode;
@@ -28,36 +29,44 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--mock" || a == "--ipc-smoke") {
         return run_mock();
     }
-    if args.iter().any(|a| a == "--serve") {
-        return run_serve();
-    }
     if args.iter().any(|a| a == "--authkey-check") {
         return run_authkey_check();
     }
+    // Default and `--serve`: live Tato (daily path when gallery spawns us).
+    if args.len() == 1 || args.iter().any(|a| a == "--serve") {
+        return run_serve();
+    }
 
+    eprintln!("unknown arguments: {:?}", &args[1..]);
     print_help();
-    ExitCode::SUCCESS
+    ExitCode::FAILURE
 }
 
 fn print_help() {
     let caps = Capabilities::default();
-    println!("connector-tato — TatoTalk bridge for Gallery Lite (separate process)");
+    println!("gallery-connector — Gallery Lite networked sources (separate process)");
+    println!("  was: connector-tato (target renamed; no alias)");
     println!("  gallery IPC protocol: {PROTOCOL_VERSION}");
     println!(
         "  capabilities: protocol={}, max_range={}, rpc_block={}",
         caps.protocol, caps.max_range, caps.rpc_block
     );
+    println!("  sources: tato (live); telegram (later)");
     println!();
     println!("Usage:");
-    println!("  connector-tato --mock|--ipc-smoke   fixture IPC (no AuthKey / no network)");
-    println!("  connector-tato --serve              live IPC using AuthKey + embedded tatotalk-cli");
-    println!("  connector-tato --authkey-check      print AuthKey search paths (no key bytes)");
+    println!("  gallery-connector                 live Tato IPC (default; AuthKey + embedded tatotalk-cli)");
+    println!("  gallery-connector --serve         same as default");
+    println!("  gallery-connector --mock|--ipc-smoke   fixture IPC (no AuthKey / no network)");
+    println!("  gallery-connector --authkey-check print AuthKey search paths (no key bytes)");
     println!();
     println!("Env:");
     println!("  GALLERY_IPC_SECRET      optional override (64 hex chars)");
     println!("  GALLERY_IPC_SECRET_FILE optional path (default: auto-managed pairing file)");
-    println!("  GALLERY_IPC_ENDPOINT    optional UDS path or \\\\.\\pipe\\name");
+    println!("  GALLERY_IPC_ENDPOINT    optional; default Windows \\\\.\\pipe\\gallery-lite,");
+    println!("                          Linux /tmp/gallery-lite.sock");
     println!("  TATOTALK_HOME           optional data dir containing authkey.bin");
+    println!();
+    println!("Default endpoint (when GALLERY_IPC_ENDPOINT unset): {}", default_endpoint());
     println!();
     println!("IPC secret (auto):");
     println!("  First run generates and stores a shared secret at:");
@@ -65,7 +74,7 @@ fn print_help() {
     println!("  Gallery and connector both load/create that file — no manual $env needed.");
     println!();
     println!("AuthKey load order (connector-only; gallery never opens these):");
-    println!("  {}", authkey::describe_search());
+    println!("  {}", sources::authkey::describe_search());
     println!();
     println!("Windows AuthKey extract (once, while desktop signed in):");
     println!("  python <tatotalk-cli>/scripts/extract-authkey.py --save");
@@ -93,7 +102,7 @@ fn run_mock() -> ExitCode {
         }
     };
 
-    println!("connector-tato mock IPC server listening");
+    println!("gallery-connector mock IPC server listening");
     println!("  endpoint: {}", server.endpoint());
     println!("  serving fixture identity/capabilities/channels/page/thumb/range (no network)");
     println!("  accepting sessions until killed (gallery may reconnect for thumbs/chunks)");
@@ -121,16 +130,16 @@ fn run_serve() -> ExitCode {
         Err(c) => return c,
     };
 
-    if !authkey::authkey_present() {
-        eprintln!("AuthKey not found ({})", authkey::describe_search());
+    if !sources::authkey::authkey_present() {
+        eprintln!("AuthKey not found ({})", sources::authkey::describe_search());
         eprintln!("Extract on Windows: python scripts/extract-authkey.py --save");
         eprintln!("Or set TATOTALK_HOME to a directory with a 256-byte authkey.bin");
-        eprintln!("For CI without secrets: connector-tato --mock");
+        eprintln!("For CI without secrets: gallery-connector --mock");
         return ExitCode::FAILURE;
     }
 
-    println!("connecting with embedded tatotalk-cli…");
-    let mut handler = match tato::TatoHandler::connect(25) {
+    println!("connecting Tato with embedded tatotalk-cli…");
+    let mut handler = match sources::tato::TatoHandler::connect(25) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("MTProto connect failed: {e}");
@@ -148,7 +157,7 @@ fn run_serve() -> ExitCode {
         }
     };
 
-    println!("connector-tato live IPC server listening");
+    println!("gallery-connector live IPC server listening (source: tato)");
     println!("  endpoint: {}", server.endpoint());
     println!("  gallery talks over IPC only; AuthKey stays in this process");
 
@@ -168,8 +177,8 @@ fn run_serve() -> ExitCode {
 }
 
 fn run_authkey_check() -> ExitCode {
-    println!("AuthKey search ({})", authkey::describe_search());
-    if authkey::authkey_present() {
+    println!("AuthKey search ({})", sources::authkey::describe_search());
+    if sources::authkey::authkey_present() {
         println!("status: present (256-byte file found; bytes not printed)");
         ExitCode::SUCCESS
     } else {

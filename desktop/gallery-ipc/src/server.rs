@@ -1,4 +1,4 @@
-//! Connector-side IPC server helpers (used by connector-tato smoke stub).
+//! Connector-side IPC server helpers (used by gallery-connector).
 
 use crate::auth::{
     connector_proof, fresh_challenge, verify_gallery_proof, InstallSecret,

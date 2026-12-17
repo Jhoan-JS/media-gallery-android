@@ -54,8 +54,8 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-      - name: Build gallery + connector-tato
-        run: cargo build -p gallery-ui -p connector-tato
+      - name: Build gallery + gallery-connector
+        run: cargo build -p gallery-ui -p gallery-connector
 
       - name: Check gallery crates stay offline
         shell: bash

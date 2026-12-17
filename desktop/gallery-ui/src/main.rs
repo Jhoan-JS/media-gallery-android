@@ -4,6 +4,7 @@
 //! stay out of this binary; connectors are separate processes. Thumbs / chunks
 //! arrive over gallery-ipc only (MediaCache decrypts in RAM).
 
+mod connector_spawn;
 mod icons;
 mod ipc_bridge;
 mod media_jobs;
