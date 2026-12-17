@@ -218,7 +218,9 @@ impl MediaJobs {
 
     pub fn seek_video(&self, position_ms: u64) {
         if let Some(video) = &self.video {
-            video.lock().expect("video mailbox").seek = Some(position_ms);
+            let mut mailbox = video.lock().expect("video mailbox");
+            mailbox.seek = Some(position_ms);
+            mailbox.update = None;
         }
     }
 
@@ -623,9 +625,10 @@ fn play_video(
                 "timed out waiting for the first video frame",
             )));
         }
-        let is_ended = player.is_ended();
         let mut mailbox = mailbox.lock().expect("video mailbox");
-        if is_ended && !ended && mailbox.seek.is_none() {
+        let seeking = requested_seek.is_some() || mailbox.seek.is_some() || player.is_seeking();
+        let is_ended = !seeking && player.is_ended();
+        if is_ended && !ended {
             mailbox.playing = false;
             applied_playing = false;
         }
@@ -638,7 +641,7 @@ fn play_video(
             frame,
             position_ms: player.position_ms(),
             duration_ms: player.duration_ms(),
-            buffering: requested_seek.is_some() || player.is_buffering() || player.is_seeking(),
+            buffering: seeking || player.is_buffering(),
             ended,
         });
         drop(mailbox);
@@ -875,6 +878,13 @@ mod tests {
         );
         jobs.set_video_playing(true);
         wait_video(&mut jobs, |u| u.position_ms > still_paused + 100);
+        jobs.seek_video(7_500);
+        wait_video(&mut jobs, |u| u.ended);
+        jobs.seek_video(0);
+        jobs.set_video_playing(true);
+        wait_video(&mut jobs, |u| {
+            !u.ended && !u.buffering && (100..1_500).contains(&u.position_ms)
+        });
         jobs.cancel_viewer();
         let deadline = Instant::now() + Duration::from_secs(5);
         while jobs.viewer_busy() && Instant::now() < deadline {
