@@ -152,7 +152,13 @@ impl MediaJobs {
         media_cache: MediaCache,
         item: MediaItem,
     ) -> JobGen {
+        // Caller must wait until `!viewer_busy()` so the previous worker can
+        // reclaim VaultSession via Done. Soft-cancel only arms the cancel flag.
         self.cancel_viewer();
+        debug_assert!(
+            self.viewer_rx.is_none(),
+            "open_viewer while a previous viewer job still holds the session"
+        );
         let generation = self.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let cancel = Arc::new(AtomicBool::new(false));
         self.viewer_cancel = Some(Arc::clone(&cancel));
@@ -164,12 +170,25 @@ impl MediaJobs {
         generation
     }
 
+    /// Ask the viewer worker to stop. Keeps `viewer_rx` so [`ViewerOutcome::Done`]
+    /// can return `VaultSession` + `MediaCache` to the UI thread.
+    ///
+    /// Dropping the receiver here used to leak the session: the shell then saw
+    /// `session == None` while still unlocked and mis-labeled it "Vault locked."
     pub fn cancel_viewer(&mut self) {
+        if let Some(c) = &self.viewer_cancel {
+            c.store(true, Ordering::Release);
+        }
+        self.viewer_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Drop the viewer receiver without reclaiming — only for real vault lock /
+    /// shutdown where the in-RAM key is discarded anyway.
+    pub fn discard_viewer(&mut self) {
         if let Some(c) = self.viewer_cancel.take() {
             c.store(true, Ordering::Release);
         }
         self.viewer_gen.fetch_add(1, Ordering::AcqRel);
-        // Drop receiver — worker still returns session via a send that may fail; see reclaim.
         self.viewer_rx = None;
     }
 
@@ -460,7 +479,12 @@ pub fn start_video_seek(
     item: MediaItem,
     target_ms: u64,
 ) -> JobGen {
+    // Caller must wait until `!viewer_busy()` so the prior job can reclaim.
     jobs.cancel_viewer();
+    debug_assert!(
+        jobs.viewer_rx.is_none(),
+        "start_video_seek while a previous viewer job still holds the session"
+    );
     let generation = jobs.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let cancel = Arc::new(AtomicBool::new(false));
     jobs.viewer_cancel = Some(Arc::clone(&cancel));
@@ -532,7 +556,12 @@ pub fn start_video_play(
     item: MediaItem,
     from_ms: u64,
 ) -> JobGen {
+    // Caller must wait until `!viewer_busy()` so the prior job can reclaim.
     jobs.cancel_viewer();
+    debug_assert!(
+        jobs.viewer_rx.is_none(),
+        "start_video_play while a previous viewer job still holds the session"
+    );
     let generation = jobs.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let cancel = Arc::new(AtomicBool::new(false));
     jobs.viewer_cancel = Some(Arc::clone(&cancel));
@@ -803,5 +832,83 @@ impl gallery_core::RemoteBytes for VaultOnlyRemote {
         _index: u32,
     ) -> gallery_core::Result<Vec<u8>> {
         Err(gallery_core::VaultError::Catalog("vault-only".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn sample_item() -> MediaItem {
+        MediaItem {
+            id: 1,
+            channel: 1,
+            name: "photo.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: 100,
+            date: 0,
+            width: 1,
+            height: 1,
+            duration: 0,
+            revision: "r1".into(),
+            content_key: String::new(),
+        }
+    }
+
+    fn temp_session() -> (std::path::PathBuf, VaultSession) {
+        let dir = std::env::temp_dir().join(format!(
+            "gallery-ui-viewer-reclaim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = VaultSession::create(&dir, b"4242", None).unwrap();
+        (dir, session)
+    }
+
+    #[test]
+    fn cancel_viewer_keeps_rx_so_session_is_reclaimed() {
+        let (dir, session) = temp_session();
+        let mut jobs = MediaJobs::new();
+        let _ = jobs.open_viewer(session, MediaCache::memory_only(), sample_item());
+        assert!(jobs.viewer_busy());
+        jobs.cancel_viewer();
+        // Soft cancel must not drop the receiver — that was the leave-video leak.
+        assert!(
+            jobs.viewer_busy(),
+            "cancel_viewer must keep viewer_rx for VaultSession reclaim"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reclaimed = false;
+        while Instant::now() < deadline {
+            match jobs.poll_viewer() {
+                Some(ViewerOutcome::Done { session, .. }) => {
+                    let _ = session.catalog().setting("reclaim");
+                    reclaimed = true;
+                    break;
+                }
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(reclaimed, "cancelled viewer must return VaultSession via Done");
+        assert!(!jobs.viewer_busy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_viewer_drops_rx_for_real_lock() {
+        let (dir, session) = temp_session();
+        let mut jobs = MediaJobs::new();
+        let _ = jobs.open_viewer(session, MediaCache::memory_only(), sample_item());
+        assert!(jobs.viewer_busy());
+        jobs.discard_viewer();
+        assert!(!jobs.viewer_busy());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
