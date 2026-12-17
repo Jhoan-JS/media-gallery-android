@@ -104,12 +104,7 @@ impl MediaJobs {
         self.viewer_rx.is_some()
     }
 
-    pub fn start_thumb(
-        &mut self,
-        session: VaultSession,
-        media_cache: MediaCache,
-        item: MediaItem,
-    ) {
+    pub fn start_thumb(&mut self, session: VaultSession, media_cache: MediaCache, item: MediaItem) {
         if self.thumb_busy {
             // Caller keeps session; we only start when idle.
             return;
@@ -366,7 +361,8 @@ fn run_viewer_job(
         Err(e) => {
             // Vault-only fallback for offline images.
             let buf = BufferedMediaSource::new(item.clone());
-            match buf.prepare(&session, &mut cache, &mut VaultOnlyRemote)
+            match buf
+                .prepare(&session, &mut cache, &mut VaultOnlyRemote)
                 .and_then(|_| cache.read_all(&session, &mut VaultOnlyRemote, &item))
             {
                 Ok(bytes) => match decode_rgba(&bytes) {
@@ -454,7 +450,10 @@ fn run_video_job(
     //
     // Android ViewerActivity shows a small indeterminate spinner — not a
     // "Preparing video…" stall label — until the first rendered frame.
-    let mut remote = open_remote(&session).ok();
+    // A cache miss dials the connector (and redials if that session is refused).
+    // VaultOnlyRemote is offline-only; using it here killed playback at the
+    // first uncached sample with `catalog error: vault-only`.
+    let mut remote = live_remote(&session);
     let _ = tx.send(ViewerOutcome::VideoProgress {
         generation,
         note: String::new(),
@@ -463,7 +462,7 @@ fn run_video_job(
         duration_ms: u64::from(item.duration).saturating_mul(1000),
     });
 
-    if let Err(e) = ensure_prepared(&session, &mut cache, remote.as_mut(), &item) {
+    if let Err(e) = ensure_prepared(&session, &mut cache, &mut remote, &item) {
         send_done(session, cache, ViewerResult::Failed(e));
         return;
     }
@@ -480,28 +479,16 @@ fn run_video_job(
         duration_ms: u64::from(item.duration).saturating_mul(1000),
     });
 
-    let result = match remote.as_mut() {
-        Some(r) => play_video_loop(
-            &session,
-            &mut cache,
-            r,
-            &item,
-            Arc::clone(&cancel),
-            0,
-            &tx,
-            generation,
-        ),
-        None => play_video_loop(
-            &session,
-            &mut cache,
-            &mut VaultOnlyRemote,
-            &item,
-            Arc::clone(&cancel),
-            0,
-            &tx,
-            generation,
-        ),
-    };
+    let result = play_video_loop(
+        &session,
+        &mut cache,
+        &mut remote,
+        &item,
+        Arc::clone(&cancel),
+        0,
+        &tx,
+        generation,
+    );
 
     let buffered = count_buffered(&cache, &session, &item);
     match result {
@@ -555,11 +542,11 @@ pub fn start_video_seek(
             });
             return;
         }
-        let mut remote = open_remote(&session).ok();
-        let decoded = decode_video_at(
+        let mut remote = live_remote(&session);
+        let decoded = decode_video_at_inner(
             &session,
             &mut cache,
-            remote.as_mut(),
+            &mut remote,
             &item,
             Arc::clone(&cancel),
             target_ms,
@@ -633,13 +620,10 @@ pub fn start_video_play(
             return;
         }
 
-        let mut remote = match open_remote(&session) {
-            Ok(r) => Some(r),
-            Err(_) => None,
-        };
+        let mut remote = live_remote(&session);
 
         // Skip IPC/vault re-fetch when open already primed chunk 0 (avoid double-prepare).
-        if let Err(e) = ensure_prepared(&session, &mut cache, remote.as_mut(), &item) {
+        if let Err(e) = ensure_prepared(&session, &mut cache, &mut remote, &item) {
             let _ = tx.send(ViewerOutcome::Done {
                 generation,
                 session,
@@ -649,28 +633,16 @@ pub fn start_video_play(
             return;
         }
 
-        let result = match remote.as_mut() {
-            Some(r) => play_video_loop(
-                &session,
-                &mut cache,
-                r,
-                &item,
-                Arc::clone(&cancel),
-                from_ms,
-                &tx,
-                generation,
-            ),
-            None => play_video_loop(
-                &session,
-                &mut cache,
-                &mut VaultOnlyRemote,
-                &item,
-                Arc::clone(&cancel),
-                from_ms,
-                &tx,
-                generation,
-            ),
-        };
+        let result = play_video_loop(
+            &session,
+            &mut cache,
+            &mut remote,
+            &item,
+            Arc::clone(&cancel),
+            from_ms,
+            &tx,
+            generation,
+        );
 
         let buffered = count_buffered(&cache, &session, &item);
         match result {
@@ -683,7 +655,10 @@ pub fn start_video_play(
                         frame: None,
                         pts_ms,
                         duration_ms,
-                        note: format!("Paused/ended · {pts_ms} ms · {buffered}/{} chunks", item.chunks()),
+                        note: format!(
+                            "Paused/ended · {pts_ms} ms · {buffered}/{} chunks",
+                            item.chunks()
+                        ),
                         buffered_chunks: buffered,
                     },
                 });
@@ -699,33 +674,6 @@ pub fn start_video_play(
         }
     });
     generation
-}
-
-fn decode_video_at(
-    session: &VaultSession,
-    cache: &mut MediaCache,
-    remote: Option<&mut IpcRemote>,
-    item: &MediaItem,
-    cancel: Arc<AtomicBool>,
-    target_ms: u64,
-    do_seek: bool,
-    tx: &Sender<ViewerOutcome>,
-    generation: JobGen,
-) -> std::result::Result<(RgbaImage, u64, u64, u32), String> {
-    match remote {
-        Some(r) => decode_video_at_inner(session, cache, r, item, cancel, target_ms, do_seek, tx, generation),
-        None => decode_video_at_inner(
-            session,
-            cache,
-            &mut VaultOnlyRemote,
-            item,
-            cancel,
-            target_ms,
-            do_seek,
-            tx,
-            generation,
-        ),
-    }
 }
 
 fn decode_video_at_inner<S: gallery_core::RemoteBytes>(
@@ -931,25 +879,18 @@ fn play_video_loop<S: gallery_core::RemoteBytes>(
 }
 
 /// Ensure chunk 0 is present. No-ops when open/play already cached it (no double-prepare).
-fn ensure_prepared(
+fn ensure_prepared<S: RemoteBytes>(
     session: &VaultSession,
     cache: &mut MediaCache,
-    remote: Option<&mut IpcRemote>,
+    remote: &mut S,
     item: &MediaItem,
 ) -> std::result::Result<(), String> {
-    if item.size == 0 || item.chunks() == 0 {
+    if item.size == 0 || item.chunks() == 0 || cache.has_chunk(session, item, 0) {
         return Ok(());
     }
-    if cache.has_chunk(session, item, 0) {
-        return Ok(());
-    }
-    let buf = BufferedMediaSource::new(item.clone());
-    match remote {
-        Some(r) => buf.prepare(session, cache, r).map_err(|e| e.to_string()),
-        None => buf
-            .prepare(session, cache, &mut VaultOnlyRemote)
-            .map_err(|e| e.to_string()),
-    }
+    BufferedMediaSource::new(item.clone())
+        .prepare(session, cache, remote)
+        .map_err(|e| e.to_string())
 }
 
 fn count_buffered(cache: &MediaCache, vault: &VaultSession, item: &MediaItem) -> u32 {
@@ -974,6 +915,99 @@ fn open_remote(session: &VaultSession) -> Result<IpcRemote, String> {
     Ok(remote)
 }
 
+/// Playback remote: cache misses dial the connector, including after a refused
+/// session. Not [`VaultOnlyRemote`] — that hard-fails a hole while we are online.
+struct LiveRemote<S, F> {
+    inner: Option<S>,
+    connect: F,
+}
+
+impl<S, F> LiveRemote<S, F>
+where
+    F: FnMut() -> std::result::Result<S, String>,
+{
+    fn new(connect: F) -> Self {
+        Self {
+            inner: None,
+            connect,
+        }
+    }
+
+    fn connect_once(&mut self) -> gallery_core::Result<()> {
+        if self.inner.is_some() {
+            return Ok(());
+        }
+        match (self.connect)() {
+            Ok(remote) => {
+                self.inner = Some(remote);
+                Ok(())
+            }
+            Err(e) => Err(gallery_core::VaultError::Catalog(e)),
+        }
+    }
+
+    fn call<T>(
+        &mut self,
+        op: impl Fn(&mut S) -> gallery_core::Result<T>,
+    ) -> gallery_core::Result<T> {
+        if self.connect_once().is_err() {
+            // The pipe may have been busy at the first dial. Try once more
+            // before treating the miss as offline.
+            self.inner = None;
+            self.connect_once()?;
+        }
+        match op(self.inner.as_mut().expect("connected")) {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                // Drop the dead session and dial again. Android `MediaCache.chunk`
+                // falls through to `source.chunk` / `rangeBlocks` on a cache miss;
+                // a refused pipe must not stick as an offline error.
+                self.inner = None;
+                self.connect_once()?;
+                op(self.inner.as_mut().expect("reconnected"))
+            }
+        }
+    }
+}
+
+fn live_remote(
+    session: &VaultSession,
+) -> LiveRemote<IpcRemote, impl FnMut() -> std::result::Result<IpcRemote, String>> {
+    let channels: Vec<(i64, String)> = session
+        .catalog()
+        .list_channels()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ch| !ch.remote_key.is_empty())
+        .map(|ch| (ch.id, ch.remote_key))
+        .collect();
+    LiveRemote::new(move || {
+        let mut remote = IpcRemote::connect_from_env()?;
+        for (id, key) in &channels {
+            remote.register_channel(*id, key.clone());
+        }
+        Ok(remote)
+    })
+}
+
+impl<S, F> gallery_core::RemoteBytes for LiveRemote<S, F>
+where
+    S: gallery_core::RemoteBytes,
+    F: FnMut() -> std::result::Result<S, String>,
+{
+    fn max_range(&self) -> u32 {
+        CHUNK_BYTES
+    }
+
+    fn thumbnail(&mut self, item: &MediaItem) -> gallery_core::Result<Vec<u8>> {
+        self.call(|remote| remote.thumbnail(item))
+    }
+
+    fn chunk(&mut self, item: &MediaItem, index: u32) -> gallery_core::Result<Vec<u8>> {
+        self.call(|remote| remote.chunk(item, index))
+    }
+}
+
 /// Remote that never fetches — vault/RAM hits only.
 struct VaultOnlyRemote;
 
@@ -986,11 +1020,7 @@ impl gallery_core::RemoteBytes for VaultOnlyRemote {
         Err(gallery_core::VaultError::Catalog("vault-only".into()))
     }
 
-    fn chunk(
-        &mut self,
-        _item: &MediaItem,
-        _index: u32,
-    ) -> gallery_core::Result<Vec<u8>> {
+    fn chunk(&mut self, _item: &MediaItem, _index: u32) -> gallery_core::Result<Vec<u8>> {
         Err(gallery_core::VaultError::Catalog("vault-only".into()))
     }
 }
@@ -1056,7 +1086,10 @@ mod tests {
                 None => thread::sleep(Duration::from_millis(10)),
             }
         }
-        assert!(reclaimed, "cancelled viewer must return VaultSession via Done");
+        assert!(
+            reclaimed,
+            "cancelled viewer must return VaultSession via Done"
+        );
         assert!(!jobs.viewer_busy());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1126,7 +1159,10 @@ mod tests {
             }
         }
         assert!(saw_frame, "open must emit a decoded frame (autoplay)");
-        assert!(done, "cancel after first frame must reclaim session via Done");
+        assert!(
+            done,
+            "cancel after first frame must reclaim session via Done"
+        );
         let ms = frame_at.expect("timed").as_millis();
         // Faststart fixture + vault hits should be well under a few seconds.
         assert!(
@@ -1134,5 +1170,86 @@ mod tests {
             "first frame took {ms} ms — expected quick progressive open"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_range_reconnects_instead_of_vault_only() {
+        let item = MediaItem {
+            id: 7,
+            channel: 3,
+            name: "clip.mp4".into(),
+            mime: "video/mp4".into(),
+            size: u64::from(CHUNK_BYTES) * 4,
+            date: 0,
+            width: 1280,
+            height: 720,
+            duration: 12,
+            revision: "rev".into(),
+            content_key: String::new(),
+        };
+        let connects = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let counter = std::sync::Arc::clone(&connects);
+        let mut remote = LiveRemote::new(move || {
+            let mut n = counter.lock().expect("connects");
+            *n += 1;
+            let attempt = *n;
+            drop(n);
+            if attempt == 1 {
+                Err("pipe busy".into())
+            } else {
+                Ok(ScriptedRemote {
+                    fail_chunk: false,
+                    bytes: b"RANGE".to_vec(),
+                })
+            }
+        });
+        let got = remote
+            .chunk(&item, 3)
+            .expect("online miss must fetch via connector, not vault-only");
+        assert_eq!(got, b"RANGE");
+        assert!(
+            *connects.lock().unwrap() >= 2,
+            "did not open a second connector session after the busy pipe"
+        );
+
+        let connects = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let counter = std::sync::Arc::clone(&connects);
+        let mut remote = LiveRemote::new(move || {
+            let mut n = counter.lock().expect("connects");
+            *n += 1;
+            let attempt = *n;
+            drop(n);
+            Ok(ScriptedRemote {
+                fail_chunk: attempt == 1,
+                bytes: b"RANGE".to_vec(),
+            })
+        });
+        let got = remote
+            .chunk(&item, 2)
+            .expect("dropped session must refetch the range");
+        assert_eq!(got, b"RANGE");
+        assert!(*connects.lock().unwrap() >= 2);
+    }
+
+    struct ScriptedRemote {
+        fail_chunk: bool,
+        bytes: Vec<u8>,
+    }
+
+    impl gallery_core::RemoteBytes for ScriptedRemote {
+        fn max_range(&self) -> u32 {
+            CHUNK_BYTES
+        }
+
+        fn thumbnail(&mut self, _item: &MediaItem) -> gallery_core::Result<Vec<u8>> {
+            Err(gallery_core::VaultError::Catalog("no thumb".into()))
+        }
+
+        fn chunk(&mut self, _item: &MediaItem, _index: u32) -> gallery_core::Result<Vec<u8>> {
+            if self.fail_chunk {
+                return Err(gallery_core::VaultError::Catalog("session dropped".into()));
+            }
+            Ok(self.bytes.clone())
+        }
     }
 }

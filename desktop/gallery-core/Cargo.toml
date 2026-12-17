@@ -22,6 +22,7 @@ zeroize = { workspace = true }
 hex = { workspace = true }
 rusqlite = { workspace = true }
 jpeg-decoder = { workspace = true }
+jpeg-encoder = { workspace = true }
 png = { workspace = true }
 openh264 = { workspace = true }
 mp4 = { workspace = true }

@@ -17,15 +17,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::{Result, VaultError};
-use crate::image_decode::encode_preview_png;
+use crate::image_decode::encode_preview;
 use crate::media::MediaItem;
 use crate::media_cache::{MediaCache, RemoteBytes};
 use crate::vault::VaultSession;
 use crate::video::open_source;
 use crate::{ByteSource, CHUNK_BYTES};
 
-/// Android `Source.playbackBatch()` default. Ahead of the playhead, in chunks.
-const PLAYBACK_AHEAD: u32 = 8;
+/// Android `Source.playbackBatch()` default.
+const PLAYBACK_BATCH: u32 = 8;
+/// Android `Source.playbackReaders()` default. Together with the batch this is
+/// the lookahead: `(playhead / batch + readers) * batch` chunks.
+const PLAYBACK_READERS: u32 = 4;
 /// Android `MediaCache.VIDEO_PREVIEW_BYTES` — still extraction cap.
 const VIDEO_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 /// Android `MediaCache.VIDEO_PREVIEW_MILLIS`.
@@ -256,7 +259,7 @@ fn io_prefetch<S: RemoteBytes>(
 ) {
     while !cancel.load(Ordering::Acquire) && !board.is_done() {
         let demand = board.demand();
-        let end = item.chunks().min(demand.saturating_add(PLAYBACK_AHEAD));
+        let end = prefetch_end(demand, item.chunks());
         let mut published = false;
         for idx in demand..end {
             if cancel.load(Ordering::Acquire) || board.is_done() {
@@ -269,7 +272,7 @@ fn io_prefetch<S: RemoteBytes>(
             if board.has(idx) {
                 continue;
             }
-            match load_one(vault, cache, remote, item, idx) {
+            match load_range(vault, cache, remote, item, idx) {
                 Ok(bytes) => {
                     board.publish(idx, bytes);
                     published = true;
@@ -302,6 +305,32 @@ fn io_prefetch<S: RemoteBytes>(
             }
             board.wait_for_change(demand);
         }
+    }
+}
+
+/// Android lookahead end, exclusive. At the start of a file this is 32 chunks
+/// (`batch * readers`); it slides with the playhead the same way
+/// `BufferedMediaSource.prefetch` does.
+fn prefetch_end(demand: u32, chunks: u32) -> u32 {
+    let end = demand
+        .saturating_div(PLAYBACK_BATCH)
+        .saturating_add(PLAYBACK_READERS)
+        .saturating_mul(PLAYBACK_BATCH);
+    chunks.min(end.max(demand.saturating_add(1)))
+}
+
+/// Vault hit, then the connector. A refused range is asked for once more before
+/// the hole is fatal — a dead IPC session must not stick as `vault-only`.
+fn load_range<S: RemoteBytes>(
+    vault: &VaultSession,
+    cache: &mut MediaCache,
+    remote: &mut S,
+    item: &MediaItem,
+    index: u32,
+) -> Result<Vec<u8>> {
+    match load_one(vault, cache, remote, item, index) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => load_one(vault, cache, remote, item, index),
     }
 }
 
@@ -345,7 +374,7 @@ pub fn video_still_png<S: RemoteBytes>(
     let frame = player
         .next_frame()?
         .ok_or_else(|| VaultError::Catalog("video still unavailable".into()))?;
-    encode_preview_png(&frame.image)
+    encode_preview(&frame.image)
 }
 
 struct PreviewByteSource<'a, S: RemoteBytes> {
@@ -449,6 +478,34 @@ mod tests {
                         ready = cv.wait(ready).expect("release");
                     }
                 }
+            }
+            self.chunks
+                .get(&index)
+                .cloned()
+                .ok_or_else(|| VaultError::Catalog("missing chunk".into()))
+        }
+    }
+
+    /// First `chunk` call for `deny_index` fails the way an offline refill does.
+    struct FlakyOnce {
+        chunks: HashMap<u32, Vec<u8>>,
+        deny_index: u32,
+        denied: bool,
+    }
+
+    impl RemoteBytes for FlakyOnce {
+        fn max_range(&self) -> u32 {
+            CHUNK_BYTES
+        }
+
+        fn thumbnail(&mut self, _item: &MediaItem) -> Result<Vec<u8>> {
+            Err(VaultError::Catalog("no thumb".into()))
+        }
+
+        fn chunk(&mut self, _item: &MediaItem, index: u32) -> Result<Vec<u8>> {
+            if index == self.deny_index && !self.denied {
+                self.denied = true;
+                return Err(VaultError::Catalog("vault-only".into()));
             }
             self.chunks
                 .get(&index)
@@ -604,6 +661,89 @@ mod tests {
         got.sort_unstable();
         got.dedup();
         assert_eq!(got, vec![1, 3], "refetched a cached range: {got:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_fills_an_android_batch_window_before_the_playhead_moves() {
+        // Android `playbackBatch` 8 × `playbackReaders` 4 → 32 chunks from 0.
+        let dir = vault_dir("ahead-window");
+        let vault = VaultSession::create(&dir, b"4242", None).unwrap();
+        let n = 40u32;
+        let item = video_item(u64::from(CHUNK_BYTES) * u64::from(n));
+        let mut chunks = HashMap::new();
+        for index in 0..n {
+            let len = item.chunk_len(index).unwrap() as usize;
+            chunks.insert(index, vec![index as u8; len]);
+        }
+        let mut source = MapSource {
+            chunks,
+            fetched: Arc::new(Mutex::new(Vec::new())),
+            block_index: None,
+            entered: None,
+            release: None,
+        };
+        let mut cache = MediaCache::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        drive_playback(
+            &vault,
+            &mut cache,
+            &mut source,
+            &item,
+            cancel,
+            |mut read| {
+                let level = read.buffered_counter();
+                let start = Instant::now();
+                while level.load(Ordering::Relaxed) < 24 && start.elapsed() < Duration::from_secs(2)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let buffered = level.load(Ordering::Relaxed);
+                assert!(
+                    buffered >= 24,
+                    "prefetch stopped at {buffered} chunks; Android keeps multiple 8-chunk batches ahead"
+                );
+                let mut out = [0u8; 1];
+                read.read_at(0, &mut out).unwrap();
+                assert_eq!(out[0], 0);
+            },
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_range_is_fetched_again_instead_of_failing_the_read() {
+        let dir = vault_dir("retry-range");
+        let vault = VaultSession::create(&dir, b"4242", None).unwrap();
+        let item = video_item(u64::from(CHUNK_BYTES) * 2);
+        let mut chunks = HashMap::new();
+        for index in 0..2u32 {
+            let len = item.chunk_len(index).unwrap() as usize;
+            chunks.insert(index, vec![index as u8 + 1; len]);
+        }
+        let mut source = FlakyOnce {
+            chunks,
+            deny_index: 1,
+            denied: false,
+        };
+        let mut cache = MediaCache::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        drive_playback(
+            &vault,
+            &mut cache,
+            &mut source,
+            &item,
+            cancel,
+            |mut read| {
+                let mut out = [0u8; 4];
+                read.read_at(0, &mut out).unwrap();
+                let pos = u64::from(CHUNK_BYTES);
+                read.read_at(pos, &mut out)
+                    .expect("miss must refill, not hard-fail");
+                assert_eq!(out[0], 2);
+            },
+        );
+        assert!(source.denied, "the refused range was never requested");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
