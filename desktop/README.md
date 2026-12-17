@@ -5,6 +5,8 @@ navigation contracts come from the Android [`DESIGN.md`](../DESIGN.md)—this is
 not a redesign. The gallery process stays offline; connectors are separate
 binaries.
 
+Agents / Codex picking up UI work: see [`AGENTS.md`](AGENTS.md).
+
 | Crate | Binary | Role |
 | --- | --- | --- |
 | `gallery-core` | (lib) | DESIGN.md tokens, SQLCipher catalog, AES-256-GCM vault, PIN/passphrase key wrap |
