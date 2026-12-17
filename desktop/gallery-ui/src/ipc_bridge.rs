@@ -9,7 +9,7 @@ use gallery_core::{
     media_cache::RemoteBytes, Catalog, MediaCache, MediaItem, Result as CoreResult, VaultError,
     VaultSession, CHUNK_BYTES,
 };
-use gallery_ipc::{resolve_install_secret, GalleryClient, IpcError};
+use gallery_ipc::{resolve_install_secret, GalleryClient, IpcError, PageResult};
 
 /// Live IPC session used as the MediaCache remote.
 pub struct IpcRemote {
@@ -52,15 +52,15 @@ impl IpcRemote {
             .ok_or_else(|| VaultError::Catalog(format!("no remote channel for {catalog_id}")))
     }
 
-    /// Pull channels + first page into the SQLCipher catalog.
+    /// Pull **all** Tato dialogs/channels and page each until the Android Lite
+    /// checkpoint (history complete, or incremental scan reaches `floor`).
     ///
-    /// Thumbs are **not** prefetched here — the Library grid loads them on
-    /// demand so Connect/sync does not block the UI thread on every item.
+    /// Only `image/*` and `video/*` rows are upserted (Lite gallery catalogue).
+    /// Thumbs are **not** prefetched — the Library grid loads them on demand.
     pub fn sync_catalog(
         &mut self,
         vault: &VaultSession,
         _cache: &mut MediaCache,
-        limit_channels: usize,
     ) -> Result<(usize, usize), String> {
         let channels = self
             .client
@@ -70,37 +70,35 @@ impl IpcRemote {
         let mut media_count = 0usize;
         let mut channel_count = 0usize;
 
-        for ch in channels.into_iter().take(limit_channels.max(1)) {
+        for ch in channels {
             let catalog_id = catalog
                 .ensure_channel(&ch.id, &ch.title)
                 .map_err(|e| e.to_string())?;
             self.register_channel(catalog_id, ch.id.clone());
             channel_count += 1;
 
-            let page = self
-                .client
-                .page(&self.account, &ch.id, None, Some(50))
+            let mut scan = catalog
+                .begin_sync(catalog_id)
                 .map_err(|e| e.to_string())?;
-            for row in page.items {
-                let id: i64 = row
-                    .id
-                    .parse()
-                    .map_err(|_| format!("media id not integer: {}", row.id))?;
-                let item = MediaItem {
-                    id,
-                    channel: catalog_id,
-                    name: row.name,
-                    mime: row.mime,
-                    size: row.size,
-                    date: row.date,
-                    width: row.width,
-                    height: row.height,
-                    duration: row.duration,
-                    revision: row.revision,
-                    content_key: row.content_key.unwrap_or_default(),
+            loop {
+                let cursor = if scan.cursor > 0 {
+                    Some(scan.cursor.to_string())
+                } else {
+                    None
                 };
-                catalog.upsert_media(&item).map_err(|e| e.to_string())?;
-                media_count += 1;
+                let page = self
+                    .client
+                    .page(&self.account, &ch.id, cursor.as_deref(), Some(50))
+                    .map_err(|e| e.to_string())?;
+                let (items, page_newest, next) =
+                    ingest_page(catalog_id, &page).map_err(|e| e.to_string())?;
+                media_count += items.len();
+                let done = catalog
+                    .commit_page(catalog_id, &mut scan, &items, next, page_newest)
+                    .map_err(|e| e.to_string())?;
+                if done {
+                    break;
+                }
             }
         }
         let _ = catalog.set_setting("tato_account", &self.account);
@@ -174,4 +172,110 @@ impl RemoteBytes for IpcRemote {
 
 fn map_ipc(res: Result<Vec<u8>, IpcError>) -> CoreResult<Vec<u8>> {
     res.map_err(|e| VaultError::Catalog(e.to_string()))
+}
+
+/// Convert an IPC page into catalog rows (images/videos only) + next cursor.
+fn ingest_page(
+    catalog_id: i64,
+    page: &PageResult,
+) -> Result<(Vec<MediaItem>, i64, Option<i64>), String> {
+    let mut items = Vec::with_capacity(page.items.len());
+    let mut page_newest: i64 = 0;
+    for row in &page.items {
+        if !(row.mime.starts_with("image/") || row.mime.starts_with("video/")) {
+            continue;
+        }
+        let id: i64 = row
+            .id
+            .parse()
+            .map_err(|_| format!("media id not integer: {}", row.id))?;
+        page_newest = page_newest.max(id);
+        items.push(MediaItem {
+            id,
+            channel: catalog_id,
+            name: row.name.clone(),
+            mime: row.mime.clone(),
+            size: row.size,
+            date: row.date,
+            width: row.width,
+            height: row.height,
+            duration: row.duration,
+            revision: row.revision.clone(),
+            content_key: row.content_key.clone().unwrap_or_default(),
+        });
+    }
+    if let Some(n) = page.newest.as_deref() {
+        if let Ok(parsed) = n.parse::<i64>() {
+            page_newest = page_newest.max(parsed);
+        }
+    }
+    let next = match page.next.as_deref() {
+        None => None,
+        Some(s) if s.is_empty() || s == "-1" => None,
+        Some(s) => Some(
+            s.parse::<i64>()
+                .map_err(|_| format!("page next not integer: {s}"))?,
+        ),
+    };
+    Ok((items, page_newest, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gallery_ipc::MediaRow;
+
+    #[test]
+    fn ingest_keeps_images_and_videos_only() {
+        let page = PageResult {
+            items: vec![
+                MediaRow {
+                    id: "10".into(),
+                    channel: "c".into(),
+                    name: "a.jpg".into(),
+                    mime: "image/jpeg".into(),
+                    size: 1,
+                    date: 1,
+                    width: 1,
+                    height: 1,
+                    duration: 0,
+                    revision: "r".into(),
+                    content_key: None,
+                },
+                MediaRow {
+                    id: "11".into(),
+                    channel: "c".into(),
+                    name: "doc.pdf".into(),
+                    mime: "application/pdf".into(),
+                    size: 1,
+                    date: 1,
+                    width: 0,
+                    height: 0,
+                    duration: 0,
+                    revision: "r".into(),
+                    content_key: None,
+                },
+                MediaRow {
+                    id: "12".into(),
+                    channel: "c".into(),
+                    name: "v.mp4".into(),
+                    mime: "video/mp4".into(),
+                    size: 1,
+                    date: 1,
+                    width: 1,
+                    height: 1,
+                    duration: 1,
+                    revision: "r".into(),
+                    content_key: None,
+                },
+            ],
+            next: Some("10".into()),
+            newest: Some("12".into()),
+        };
+        let (items, newest, next) = ingest_page(7, &page).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.is_image() || i.is_video()));
+        assert_eq!(newest, 12);
+        assert_eq!(next, Some(10));
+    }
 }

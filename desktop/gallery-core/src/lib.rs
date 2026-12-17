@@ -28,7 +28,7 @@ pub mod viewport;
 
 pub use buffered_source::BufferedMediaSource;
 pub use chunk_io::{ByteSource, CacheByteSource, ProgressiveIo, SliceByteSource};
-pub use catalog::{Catalog, ChannelRow};
+pub use catalog::{Catalog, ChannelRow, SyncCursor};
 pub use download::{
     format_bytes, percent, remaining_label, remaining_seconds, resume_bytes, DownloadQueue,
     DownloadRow, DownloadStatus, StepOutcome, Transfer, ERROR_CHANGED, ERROR_NO_SPACE,
@@ -244,6 +244,75 @@ mod tests {
         assert_eq!(loaded.top, 12);
         // Phone-style key without prefix must not collide with PC rows.
         assert!(cat.viewport("phone-only").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_pages_history_then_incremental_newer() {
+        use crate::catalog::Catalog;
+        use crate::crypto::MasterKey;
+        use crate::media::MediaItem;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gallery-sync-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("library.db");
+        let key = MasterKey::random();
+        let cat = Catalog::create(&db, &key).unwrap();
+        let ch = cat.ensure_channel("chat_1", "Test").unwrap();
+
+        let mk = |id: i64| MediaItem {
+            id,
+            channel: ch,
+            name: format!("m{id}.jpg"),
+            mime: "image/jpeg".into(),
+            size: 100,
+            date: id,
+            width: 1,
+            height: 1,
+            duration: 0,
+            revision: format!("r{id}"),
+            content_key: String::new(),
+        };
+
+        // First sync: two history pages until exhausted.
+        let mut scan = cat.begin_sync(ch).unwrap();
+        assert!(!scan.incremental);
+        assert!(!cat
+            .commit_page(ch, &mut scan, &[mk(50), mk(40)], Some(40), 50)
+            .unwrap());
+        assert!(cat
+            .commit_page(ch, &mut scan, &[mk(30)], None, 30)
+            .unwrap());
+        assert_eq!(cat.list_media(Some(ch), 10).unwrap().len(), 3);
+
+        // Second sync: incremental from newest edge; stop at previous floor.
+        let mut scan = cat.begin_sync(ch).unwrap();
+        assert!(scan.incremental);
+        assert_eq!(scan.floor, 50);
+        assert!(!cat
+            .commit_page(ch, &mut scan, &[mk(60), mk(55)], Some(55), 60)
+            .unwrap());
+        // next 40 <= floor 50 → complete incremental.
+        assert!(cat
+            .commit_page(ch, &mut scan, &[mk(45)], Some(40), 45)
+            .unwrap());
+        let ids: Vec<_> = cat
+            .list_media(Some(ch), 20)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(ids.contains(&60), "newer media must land: {ids:?}");
+        assert!(ids.contains(&50));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

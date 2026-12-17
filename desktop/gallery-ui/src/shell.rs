@@ -542,12 +542,22 @@ impl GalleryApp {
         if dest == self.destination && matches!(self.overlay, Overlay::None) {
             return;
         }
+        let leaving = self.destination;
         self.persist_active_viewport();
         self.destination = dest;
         self.overlay = Overlay::None;
         self.toast.clear();
         if dest == Destination::Downloads {
             self.refresh_download_rows();
+        }
+        // Android parity: returning to Library refreshes Tato catalogue (newer media).
+        if dest == Destination::Library
+            && leaving != Destination::Library
+            && self.source == SourceKind::Tato
+            && self.unlocked
+            && self.connect_rx.is_none()
+        {
+            self.connect_tato();
         }
     }
 
@@ -1176,6 +1186,23 @@ impl GalleryApp {
                 if tool(ui, Icon::Down, self.source.label(), true, false).clicked() {
                     self.overlay = Overlay::SourcePicker;
                 }
+                if self.source == SourceKind::Tato
+                    && tool(
+                        ui,
+                        Icon::Restart,
+                        if self.connect_rx.is_some() {
+                            "Updating…"
+                        } else {
+                            "Update"
+                        },
+                        self.connect_rx.is_some(),
+                        ui.available_width() < 320.,
+                    )
+                    .clicked()
+                    && self.connect_rx.is_none()
+                {
+                    self.connect_tato();
+                }
                 if self.source.is_local()
                     && self.media_count > 0
                     && tool(
@@ -1439,16 +1466,34 @@ impl GalleryApp {
             let show = egui::Rect::from_center_size(stage.center(), size * scale);
             egui::Image::new((tex.id(), show.size())).paint_at(ui, show);
         }
-        if self.viewer_texture.is_none() || self.viewer_note.starts_with("Playback failed") {
-            let note = if self.viewer_note.starts_with("Decoding")
-                || self.viewer_note.starts_with("Opening video")
-            {
-                "Preparing video…"
+        // Android Lite: small center spinner until first frame — no stall label.
+        // Keep error / waiting copy; suppress empty / opening / playing chatter.
+        if self.viewer_texture.is_none() {
+            let note = self.viewer_note.as_str();
+            let show_error = note.starts_with("Playback failed")
+                || note == WAIT_FOR_MEDIA
+                || note == "Vault locked.";
+            if show_error {
+                let text = ui.painter().layout(
+                    note.into(),
+                    egui::FontId::proportional(15.),
+                    color(theme::TEXT),
+                    stage.width().min(520.) - 24.,
+                );
+                let rect = egui::Rect::from_center_size(stage.center(), text.size());
+                ui.painter()
+                    .rect_filled(rect.expand(12.), 12., color(theme::SURFACE_RAISED));
+                ui.painter().galley(rect.min, text, color(theme::TEXT));
             } else {
-                self.viewer_note.as_str()
-            };
+                let spinner_r =
+                    egui::Rect::from_center_size(stage.center(), egui::vec2(28., 28.));
+                ui.put(spinner_r, egui::Spinner::new());
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        } else if self.viewer_note.starts_with("Playback failed") {
             let text = ui.painter().layout(
-                note.into(),
+                self.viewer_note.clone(),
                 egui::FontId::proportional(15.),
                 color(theme::TEXT),
                 stage.width().min(520.) - 24.,
@@ -1696,21 +1741,22 @@ impl GalleryApp {
             return;
         };
         // Tato rows live under remote channels; local imports use channel 1.
-        let items = if self.source.is_local() {
+        let items =         if self.source.is_local() {
             session
                 .catalog()
-                .list_media(Some(1), 200)
+                .list_media(Some(1), 5_000)
                 .unwrap_or_default()
         } else {
             session
                 .catalog()
-                .list_media(None, 200)
+                .list_media(None, 5_000)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|m| {
                     // Exclude the local import channel when browsing Tato/Telegram.
                     m.channel != 1 || self.source.is_local()
                 })
+                .filter(|m| m.is_image() || m.is_video())
                 .collect()
         };
 
@@ -1758,7 +1804,7 @@ impl GalleryApp {
         let mut media_cache = std::mem::take(&mut self.media_cache);
         let (tx, rx) = mpsc::channel();
         self.connect_rx = Some(rx);
-        self.toast = "Connecting to Tato…".into();
+        self.toast = "Syncing Tato catalogue…".into();
         let connector = Arc::clone(&self.connector);
 
         thread::spawn(move || {
@@ -1775,7 +1821,8 @@ impl GalleryApp {
                 Ok(()) => match IpcRemote::connect_from_env() {
                     Ok(mut remote) => {
                         let account = remote.account().to_string();
-                        match remote.sync_catalog(&session, &mut media_cache, 8) {
+                        // All dialogs/channels; page until Android Lite checkpoint.
+                        match remote.sync_catalog(&session, &mut media_cache) {
                             Ok((channels, media)) => {
                                 let _ = session
                                     .catalog()
@@ -1815,7 +1862,7 @@ impl GalleryApp {
                 self.connect_rx = None;
                 self.media_cache = outcome.media_cache;
                 match outcome.result {
-                    Ok((_account, _channels, _media)) => {
+                    Ok((_account, channels, media)) => {
                         self.session = Some(outcome.session);
                         self.source = SourceKind::Tato;
                         self.library_items.clear();
@@ -1824,7 +1871,9 @@ impl GalleryApp {
                         self.refresh_counts();
                         self.destination = Destination::Library;
                         self.overlay = Overlay::None;
-                        self.toast.clear();
+                        self.toast = format!(
+                            "Synced {media} photos/videos across {channels} channels."
+                        );
                     }
                     Err(e) => {
                         self.session = Some(outcome.session);
@@ -1856,8 +1905,9 @@ impl GalleryApp {
         // Videos autoplay in the same prepare→decode job (no separate Play wait).
         self.video_playing = item.is_video();
         self.video_buffered = 0;
+        // Videos: spinner-only until first frame (Android Lite). Images keep a short note.
         self.viewer_note = if item.is_video() {
-            "Opening video…".into()
+            String::new()
         } else {
             "Opening image…".into()
         };
