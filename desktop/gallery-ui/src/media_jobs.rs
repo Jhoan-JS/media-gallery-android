@@ -26,6 +26,19 @@ pub type JobGen = u64;
 /// Android Lite `State.gridPreviews` — two low-priority workers for grid thumbs.
 const THUMB_WORKERS: usize = 2;
 
+/// Soft attempts per item while Sync holds the connector for a catalogue page.
+const PAGE_THUMB_ATTEMPTS: u8 = 3;
+
+/// Whether a grid thumb job may dial the connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbFetchMode {
+    /// Vault / RAM first, then live IPC (normal Library browsing).
+    Live,
+    /// Vault / RAM only — used while Sync page-gates thumbs so UI workers do not
+    /// fight the single connector handler (`SourceUnavailable` after 5s).
+    VaultOnly,
+}
+
 pub struct MediaJobs {
     thumb_tx: Sender<ThumbOutcome>,
     thumb_rx: Receiver<ThumbOutcome>,
@@ -153,6 +166,7 @@ impl MediaJobs {
         access: VaultAccess,
         connector: SharedConnector,
         item: MediaItem,
+        mode: ThumbFetchMode,
     ) {
         // Keep IPC free while the viewer owns the connector path.
         if self.viewer_busy() {
@@ -176,6 +190,7 @@ impl MediaJobs {
                     &item,
                     connector,
                     Arc::clone(&cancel),
+                    mode,
                 )
             });
             let image = if cancel.load(Ordering::Acquire) {
@@ -531,6 +546,7 @@ fn fetch_thumb_rgba(
     item: &MediaItem,
     connector: SharedConnector,
     cancel: Arc<AtomicBool>,
+    mode: ThumbFetchMode,
 ) -> gallery_core::Result<Option<RgbaImage>> {
     if let Some(img) = cached_image_preview(session, cache, item) {
         return Ok(Some(img));
@@ -539,6 +555,12 @@ fn fetch_thumb_rgba(
         if let Ok(img) = store_video_still(session, cache, &mut VaultOnlyRemote, item) {
             return Ok(Some(img));
         }
+    }
+    if mode == ThumbFetchMode::VaultOnly {
+        // Sync owns the connector for page → thumbs. Miss = not seeded yet —
+        // Locked → Ignore so the tile stays default (not “No preview”) and the
+        // next paint requeues after Sync writes the vault thumb.
+        return Err(VaultError::Locked);
     }
     if session.source_kind() == SourceKind::Local {
         return if item.is_video() {
@@ -550,6 +572,50 @@ fn fetch_thumb_rgba(
     }
     let mut remote = live_remote(session, connector, Arc::clone(&cancel));
     fetch_remote_thumb_rgba(session, cache, item, &mut remote, cancel)
+}
+
+/// Seed vault thumbs for one catalogue page before Sync fetches the next page.
+///
+/// Desktop-only gate: Android `SyncService` keeps paging while `PreviewRequests`
+/// loads thumbs in parallel, but gallery-ipc has a single handler — concurrent
+/// `page` + `thumb` yields `SourceUnavailable` and starves the grid. Best-effort:
+/// permanent absence / hard errors do not abort Sync.
+pub fn seed_page_thumbs<S: RemoteBytes>(
+    session: &VaultSession,
+    remote: &mut S,
+    items: &[MediaItem],
+    cancel: &Arc<AtomicBool>,
+) -> gallery_core::Result<()> {
+    let mut cache = MediaCache::new();
+    for item in items {
+        check_cancel(cancel)?;
+        if cache.cached_preview(session, item)?.is_some() {
+            continue;
+        }
+        let mut attempt = 0u8;
+        loop {
+            check_cancel(cancel)?;
+            match fetch_remote_thumb_rgba(
+                session,
+                &mut cache,
+                item,
+                remote,
+                Arc::clone(cancel),
+            ) {
+                Ok(Some(_)) | Ok(None) => break,
+                Err(VaultError::Locked) => return Err(VaultError::Locked),
+                Err(VaultError::Connector {
+                    retryable: false, ..
+                }) => break,
+                Err(_) if attempt + 1 >= PAGE_THUMB_ATTEMPTS => break,
+                Err(_) => {
+                    attempt = attempt.saturating_add(1);
+                    thread::sleep(crate::thumb_policy::soft_backoff(attempt));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Tato / mock remote thumb path (vault miss). Shared with unit tests.
@@ -967,6 +1033,73 @@ mod tests {
     }
 
     #[test]
+    fn seed_page_thumbs_writes_vault_before_next_page() {
+        // Fixture JPEG only — no account media. Page-gate seeds vault for UI.
+        let jpeg = include_bytes!("../../gallery-core/src/testdata_demo.jpg");
+        let (dir, session) = temp_session();
+        let item = MediaItem {
+            id: 31,
+            channel: 1,
+            name: "page-seed.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: jpeg.len() as u64,
+            date: 0,
+            width: 1,
+            height: 1,
+            duration: 0,
+            revision: "seed".into(),
+            content_key: String::new(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut remote = ChunkOnlyRemote {
+            bytes: jpeg.to_vec(),
+        };
+        seed_page_thumbs(&session, &mut remote, &[item.clone()], &cancel).unwrap();
+        let mut cache = MediaCache::new();
+        assert!(
+            cache.cached_preview(&session, &item).unwrap().is_some(),
+            "Sync must vault-seed thumbs before the next catalogue page"
+        );
+        // Vault-only paint path must succeed without dialing IPC.
+        let img = fetch_thumb_rgba(
+            &session,
+            &mut cache,
+            &item,
+            Arc::new(Mutex::new(crate::connector_spawn::ConnectorSupervisor::new())),
+            Arc::clone(&cancel),
+            ThumbFetchMode::VaultOnly,
+        )
+        .unwrap()
+        .expect("vault-only mode reads the seeded thumb");
+        assert!(!img.pixels.is_empty());
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vault_only_miss_is_ignore_not_no_preview() {
+        let (dir, session) = temp_session();
+        let item = sample_item();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = fetch_thumb_rgba(
+            &session,
+            &mut MediaCache::new(),
+            &item,
+            Arc::new(Mutex::new(crate::connector_spawn::ConnectorSupervisor::new())),
+            cancel,
+            ThumbFetchMode::VaultOnly,
+        )
+        .expect_err("unseded vault-only miss");
+        assert!(matches!(err, VaultError::Locked));
+        assert_eq!(
+            crate::thumb_policy::disposition_for_thumb_result(&Err(err), 0),
+            crate::thumb_policy::ThumbDisposition::Ignore
+        );
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn thumb_pool_runs_two_jobs_and_hits_vault_without_ipc() {
         // Timing/cache only — bundled fixture JPEG, no account media.
         let jpeg = include_bytes!("../../gallery-core/src/testdata_demo.jpg");
@@ -1005,8 +1138,18 @@ mod tests {
         ));
         let mut jobs = MediaJobs::new();
         let started = Instant::now();
-        jobs.start_thumb(session.worker_access(), Arc::clone(&connector), a.clone());
-        jobs.start_thumb(session.worker_access(), Arc::clone(&connector), b.clone());
+        jobs.start_thumb(
+            session.worker_access(),
+            Arc::clone(&connector),
+            a.clone(),
+            ThumbFetchMode::Live,
+        );
+        jobs.start_thumb(
+            session.worker_access(),
+            Arc::clone(&connector),
+            b.clone(),
+            ThumbFetchMode::Live,
+        );
         assert_eq!(jobs.thumb_slots_free(), 0);
         assert!(jobs.thumb_inflight(&a.cache_key()));
         assert!(jobs.thumb_inflight(&b.cache_key()));
