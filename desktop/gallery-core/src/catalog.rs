@@ -24,6 +24,19 @@ pub struct ChannelRow {
     pub remote_key: String,
 }
 
+/// Android Lite `Library.SyncCursor` — history resume or incremental pull of newer media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncCursor {
+    /// `true` = pull newer until `floor`; `false` = continue older history until complete.
+    pub incremental: bool,
+    /// Resume / page cursor (message id). `0` means “start from newest”.
+    pub cursor: i64,
+    /// Incremental stop: previously known newest id (0 if unknown).
+    pub floor: i64,
+    /// Highest message id seen in this scan.
+    pub top: i64,
+}
+
 impl Catalog {
     pub fn create(path: impl AsRef<Path>, master: &MasterKey) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -68,7 +81,11 @@ impl Catalog {
                     cursor INTEGER NOT NULL DEFAULT 0,
                     complete INTEGER NOT NULL DEFAULT 0,
                     remote_key TEXT NOT NULL DEFAULT '',
-                    newest INTEGER NOT NULL DEFAULT 0
+                    newest INTEGER NOT NULL DEFAULT 0,
+                    scanning INTEGER NOT NULL DEFAULT 0,
+                    scan_cursor INTEGER NOT NULL DEFAULT 0,
+                    scan_floor INTEGER NOT NULL DEFAULT 0,
+                    scan_top INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE UNIQUE INDEX IF NOT EXISTS channels_remote_key
@@ -132,6 +149,32 @@ impl Catalog {
                 ",
             )
             .map_err(VaultError::catalog)?;
+        // Older vaults created before scan columns existed.
+        self.ensure_column("channels", "scanning", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("channels", "scan_cursor", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("channels", "scan_floor", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("channels", "scan_top", "INTEGER NOT NULL DEFAULT 0")?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, decl: &str) -> Result<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = self.conn.prepare(&pragma).map_err(VaultError::catalog)?;
+        let mut rows = stmt.query([]).map_err(VaultError::catalog)?;
+        let mut found = false;
+        while let Some(row) = rows.next().map_err(VaultError::catalog)? {
+            let name: String = row.get(1).map_err(VaultError::catalog)?;
+            if name == column {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {decl}");
+            self.conn
+                .execute(&sql, [])
+                .map_err(VaultError::catalog)?;
+        }
         Ok(())
     }
 
@@ -320,8 +363,140 @@ impl Catalog {
         Ok(())
     }
 
+    /// Begin catalogue sync for a channel (Android `Library.beginSync`).
+    ///
+    /// Incomplete history resumes from `cursor`. Completed channels start (or
+    /// resume) an incremental scan from the newest edge down to `floor`.
+    pub fn begin_sync(&self, channel: i64) -> Result<SyncCursor> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT cursor, complete, newest, scan_cursor, scan_floor, scan_top, scanning
+                 FROM channels WHERE id=?1",
+            )
+            .map_err(VaultError::catalog)?;
+        let mut rows = stmt.query(params![channel]).map_err(VaultError::catalog)?;
+        let Some(row) = rows.next().map_err(VaultError::catalog)? else {
+            return Err(VaultError::Catalog(format!("unknown channel {channel}")));
+        };
+        let cursor: i64 = row.get(0).map_err(VaultError::catalog)?;
+        let complete: i64 = row.get(1).map_err(VaultError::catalog)?;
+        let newest: i64 = row.get(2).map_err(VaultError::catalog)?;
+        let scan_cursor: i64 = row.get(3).map_err(VaultError::catalog)?;
+        let scan_floor: i64 = row.get(4).map_err(VaultError::catalog)?;
+        let scan_top: i64 = row.get(5).map_err(VaultError::catalog)?;
+        let scanning: i64 = row.get(6).map_err(VaultError::catalog)?;
+
+        if complete == 0 {
+            return Ok(SyncCursor {
+                incremental: false,
+                cursor,
+                floor: 0,
+                top: newest,
+            });
+        }
+        if scanning != 0 {
+            return Ok(SyncCursor {
+                incremental: true,
+                cursor: scan_cursor,
+                floor: scan_floor,
+                top: scan_top,
+            });
+        }
+        self.conn
+            .execute(
+                "UPDATE channels SET scanning=1, scan_cursor=0, scan_floor=?1, scan_top=0 WHERE id=?2",
+                params![newest, channel],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(SyncCursor {
+            incremental: true,
+            cursor: 0,
+            floor: newest,
+            top: 0,
+        })
+    }
+
+    /// Upsert a page of media and advance the channel sync cursor.
+    ///
+    /// `next` is the older-edge cursor (`None` / negative → history exhausted).
+    /// Returns `true` when this channel's current scan is complete.
+    pub fn commit_page(
+        &self,
+        channel: i64,
+        scan: &mut SyncCursor,
+        items: &[MediaItem],
+        next: Option<i64>,
+        page_newest: i64,
+    ) -> Result<bool> {
+        let next_id = next.unwrap_or(-1);
+        if next_id == 0 || (scan.cursor > 0 && next_id >= scan.cursor) {
+            return Err(VaultError::Catalog(
+                "catalogue cursor did not advance; sync again".into(),
+            ));
+        }
+        let done = next_id < 0
+            || (scan.incremental && scan.floor > 0 && next_id <= scan.floor);
+        let top = scan.top.max(page_newest);
+        self.conn
+            .execute("BEGIN IMMEDIATE", [])
+            .map_err(VaultError::catalog)?;
+        let tx = (|| -> Result<()> {
+            for item in items {
+                self.upsert_media(item)?;
+            }
+            if scan.incremental {
+                self.conn
+                    .execute(
+                        "UPDATE channels SET
+                           scan_cursor=?1,
+                           scan_top=?2,
+                           scanning=?3,
+                           newest=CASE WHEN ?4 THEN MAX(newest, ?5) ELSE newest END
+                         WHERE id=?6",
+                        params![
+                            if done { 0 } else { next_id },
+                            if done { 0 } else { top },
+                            if done { 0 } else { 1 },
+                            if done { 1 } else { 0 },
+                            top,
+                            channel
+                        ],
+                    )
+                    .map_err(VaultError::catalog)?;
+            } else {
+                self.conn
+                    .execute(
+                        "UPDATE channels SET cursor=?1, complete=?2, newest=MAX(newest, ?3) WHERE id=?4",
+                        params![
+                            if done { 0 } else { next_id },
+                            if done { 1 } else { 0 },
+                            top,
+                            channel
+                        ],
+                    )
+                    .map_err(VaultError::catalog)?;
+            }
+            Ok(())
+        })();
+        match tx {
+            Ok(()) => {
+                self.conn
+                    .execute("COMMIT", [])
+                    .map_err(VaultError::catalog)?;
+            }
+            Err(e) => {
+                let _ = self.conn.execute("ROLLBACK", []);
+                return Err(e);
+            }
+        }
+        scan.cursor = next_id;
+        scan.top = top;
+        Ok(done)
+    }
+
     pub fn list_media(&self, channel: Option<i64>, limit: i64) -> Result<Vec<MediaItem>> {
-        let limit = limit.clamp(1, 500);
+        let limit = limit.clamp(1, 10_000);
         let mut out = Vec::new();
         if let Some(ch) = channel {
             let mut stmt = self

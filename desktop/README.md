@@ -49,9 +49,12 @@ cargo build -p gallery-ui -p gallery-connector
 # .\target\release\gallery.exe
 ```
 
-Unlock the vault → **Sources** → **Connect Tato**. Live Tato needs AuthKey
-visible to the connector (`gallery-connector --authkey-check`). Gallery never
-opens `authkey.bin`.
+Unlock the vault → **Sources** → **Connect Tato**. Sync pulls **all** Tato
+dialogs/channels and pages each until the Android Lite checkpoint (history or
+incremental newer), keeping only `image/*` and `video/*`. Library **Update**
+(and returning to Library) re-syncs so new channel clips appear. Live Tato needs
+AuthKey visible to the connector (`gallery-connector --authkey-check`). Gallery
+never opens `authkey.bin`.
 
 ### cmd.exe
 
@@ -212,7 +215,7 @@ cargo run -p gallery-connector -- --authkey-check
 
 Default (no args) and `--serve` start the live Tato IPC server. `--mock` is CI/dev only.
 
-## Windows live smoke (optional AuthKey)
+## Windows live smoke (optional AuthKey) — sync + open
 
 Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
 **Optional** — CI uses `--mock` when no secrets are present.
@@ -237,8 +240,16 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
    ```powershell
    cargo build -p gallery-ui -p gallery-connector
    .\target\debug\gallery.exe
-   # Unlock → Sources → Connect Tato
    ```
+
+5. Unlock → **Sources** → **Connect Tato**. Wait for toast like
+   `Synced N photos/videos across M channels` (all dialogs, not a single channel).
+6. Library: confirm photos/videos from multiple chats appear (including a **new test
+   channel** after you send clips there). If something is missing, click Library
+   **Update**, or open another destination and return to Library (auto re-sync).
+7. Open a video → brief spinner → first frame / autoplay (**no** “Preparing video…”
+   label). Open a JPEG still. Pause → Play should resume quickly.
+8. Send two new videos to a Tato test channel → Library **Update** → both tiles appear.
 
    Or manual two-process live:
 
@@ -275,10 +286,10 @@ cargo build -p gallery-ui -p gallery-connector
 1. Create vault with a PIN (optionally enable strict passphrase ≥20 chars on create).
 2. Wide window: **rail** shows Library / Saved / Downloads / Sources (selected = `#303A29`); titles 24 sp.
 3. **Settings** → lock on minimize / idle → **Save lock options** (optional strict enable).
-4. **Sources** → **Connect Tato** (auto secret; spawns connector if needed; UI stays interactive while sync runs).
-5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbnails load asynchronously. Search for `demo`, select **Filters → Videos only → Done**, then clear the filter to see images again.
+4. **Sources** → **Connect Tato** (auto secret; spawns connector if needed; UI stays interactive while sync runs). Toast should report channel + media counts after sync.
+5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbnails load asynchronously. Search for `demo`, select **Filters → Videos only → Done**, then clear the filter to see images again. On live AuthKey: new photos/videos from **any** Tato dialog (including a fresh test channel) must appear after Connect / Library **Update** (or after leaving Library and returning).
 6. Open **demo.jpg** or **demo.png** → viewer shows the decoded still (not a “Vault locked.” overlay). Header still shows the filename / Tato · JPEG · size; **Save offline** remains available.
-7. Open **demo-stream.mp4** → it **autoplays** (Android Lite parity). First decoded frame should appear quickly from progressive 128 KiB chunks (brief “Preparing video…” at most); vault has only the chunks touched so far (`*.gcm`). Confirm **motion without pressing Play**. Pause / scrub / **Restart** still work; pressing **Play** after Pause must resume without a long second prepare. **Back** or **Esc** cancels decode and restores the grid.
+7. Open **demo-stream.mp4** → it **autoplays** (Android Lite parity). Expect a **brief center spinner** only until the first frame — **no** “Preparing video…” stall label (Android ViewerActivity style). Vault has only the chunks touched so far (`*.gcm`). Confirm **motion without pressing Play**. Pause / scrub / **Restart** still work; pressing **Play** after Pause must resume without a long second prepare. **Back** or **Esc** cancels decode and restores the grid.
 8. **Leave-video smoke (session reclaim):** Open **demo-stream.mp4** (autoplays), press **Back**, then open **demo.jpg** (or another mp4). The still/video must open without “Vault locked.” and without needing **Lock** → PIN again. (Regression: leaving a playing video used to drop the in-RAM vault key.)
 9. **Save offline** in the viewer → Downloads shows the queue, progress and controls.
 10. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext `.mp4`).

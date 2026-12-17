@@ -408,10 +408,13 @@ fn run_video_job(
     // Autoplay on open (Android Lite parity): prepare once, demux once, first
     // frame ASAP, then keep playing in the same job. Do not prime+Done and force
     // the user to press Play (that used to re-prepare and reopen the demuxer).
+    //
+    // Android ViewerActivity shows a small indeterminate spinner — not a
+    // "Preparing video…" stall label — until the first rendered frame.
     let mut remote = open_remote(&session).ok();
     let _ = tx.send(ViewerOutcome::VideoProgress {
         generation,
-        note: "Preparing video…".into(),
+        note: String::new(),
         buffered_chunks: count_buffered(&cache, &session, &item),
         pts_ms: 0,
         duration_ms: u64::from(item.duration).saturating_mul(1000),
@@ -428,7 +431,7 @@ fn run_video_job(
 
     let _ = tx.send(ViewerOutcome::VideoProgress {
         generation,
-        note: "Decoding H.264 from progressive 128 KiB chunks…".into(),
+        note: String::new(),
         buffered_chunks: count_buffered(&cache, &session, &item),
         pts_ms: 0,
         duration_ms: u64::from(item.duration).saturating_mul(1000),

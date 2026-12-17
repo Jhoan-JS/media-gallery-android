@@ -149,6 +149,10 @@ impl ConnectorHandler for TatoHandler {
                 Ok(l) => l,
                 Err(_) => continue,
             };
+            // Gallery Lite catalogue: photos + videos only (skip other documents).
+            if !(loc.mime.starts_with("image/") || loc.mime.starts_with("video/")) {
+                continue;
+            }
             let name = loc
                 .filename
                 .clone()
@@ -177,7 +181,12 @@ impl ConnectorHandler for TatoHandler {
         }
 
         // Positive next cursor → older history (Android contract).
-        let next = oldest_real.map(|id| id.to_string());
+        // Empty message batch ⇒ exhausted (None / complete).
+        let next = if msgs.is_empty() {
+            None
+        } else {
+            oldest_real.map(|id| id.to_string())
+        };
         let newest = newest_real.map(|id| id.to_string());
 
         Ok(Response {

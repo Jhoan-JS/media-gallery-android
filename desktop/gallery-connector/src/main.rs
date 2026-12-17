@@ -111,10 +111,8 @@ fn run_mock() -> ExitCode {
     loop {
         match server.serve_one(&mut handler) {
             Ok(()) => println!("session closed; waiting for next gallery client"),
-            // Oversized frames are answered as RPC errors inside serve_one; if
-            // one still escapes, keep the process alive for the next client.
-            Err(IpcError::FrameTooLarge) => {
-                eprintln!("session warning: oversized frame rejected; waiting for next gallery client");
+            Err(e) if session_keep_listening(&e) => {
+                eprintln!("session warning: {e}; waiting for next gallery client");
             }
             Err(e) => {
                 eprintln!("session error: {e}");
@@ -161,18 +159,39 @@ fn run_serve() -> ExitCode {
     println!("  endpoint: {}", server.endpoint());
     println!("  gallery talks over IPC only; AuthKey stays in this process");
 
-    // Serve sessions until a fatal bind/session error.
+    // Serve sessions until a fatal bind/session error. Probe connect/drop,
+    // auth mismatches, and incomplete frames must not kill the process —
+    // gallery Connect / Update reconnects often.
     loop {
         match server.serve_one(&mut handler) {
             Ok(()) => println!("session closed; waiting for next gallery client"),
-            Err(IpcError::FrameTooLarge) => {
-                eprintln!("session warning: oversized frame rejected; waiting for next gallery client");
+            Err(e) if session_keep_listening(&e) => {
+                eprintln!("session warning: {e}; waiting for next gallery client");
             }
             Err(e) => {
                 eprintln!("session error: {e}");
                 return ExitCode::FAILURE;
             }
         }
+    }
+}
+
+/// Gallery may probe (connect + drop), use a mismatched secret once, or tear
+/// down mid-handshake. Keep listening so Connect/Update can retry.
+fn session_keep_listening(err: &IpcError) -> bool {
+    match err {
+        IpcError::FrameTooLarge
+        | IpcError::Incomplete
+        | IpcError::AuthFailed
+        | IpcError::ProtocolMismatch { .. } => true,
+        IpcError::Io(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        _ => false,
     }
 }
 
