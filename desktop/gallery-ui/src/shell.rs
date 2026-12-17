@@ -1844,6 +1844,7 @@ impl GalleryApp {
 
     fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
         let _ = ctx;
+        // Soft-cancel so an in-flight viewer returns the session; do not drop rx.
         self.media_jobs.cancel_viewer();
         self.toast.clear();
         self.viewer_item = Some(item.clone());
@@ -1859,17 +1860,25 @@ impl GalleryApp {
         };
         self.overlay = Overlay::Viewer;
 
+        // Real session lock clears `unlocked`. A missing session while still
+        // unlocked means Connect / thumb / download / viewer still holds the
+        // key (common after leaving a playing video) — wait and retry.
+        if !self.unlocked {
+            self.viewer_note = "Vault locked.".into();
+            return;
+        }
         if self.connect_rx.is_some()
             || self.media_jobs.download_busy()
             || self.media_jobs.thumb_busy()
+            || self.media_jobs.viewer_busy()
+            || self.session.is_none()
         {
-            // Wait until session is free; poll will retry via note.
             self.viewer_note = WAIT_FOR_MEDIA.into();
             return;
         }
 
         let Some(session) = self.session.take() else {
-            self.viewer_note = "Vault locked.".into();
+            self.viewer_note = WAIT_FOR_MEDIA.into();
             return;
         };
         let cache = std::mem::take(&mut self.media_cache);
@@ -2026,9 +2035,12 @@ impl GalleryApp {
                     media_cache,
                     result,
                 } => {
+                    // Always reclaim the vault key first — even after Back/leave.
                     self.session = Some(session);
                     self.media_cache = media_cache;
-                    if generation != self.viewer_generation {
+                    if generation != self.viewer_generation
+                        || !matches!(self.overlay, Overlay::Viewer)
+                    {
                         continue;
                     }
                     match result {
@@ -2098,13 +2110,19 @@ impl GalleryApp {
             }
         }
 
-        // Retry deferred viewer open once the session is free.
+        // Retry deferred viewer open once the session is free. Also recover the
+        // old mis-label that showed "Vault locked." when the key was only lent
+        // to a background worker (fixed in open_viewer; retry heals stuck UIs).
         if matches!(self.overlay, Overlay::Viewer)
+            && self.unlocked
             && self.viewer_item.is_some()
             && self.session.is_some()
             && !self.media_jobs.viewer_busy()
+            && !self.media_jobs.thumb_busy()
+            && !self.media_jobs.download_busy()
+            && self.connect_rx.is_none()
             && self.viewer_texture.is_none()
-            && self.viewer_note == WAIT_FOR_MEDIA
+            && (self.viewer_note == WAIT_FOR_MEDIA || self.viewer_note == "Vault locked.")
         {
             if let Some(item) = self.viewer_item.clone() {
                 self.open_viewer(ctx, item);
@@ -2157,7 +2175,8 @@ impl GalleryApp {
         self.thumb_textures.clear();
         self.thumb_miss.clear();
         self.media_cache.clear_memory();
-        self.media_jobs.cancel_viewer();
+        // Discard without reclaim — the vault key is cleared with this lock.
+        self.media_jobs.discard_viewer();
         self.media_jobs = MediaJobs::new();
         self.viewer_item = None;
         self.viewer_texture = None;

@@ -277,12 +277,13 @@ cargo build -p gallery-ui -p gallery-connector
 3. **Settings** → lock on minimize / idle → **Save lock options** (optional strict enable).
 4. **Sources** → **Connect Tato** (auto secret; spawns connector if needed; UI stays interactive while sync runs).
 5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbnails load asynchronously. Search for `demo`, select **Filters → Videos only → Done**, then clear the filter to see images again.
-6. Open **demo.png** → viewer shows the decoded image.
+6. Open **demo.jpg** or **demo.png** → viewer shows the decoded still (not a “Vault locked.” overlay). Header still shows the filename / Tato · JPEG · size; **Save offline** remains available.
 7. Open **demo-stream.mp4** → first decoded frame appears quickly; vault has only the chunks touched so far (`*.gcm`). Use **Play** / scrubber / **Restart**; **Back** or **Esc** cancels decode and restores the grid. Confirm motion (not a still poster-only stub).
-8. **Save offline** in the viewer → Downloads shows the queue, progress and controls.
-9. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext `.mp4`).
-10. Minimize or click **Lock** → vault key cleared; unlock again (PIN or strict passphrase).
-11. (Admin, optional) `.\scripts\isolate-gallery-windows.ps1 -GalleryExe path\to\gallery.exe`.
+8. **Leave-video smoke (session reclaim):** Play **demo-stream.mp4**, press **Back**, then open **demo.jpg** (or another mp4). The still/video must open without “Vault locked.” and without needing **Lock** → PIN again. (Regression: leaving a playing video used to drop the in-RAM vault key.)
+9. **Save offline** in the viewer → Downloads shows the queue, progress and controls.
+10. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext `.mp4`).
+11. Minimize or click **Lock** → vault key cleared; unlock again (PIN or strict passphrase). True lock is the only time the viewer should say the vault is locked.
+12. (Admin, optional) `.\scripts\isolate-gallery-windows.ps1 -GalleryExe path\to\gallery.exe`.
 
 ## Windows downloads smoke (AuthKey **or** mock)
 
