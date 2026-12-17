@@ -240,8 +240,9 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
    .\target\debug\gallery.exe
    ```
 
-5. Unlock → **Sources** → **Connect Tato**. Wait for toast like
-   `Synced N photos/videos across M channels` (all dialogs, not a single channel).
+5. Unlock → **Sources** → **Connect Tato**. Library should switch immediately and
+   show tiles as pages land (toast `Updating… N photos/videos…`), not only after the
+   full catalogue. Final toast: `Synced N photos/videos across M channels`.
 6. Library: confirm photos/videos from multiple chats appear (including a **new test
    channel** after you send clips there). If something is missing, click Library
    **Update**, or open another destination and return to Library (auto re-sync).
@@ -260,6 +261,13 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
 
 If `--serve` fails with missing AuthKey or `SESSION_REVOKED`, try another key
 candidate (`extract-authkey.py --save --index N`) or set `TATOTALK_HOME`.
+
+## Progressive catalogue sync
+
+Connect / Library **Update** pages every Tato dialog (limit 50) and commits each
+page to SQLCipher immediately. The UI refreshes on a ~250 ms debounce while
+`Updating… N photos/videos…` toasts, so large accounts show tiles before the
+final `Synced …` summary — Android Lite `SyncService` / `SYNC_CHANGED` parity.
 
 ## Windows smoke (video decode + DESIGN.md UI + lock/strict)
 
