@@ -1440,7 +1440,9 @@ impl GalleryApp {
             egui::Image::new((tex.id(), show.size())).paint_at(ui, show);
         }
         if self.viewer_texture.is_none() || self.viewer_note.starts_with("Playback failed") {
-            let note = if self.viewer_note.starts_with("Decoding") {
+            let note = if self.viewer_note.starts_with("Decoding")
+                || self.viewer_note.starts_with("Opening video")
+            {
                 "Preparing video…"
             } else {
                 self.viewer_note.as_str()
@@ -1851,7 +1853,8 @@ impl GalleryApp {
         self.viewer_texture = None;
         self.video_pts_ms = 0;
         self.video_duration_ms = u64::from(item.duration).saturating_mul(1000);
-        self.video_playing = false;
+        // Videos autoplay in the same prepare→decode job (no separate Play wait).
+        self.video_playing = item.is_video();
         self.video_buffered = 0;
         self.viewer_note = if item.is_video() {
             "Opening video…".into()
@@ -1934,7 +1937,12 @@ impl GalleryApp {
         let cache = std::mem::take(&mut self.media_cache);
         self.video_playing = true;
         self.viewer_note = "Playing…".into();
-        let from = self.video_pts_ms;
+        // At/near EOS, restart from 0 (Play after natural end must not no-op).
+        let mut from = self.video_pts_ms;
+        if self.video_duration_ms > 0 && from + 250 >= self.video_duration_ms {
+            from = 0;
+            self.video_pts_ms = 0;
+        }
         self.viewer_generation = start_video_play(&mut self.media_jobs, session, cache, item, from);
     }
 

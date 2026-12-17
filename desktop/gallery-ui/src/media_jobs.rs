@@ -405,16 +405,20 @@ fn run_video_job(
         return;
     }
 
+    // Autoplay on open (Android Lite parity): prepare once, demux once, first
+    // frame ASAP, then keep playing in the same job. Do not prime+Done and force
+    // the user to press Play (that used to re-prepare and reopen the demuxer).
     let mut remote = open_remote(&session).ok();
-    let prep = {
-        let buf = BufferedMediaSource::new(item.clone());
-        match remote.as_mut() {
-            Some(r) => buf.prepare(&session, &mut cache, r),
-            None => buf.prepare(&session, &mut cache, &mut VaultOnlyRemote),
-        }
-    };
-    if let Err(e) = prep {
-        send_done(session, cache, ViewerResult::Failed(e.to_string()));
+    let _ = tx.send(ViewerOutcome::VideoProgress {
+        generation,
+        note: "Preparing video…".into(),
+        buffered_chunks: count_buffered(&cache, &session, &item),
+        pts_ms: 0,
+        duration_ms: u64::from(item.duration).saturating_mul(1000),
+    });
+
+    if let Err(e) = ensure_prepared(&session, &mut cache, remote.as_mut(), &item) {
+        send_done(session, cache, ViewerResult::Failed(e));
         return;
     }
     if cancel.load(Ordering::Acquire) {
@@ -430,37 +434,41 @@ fn run_video_job(
         duration_ms: u64::from(item.duration).saturating_mul(1000),
     });
 
-    let decoded = decode_video_at(
-        &session,
-        &mut cache,
-        remote.as_mut(),
-        &item,
-        Arc::clone(&cancel),
-        0,
-        false,
-        &tx,
-        generation,
-    );
+    let result = match remote.as_mut() {
+        Some(r) => play_video_loop(
+            &session,
+            &mut cache,
+            r,
+            &item,
+            Arc::clone(&cancel),
+            0,
+            &tx,
+            generation,
+        ),
+        None => play_video_loop(
+            &session,
+            &mut cache,
+            &mut VaultOnlyRemote,
+            &item,
+            Arc::clone(&cancel),
+            0,
+            &tx,
+            generation,
+        ),
+    };
 
-    match decoded {
-        Ok((frame, pts_ms, duration_ms, buffered)) => {
-            let _ = tx.send(ViewerOutcome::VideoFrame {
-                generation,
-                image: frame.clone(),
-                pts_ms,
-                duration_ms,
-                buffered_chunks: buffered,
-            });
+    let buffered = count_buffered(&cache, &session, &item);
+    match result {
+        Ok((pts_ms, duration_ms)) => {
             send_done(
                 session,
                 cache,
                 ViewerResult::Video {
-                    frame: Some(frame),
+                    frame: None,
                     pts_ms,
                     duration_ms,
                     note: format!(
-                        "Playing · {} · {buffered}/{} chunk(s) · leave cancels",
-                        format_bytes_short(item.size),
+                        "Paused/ended · {pts_ms} ms · {buffered}/{} chunk(s)",
                         item.chunks()
                     ),
                     buffered_chunks: buffered,
@@ -584,19 +592,13 @@ pub fn start_video_play(
             Err(_) => None,
         };
 
-        let prep = {
-            let buf = BufferedMediaSource::new(item.clone());
-            match remote.as_mut() {
-                Some(r) => buf.prepare(&session, &mut cache, r),
-                None => buf.prepare(&session, &mut cache, &mut VaultOnlyRemote),
-            }
-        };
-        if let Err(e) = prep {
+        // Skip IPC/vault re-fetch when open already primed chunk 0 (avoid double-prepare).
+        if let Err(e) = ensure_prepared(&session, &mut cache, remote.as_mut(), &item) {
             let _ = tx.send(ViewerOutcome::Done {
                 generation,
                 session,
                 media_cache: cache,
-                result: ViewerResult::Failed(e.to_string()),
+                result: ViewerResult::Failed(e),
             });
             return;
         }
@@ -732,11 +734,38 @@ fn play_video_loop<S: gallery_core::RemoteBytes>(
     tx: &Sender<ViewerOutcome>,
     generation: JobGen,
 ) -> std::result::Result<(u64, u64), String> {
+    // Snapshot before the demuxer borrows `cache` for the whole play loop.
+    let buffered_at_open = count_buffered(cache, session, item);
+    let _ = tx.send(ViewerOutcome::VideoProgress {
+        generation,
+        note: format!(
+            "Playing · {} · {buffered_at_open}/{} chunk(s)",
+            format_bytes_short(item.size),
+            item.chunks()
+        ),
+        buffered_chunks: buffered_at_open,
+        pts_ms: from_ms,
+        duration_ms: u64::from(item.duration).saturating_mul(1000),
+    });
+
     let source = CacheByteSource::new(session, cache, remote, item.clone(), Arc::clone(&cancel));
     let mut player = open_source(source, Arc::clone(&cancel)).map_err(|e| e.to_string())?;
     let duration_ms = player
         .duration_ms()
         .max(u64::from(item.duration).saturating_mul(1000));
+
+    // Refresh duration once the demuxer is open (catalog duration may be stale/0).
+    let _ = tx.send(ViewerOutcome::VideoProgress {
+        generation,
+        note: format!(
+            "Playing · {} · {buffered_at_open}/{} chunk(s)",
+            format_bytes_short(item.size),
+            item.chunks()
+        ),
+        buffered_chunks: buffered_at_open,
+        pts_ms: from_ms,
+        duration_ms,
+    });
 
     let mut last_pts = 0u64;
     if from_ms > 0 {
@@ -749,6 +778,20 @@ fn play_video_loop<S: gallery_core::RemoteBytes>(
                 duration_ms,
                 buffered_chunks: 0,
             });
+        }
+    } else {
+        // First decoded frame ASAP — no PTS pacing before the UI sees motion.
+        if let Some(frame) = player.next_frame().map_err(|e| e.to_string())? {
+            last_pts = frame.pts_ms;
+            let _ = tx.send(ViewerOutcome::VideoFrame {
+                generation,
+                image: frame.image,
+                pts_ms: frame.pts_ms,
+                duration_ms,
+                buffered_chunks: 0,
+            });
+        } else {
+            return Err("no video frame decoded (need H.264/MP4)".into());
         }
     }
 
@@ -790,6 +833,28 @@ fn play_video_loop<S: gallery_core::RemoteBytes>(
         }
     }
     Ok((last_pts, duration_ms))
+}
+
+/// Ensure chunk 0 is present. No-ops when open/play already cached it (no double-prepare).
+fn ensure_prepared(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    remote: Option<&mut IpcRemote>,
+    item: &MediaItem,
+) -> std::result::Result<(), String> {
+    if item.size == 0 || item.chunks() == 0 {
+        return Ok(());
+    }
+    if cache.has_chunk(session, item, 0) {
+        return Ok(());
+    }
+    let buf = BufferedMediaSource::new(item.clone());
+    match remote {
+        Some(r) => buf.prepare(session, cache, r).map_err(|e| e.to_string()),
+        None => buf
+            .prepare(session, cache, &mut VaultOnlyRemote)
+            .map_err(|e| e.to_string()),
+    }
 }
 
 fn count_buffered(cache: &MediaCache, vault: &VaultSession, item: &MediaItem) -> u32 {
@@ -909,6 +974,70 @@ mod tests {
         assert!(jobs.viewer_busy());
         jobs.discard_viewer();
         assert!(!jobs.viewer_busy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_video_autoplays_first_frame_before_done() {
+        // Seed vault with the faststart demo MP4 so open can prepare without IPC.
+        static DEMO: &[u8] = include_bytes!("../../gallery-core/src/testdata_demo.mp4");
+        let (dir, session) = temp_session();
+        let item = MediaItem {
+            id: 1003,
+            channel: 1,
+            name: "demo-stream.mp4".into(),
+            mime: "video/mp4".into(),
+            size: DEMO.len() as u64,
+            date: 0,
+            width: 320,
+            height: 240,
+            duration: 8,
+            revision: "rev-demo".into(),
+            content_key: String::new(),
+        };
+        for i in 0..item.chunks() {
+            let start = (i as usize) * CHUNK_BYTES as usize;
+            let end = (start + CHUNK_BYTES as usize).min(DEMO.len());
+            session
+                .put_chunk(&item.media_chunk_id(i), &DEMO[start..end])
+                .unwrap();
+        }
+
+        let mut jobs = MediaJobs::new();
+        let t0 = Instant::now();
+        let _ = jobs.open_viewer(session, MediaCache::new(), item);
+        assert!(jobs.viewer_busy());
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut saw_frame = false;
+        let mut frame_at = None;
+        let mut done = false;
+        while Instant::now() < deadline && !done {
+            match jobs.poll_viewer() {
+                Some(ViewerOutcome::VideoFrame { .. }) => {
+                    if !saw_frame {
+                        saw_frame = true;
+                        frame_at = Some(t0.elapsed());
+                        // Soft-cancel after first frame — proves autoplay started
+                        // without waiting for a separate Play job.
+                        jobs.signal_viewer_cancel();
+                    }
+                }
+                Some(ViewerOutcome::Done { .. }) => {
+                    done = true;
+                }
+                Some(_) => {}
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert!(saw_frame, "open must emit a decoded frame (autoplay)");
+        assert!(done, "cancel after first frame must reclaim session via Done");
+        let ms = frame_at.expect("timed").as_millis();
+        // Faststart fixture + vault hits should be well under a few seconds.
+        assert!(
+            ms < 5_000,
+            "first frame took {ms} ms — expected quick progressive open"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
