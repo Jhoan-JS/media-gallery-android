@@ -24,6 +24,7 @@ pub type JobGen = u64;
 
 pub struct MediaJobs {
     thumb_rx: Option<Receiver<ThumbOutcome>>,
+    thumb_cancel: Option<Arc<AtomicBool>>,
     viewer_rx: Option<Receiver<ViewerOutcome>>,
     viewer_cancel: Option<Arc<AtomicBool>>,
     viewer_closed: Option<Arc<AtomicBool>>,
@@ -58,7 +59,8 @@ pub struct VideoUpdate {
 
 struct VideoMailbox {
     playing: bool,
-    seek: Option<u64>,
+    seek: Option<(u64, bool)>,
+    render_size: (u32, u32),
     volume: f32,
     update: Option<VideoUpdate>,
 }
@@ -105,6 +107,7 @@ impl MediaJobs {
     pub fn new() -> Self {
         Self {
             thumb_rx: None,
+            thumb_cancel: None,
             viewer_rx: None,
             viewer_cancel: None,
             viewer_closed: None,
@@ -139,12 +142,24 @@ impl MediaJobs {
         }
         let (tx, rx) = mpsc::channel();
         self.thumb_rx = Some(rx);
-        let cancel = self.background_cancel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.thumb_cancel = Some(Arc::clone(&cancel));
         thread::spawn(move || {
             let key = item.cache_key();
             let image = access.open().and_then(|session| {
-                fetch_thumb_rgba(&session, &mut MediaCache::new(), &item, connector, cancel)
+                fetch_thumb_rgba(
+                    &session,
+                    &mut MediaCache::new(),
+                    &item,
+                    connector,
+                    Arc::clone(&cancel),
+                )
             });
+            let image = if cancel.load(Ordering::Acquire) {
+                Err(VaultError::Locked)
+            } else {
+                image
+            };
             let _ = tx.send(ThumbOutcome {
                 cache_key: key,
                 image,
@@ -156,11 +171,13 @@ impl MediaJobs {
         match self.thumb_rx.as_ref()?.try_recv() {
             Ok(out) => {
                 self.thumb_rx = None;
+                self.thumb_cancel = None;
                 Some(out)
             }
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.thumb_rx = None;
+                self.thumb_cancel = None;
                 None
             }
         }
@@ -174,8 +191,10 @@ impl MediaJobs {
         initial_position_ms: u64,
         playing: bool,
         volume: f32,
+        ctx: eframe::egui::Context,
     ) -> JobGen {
         debug_assert!(!self.viewer_busy());
+        self.cancel_thumbnail();
         self.viewer_gen += 1;
         let generation = self.viewer_gen;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -187,7 +206,8 @@ impl MediaJobs {
         let video = item.is_video().then(|| {
             Arc::new(Mutex::new(VideoMailbox {
                 playing,
-                seek: (initial_position_ms > 0).then_some(initial_position_ms),
+                seek: (initial_position_ms > 0).then_some((initial_position_ms, false)),
+                render_size: (0, 0),
                 volume,
                 update: None,
             }))
@@ -195,10 +215,16 @@ impl MediaJobs {
         self.video = video.clone();
         thread::spawn(move || {
             run_viewer_job(
-                generation, access, connector, item, cancel, closed, tx, video,
+                generation, access, connector, item, cancel, closed, tx, video, ctx,
             );
         });
         generation
+    }
+
+    fn cancel_thumbnail(&self) {
+        if let Some(cancel) = &self.thumb_cancel {
+            cancel.store(true, Ordering::Release);
+        }
     }
 
     pub fn cancel_viewer(&mut self) {
@@ -216,10 +242,16 @@ impl MediaJobs {
         }
     }
 
+    pub fn set_video_render_size(&self, width: u32, height: u32) {
+        if let Some(video) = &self.video {
+            video.lock().expect("video mailbox").render_size = (width, height);
+        }
+    }
+
     pub fn seek_video(&self, position_ms: u64) {
         if let Some(video) = &self.video {
             let mut mailbox = video.lock().expect("video mailbox");
-            mailbox.seek = Some(position_ms);
+            mailbox.seek = Some((position_ms, true));
             mailbox.update = None;
         }
     }
@@ -309,6 +341,7 @@ impl MediaJobs {
 
 impl Drop for MediaJobs {
     fn drop(&mut self) {
+        self.cancel_thumbnail();
         self.cancel_viewer();
         self.background_cancel.store(true, Ordering::Release);
     }
@@ -550,6 +583,7 @@ fn run_viewer_job(
     closed: Arc<AtomicBool>,
     tx: Sender<ViewerOutcome>,
     video: Option<Arc<Mutex<VideoMailbox>>>,
+    ctx: eframe::egui::Context,
 ) {
     let result = access.open().and_then(|session| {
         check_cancel(&cancel)?;
@@ -563,7 +597,7 @@ fn run_viewer_job(
                 &item,
                 Arc::clone(&cancel),
                 false,
-                |source| play_video(generation, &video, source),
+                |source| play_video(generation, &video, source, &ctx),
             )
             .map(|()| ViewerResult::Stopped)
         } else {
@@ -579,12 +613,14 @@ fn run_viewer_job(
         Err(error) => ViewerResult::Failed(error.to_string()),
     };
     let _ = tx.send(ViewerOutcome::Done { generation, result });
+    ctx.request_repaint();
 }
 
 fn play_video(
     generation: JobGen,
     mailbox: &Mutex<VideoMailbox>,
     source: gallery_core::playback::PlaybackRead,
+    ctx: &eframe::egui::Context,
 ) -> gallery_core::Result<()> {
     let cancel = source.cancel_flag();
     let buffer = source.buffer();
@@ -595,16 +631,28 @@ fn play_video(
     let mut ended = false;
     let opened_at = std::time::Instant::now();
     let mut saw_frame = false;
+    let mut last_status = None;
     while !cancel.load(Ordering::Acquire) {
-        let (playing, volume, seek) = {
+        let (playing, volume, seek, (width, height)) = {
             let mut mailbox = mailbox.lock().expect("video mailbox");
-            (mailbox.playing, mailbox.volume, mailbox.seek.take())
+            (
+                mailbox.playing,
+                mailbox.volume,
+                mailbox.seek.take(),
+                mailbox.render_size,
+            )
         };
+        player.set_render_size(width, height);
         requested_seek = seek.or(requested_seek);
         let duration_ms = player.duration_ms();
         if duration_ms > 0 && saw_frame {
-            if let Some(target) = requested_seek.take() {
-                player.seek_ms(target.min(duration_ms.saturating_sub(1)))?;
+            if let Some((target, nearest)) = requested_seek.take() {
+                let target = target.min(duration_ms.saturating_sub(1));
+                if nearest {
+                    player.seek_near_ms(target)?;
+                } else {
+                    player.seek_ms(target)?;
+                }
                 ended = false;
             }
         }
@@ -646,15 +694,26 @@ fn play_video(
         let frame = frame
             .filter(|_| mailbox.seek.is_none())
             .map(|frame| frame.image);
-        mailbox.set_update(VideoUpdate {
-            generation,
-            frame,
-            position_ms: player.position_ms(),
-            duration_ms: player.duration_ms(),
-            buffering: seeking || player.is_buffering(),
-            ended,
-        });
+        let position_ms = player.position_ms();
+        let duration_ms = player.duration_ms();
+        let buffering = seeking || player.is_buffering();
+        let status = (position_ms / 50, duration_ms, buffering, ended, playing);
+        let changed = frame.is_some() || last_status != Some(status);
+        if changed {
+            mailbox.set_update(VideoUpdate {
+                generation,
+                frame,
+                position_ms,
+                duration_ms,
+                buffering,
+                ended,
+            });
+            last_status = Some(status);
+        }
         drop(mailbox);
+        if changed {
+            ctx.request_repaint();
+        }
         thread::sleep(Duration::from_millis(if playing { 10 } else { 30 }));
     }
     Ok(())
@@ -814,6 +873,7 @@ mod tests {
             0,
             true,
             1.,
+            eframe::egui::Context::default(),
         );
         session
             .catalog()
@@ -869,19 +929,33 @@ mod tests {
         let connector = Arc::new(Mutex::new(
             crate::connector_spawn::ConnectorSupervisor::new(),
         ));
-        let generation = jobs.open_viewer(session.worker_access(), connector, item, 0, true, 0.);
+        let generation = jobs.open_viewer(
+            session.worker_access(),
+            connector,
+            item,
+            0,
+            true,
+            0.,
+            eframe::egui::Context::default(),
+        );
         let first = wait_video(&mut jobs, |u| u.frame.is_some());
         assert_eq!(first.generation, generation);
         jobs.seek_video(2_000);
         jobs.seek_video(5_000);
         wait_video(&mut jobs, |u| {
-            !u.buffering && (4_800..6_800).contains(&u.position_ms)
+            !u.buffering && (3_900..6_800).contains(&u.position_ms)
         });
         jobs.set_video_playing(false);
         thread::sleep(Duration::from_millis(150));
         let paused = wait_video(&mut jobs, |u| !u.buffering).position_ms;
-        thread::sleep(Duration::from_millis(200));
-        let still_paused = wait_video(&mut jobs, |u| !u.buffering).position_ms;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut still_paused = paused;
+        while Instant::now() < deadline {
+            if let Some(ViewerOutcome::Video(update)) = jobs.poll_viewer() {
+                still_paused = update.position_ms;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             paused.abs_diff(still_paused) < 100,
             "position advanced while paused"

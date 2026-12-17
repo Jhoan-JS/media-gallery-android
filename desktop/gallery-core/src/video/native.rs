@@ -33,7 +33,19 @@ impl PlaybackPlayer {
     }
 
     pub fn seek_ms(&mut self, position: u64) -> Result<()> {
-        self.inner.seek_ms(position)
+        self.inner.seek_ms(position, false)
+    }
+
+    /// Interactive seek to the nearest sync sample, like Android's scrub control.
+    pub fn seek_near_ms(&mut self, position: u64) -> Result<()> {
+        self.inner.seek_ms(position, true)
+    }
+
+    pub fn set_render_size(&mut self, width: u32, height: u32) {
+        #[cfg(windows)]
+        self.inner.set_render_size(width, height);
+        #[cfg(not(windows))]
+        let _ = (width, height);
     }
 
     pub fn poll_frame(&mut self) -> Result<Option<VideoFrame>> {

@@ -17,7 +17,7 @@ pub(in crate::video) struct Native {
     read_error: Arc<Mutex<Option<String>>>,
     waiting_for_bytes: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-    pending_seek: Option<u64>,
+    pending_seek: Option<(u64, bool)>,
     seeking: bool,
     ended: bool,
     has_picture: bool,
@@ -46,7 +46,7 @@ impl Native {
         let source = make_element("appsrc", "source", *b"mp4 ")?;
         let demux = make_element("qtdemux", "demux", *b"mp4 ")?;
         let video = stream_bin(
-            "queue name=input ! decodebin ! videoconvert ! appsink name=picture sync=true max-buffers=2 drop=true",
+            "queue name=input ! decodebin ! videoconvert ! appsink name=picture sync=true max-buffers=2 drop=true wait-on-eos=false",
         )?;
         let sink = video
             .by_name("picture")
@@ -180,18 +180,23 @@ impl Native {
         Ok(())
     }
 
-    pub(in crate::video) fn seek_ms(&mut self, position: u64) -> Result<()> {
-        self.pending_seek = Some(position);
+    pub(in crate::video) fn seek_ms(&mut self, position: u64, nearest: bool) -> Result<()> {
+        self.pending_seek = Some((position, nearest));
         self.ended = false;
         self.apply_seek()
     }
 
     fn apply_seek(&mut self) -> Result<()> {
-        if let Some(position) = self.pending_seek {
+        if let Some((position, nearest)) = self.pending_seek {
             if self.pipeline.current_state() >= gst::State::Paused {
+                let mode = if nearest {
+                    gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST
+                } else {
+                    gst::SeekFlags::ACCURATE
+                };
                 self.pipeline
                     .seek_simple(
-                        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                        gst::SeekFlags::FLUSH | mode,
                         gst::ClockTime::from_mseconds(position),
                     )
                     .map_err(gst_error)?;
@@ -262,6 +267,9 @@ impl Native {
             self.sink.try_pull_sample(gst::ClockTime::ZERO)
         };
         let Some(sample) = sample else {
+            if self.has_picture && !self.is_seeking() && self.sink.is_eos() {
+                self.ended = true;
+            }
             return Ok(None);
         };
         let frame = frame_from_sample(&sample, *b"mp4 ")?;

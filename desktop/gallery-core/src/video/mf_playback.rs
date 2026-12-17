@@ -24,7 +24,8 @@ pub(in crate::video) struct Native {
     frame: Option<(u32, u32, IWICBitmap)>,
     read_error: Arc<Mutex<Option<String>>>,
     cancel: Arc<AtomicBool>,
-    pending_seek: Option<u64>,
+    pending_seek: Option<(u64, bool)>,
+    render_size: (u32, u32),
     _session: MfSession,
 }
 
@@ -93,6 +94,7 @@ impl Native {
             read_error,
             cancel,
             pending_seek: None,
+            render_size: (0, 0),
             _session: session,
         };
         unsafe {
@@ -131,22 +133,36 @@ impl Native {
         unsafe { self.engine.SetVolume(f64::from(volume.clamp(0.0, 1.0))) }.map_err(mf_error)
     }
 
-    pub(in crate::video) fn seek_ms(&mut self, position: u64) -> Result<()> {
-        self.pending_seek = Some(position);
+    pub(in crate::video) fn seek_ms(&mut self, position: u64, nearest: bool) -> Result<()> {
+        self.pending_seek = Some((position, nearest));
         self.apply_seek()
     }
 
     fn apply_seek(&mut self) -> Result<()> {
-        if let Some(position) = self.pending_seek {
+        if let Some((position, nearest)) = self.pending_seek {
             if unsafe { self.engine.GetReadyState() }
                 >= MF_MEDIA_ENGINE_READY_HAVE_METADATA.0 as u16
             {
-                unsafe { self.engine.SetCurrentTime(position as f64 / 1000.0) }
-                    .map_err(mf_error)?;
+                let position = position as f64 / 1000.0;
+                unsafe {
+                    if nearest {
+                        self.engine
+                            .cast::<IMFMediaEngineEx>()
+                            .map_err(mf_error)?
+                            .SetCurrentTimeEx(position, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE)
+                    } else {
+                        self.engine.SetCurrentTime(position)
+                    }
+                }
+                .map_err(mf_error)?;
                 self.pending_seek = None;
             }
         }
         Ok(())
+    }
+
+    pub(in crate::video) fn set_render_size(&mut self, width: u32, height: u32) {
+        self.render_size = (width, height);
     }
 
     pub(in crate::video) fn poll_frame(&mut self) -> Result<Option<VideoFrame>> {
@@ -196,6 +212,7 @@ impl Native {
             if width == 0 || height == 0 {
                 return Ok(None);
             }
+            (width, height) = fitted_frame_size(width, height, self.render_size);
             let Some(byte_len) = width
                 .checked_mul(height)
                 .and_then(|pixels| pixels.checked_mul(4))
@@ -281,6 +298,27 @@ impl Drop for Native {
             let _ = self.engine.Shutdown();
         }
     }
+}
+
+fn fitted_frame_size(width: u32, height: u32, bounds: (u32, u32)) -> (u32, u32) {
+    let (max_width, max_height) = bounds;
+    if max_width == 0 || max_height == 0 {
+        return (width, height);
+    }
+    let scale = 1.0_f64
+        .min(f64::from(max_width) / f64::from(width))
+        .min(f64::from(max_height) / f64::from(height));
+    (
+        (f64::from(width) * scale).round().max(1.0) as u32,
+        (f64::from(height) * scale).round().max(1.0) as u32,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn fits_video_to_viewer_without_upscaling() {
+    assert_eq!(fitted_frame_size(1080, 1920, (1000, 800)), (450, 800));
+    assert_eq!(fitted_frame_size(320, 240, (1000, 800)), (320, 240));
 }
 
 fn milliseconds(seconds: f64) -> u64 {

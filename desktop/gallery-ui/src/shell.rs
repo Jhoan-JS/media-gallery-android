@@ -1589,6 +1589,13 @@ impl GalleryApp {
             Sense::hover(),
         );
         let (stage, controls) = viewer_rects(bounds, is_video);
+        if is_video {
+            let dpi = ui.ctx().pixels_per_point();
+            self.media_jobs.set_video_render_size(
+                (stage.width() * dpi).max(1.).round() as u32,
+                (stage.height() * dpi).max(1.).round() as u32,
+            );
+        }
         if let Some(tex) = &self.viewer_texture {
             let size = tex.size_vec2();
             let scale = (stage.width() / size.x)
@@ -1628,70 +1635,69 @@ impl GalleryApp {
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             bar.set_clip_rect(ui.clip_rect().intersect(controls));
-            bar.horizontal(|ui| {
-                let (icon, label) = if self.video_playing {
-                    (Icon::Pause, "Pause")
+            let ui = &mut bar;
+            let (icon, label) = if self.video_playing {
+                (Icon::Pause, "Pause")
+            } else {
+                (Icon::Play, "Play")
+            };
+            if tool(ui, icon, label, true, true).clicked() {
+                if self.video_playing {
+                    self.pause_video();
                 } else {
-                    (Icon::Play, "Play")
-                };
-                if tool(ui, icon, label, true, true).clicked() {
-                    if self.video_playing {
-                        self.pause_video();
-                    } else {
-                        self.play_video();
-                    }
+                    self.play_video(ui.ctx());
                 }
-                if tool(ui, Icon::Restart, "Restart", false, true).clicked() {
-                    self.request_video_seek_ms(0);
-                }
-                let audio = if self.video_volume > 0. {
-                    "Mute"
-                } else {
-                    "Unmute"
-                };
-                if ui.button(audio).clicked() {
-                    self.video_volume = if self.video_volume > 0. { 0. } else { 1. };
-                    self.media_jobs.set_video_volume(self.video_volume);
-                }
-                let position = self.video_drag_ms.unwrap_or(self.video_pts_ms);
-                ui.label(
-                    RichText::new(format_timestamp_ms(position))
-                        .monospace()
-                        .size(14.),
-                );
-                let duration = self.video_duration_ms.max(1);
-                let mut value = position.min(duration);
-                let duration_text = format_timestamp_ms(self.video_duration_ms);
-                let label_width = ui
-                    .painter()
-                    .layout_no_wrap(
-                        duration_text.clone(),
-                        egui::FontId::monospace(14.),
-                        color(theme::MUTED),
-                    )
-                    .size()
-                    .x;
-                let remaining_width = ui.available_width();
-                ui.spacing_mut().slider_width = (remaining_width - label_width - 22.).max(12.);
-                let scrub = ui.add_enabled(
-                    self.video_duration_ms > 0,
-                    egui::Slider::new(&mut value, 0..=duration)
-                        .show_value(false)
-                        .trailing_fill(true),
-                );
-                if scrub.drag_stopped() || (scrub.changed() && !scrub.dragged()) {
-                    self.video_drag_ms = None;
-                    self.request_video_seek_ms(value);
-                } else if scrub.dragged() {
-                    self.video_drag_ms = Some(value);
-                }
-                ui.label(
-                    RichText::new(duration_text)
-                        .monospace()
-                        .size(14.)
-                        .color(color(theme::MUTED)),
-                );
-            });
+            }
+            if tool(ui, Icon::Restart, "Restart", false, true).clicked() {
+                self.request_video_seek_ms(0);
+            }
+            let audio = if self.video_volume > 0. {
+                "Mute"
+            } else {
+                "Unmute"
+            };
+            if ui.button(audio).clicked() {
+                self.video_volume = if self.video_volume > 0. { 0. } else { 1. };
+                self.media_jobs.set_video_volume(self.video_volume);
+            }
+            let position = self.video_drag_ms.unwrap_or(self.video_pts_ms);
+            ui.label(
+                RichText::new(format_timestamp_ms(position))
+                    .monospace()
+                    .size(14.),
+            );
+            let duration = self.video_duration_ms.max(1);
+            let mut value = position.min(duration);
+            let duration_text = format_timestamp_ms(self.video_duration_ms);
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(
+                    duration_text.clone(),
+                    egui::FontId::monospace(14.),
+                    color(theme::MUTED),
+                )
+                .size()
+                .x;
+            let remaining_width = ui.available_width();
+            ui.spacing_mut().slider_width = (remaining_width - label_width - 22.).max(12.);
+            let scrub = ui.add_enabled(
+                self.video_duration_ms > 0,
+                egui::Slider::new(&mut value, 0..=duration)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if scrub.drag_stopped() || (scrub.changed() && !scrub.dragged()) {
+                self.video_drag_ms = None;
+                self.request_video_seek_ms(value);
+            } else if scrub.dragged() {
+                self.video_drag_ms = Some(value);
+            }
+            ui.label(
+                RichText::new(duration_text)
+                    .monospace()
+                    .size(14.)
+                    .color(color(theme::MUTED)),
+            );
         }
     }
 
@@ -2002,7 +2008,7 @@ impl GalleryApp {
         }
     }
 
-    fn open_viewer(&mut self, _ctx: &egui::Context, item: MediaItem) {
+    fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
         self.save_playback();
         self.media_jobs.cancel_viewer();
         self.viewer_generation = 0;
@@ -2023,10 +2029,10 @@ impl GalleryApp {
         self.video_drag_ms = None;
         self.viewer_item = Some(item);
         self.overlay = Overlay::Viewer;
-        self.try_start_viewer();
+        self.try_start_viewer(ctx);
     }
 
-    fn try_start_viewer(&mut self) {
+    fn try_start_viewer(&mut self, ctx: &egui::Context) {
         let Some(item) = self.viewer_item.clone() else {
             return;
         };
@@ -2049,6 +2055,7 @@ impl GalleryApp {
             self.video_start_ms,
             self.video_playing,
             self.video_volume,
+            ctx.clone(),
         );
     }
 
@@ -2062,7 +2069,7 @@ impl GalleryApp {
         self.media_jobs.seek_video(target_ms);
     }
 
-    fn play_video(&mut self) {
+    fn play_video(&mut self, ctx: &egui::Context) {
         if self.video_ended {
             self.request_video_seek_ms(0);
         }
@@ -2070,7 +2077,7 @@ impl GalleryApp {
         self.media_jobs.set_video_playing(true);
         if !self.media_jobs.viewer_busy() {
             self.video_start_ms = self.video_pts_ms;
-            self.try_start_viewer();
+            self.try_start_viewer(ctx);
         }
     }
 
@@ -2137,6 +2144,7 @@ impl GalleryApp {
                         self.thumb_miss.insert(key, ());
                     }
                 }
+                Err(VaultError::Locked) => {}
                 Ok(None) | Err(_) => {
                     self.thumb_miss.insert(key, ());
                 }
@@ -2237,13 +2245,10 @@ impl GalleryApp {
             && self.session.is_some()
             && !self.media_jobs.viewer_busy()
         {
-            self.try_start_viewer();
+            self.try_start_viewer(ctx);
         }
 
-        if self.media_jobs.thumb_busy()
-            || self.media_jobs.viewer_busy()
-            || self.connect_rx.is_some()
-        {
+        if self.media_jobs.thumb_busy() || self.connect_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
@@ -2587,8 +2592,12 @@ fn viewer_rects(bounds: egui::Rect, is_video: bool) -> (egui::Rect, Option<egui:
     if !is_video {
         return (bounds, None);
     }
-    let top = (bounds.bottom() - TOUCH).max(bounds.top());
-    let controls = egui::Rect::from_min_max(egui::pos2(bounds.left(), top), bounds.max);
+    let bottom = (bounds.bottom() - 8.).max(bounds.top());
+    let top = (bottom - TOUCH).max(bounds.top());
+    let controls = egui::Rect::from_min_max(
+        egui::pos2(bounds.left(), top),
+        egui::pos2(bounds.right(), bottom),
+    );
     let stage = egui::Rect::from_min_max(
         bounds.min,
         egui::pos2(bounds.right(), (top - 8.).max(bounds.top())),
@@ -2981,7 +2990,7 @@ mod presentation_tests {
         let bounds = egui::Rect::from_min_size(egui::pos2(35., 80.), egui::vec2(1000., 500.));
         let (stage, controls) = viewer_rects(bounds, true);
         let controls = controls.unwrap();
-        assert_eq!(controls.bottom(), bounds.bottom());
+        assert_eq!(controls.bottom(), bounds.bottom() - 8.);
         assert_eq!(controls.height(), TOUCH);
         assert!(stage.bottom() < controls.top());
         assert_eq!(stage.top(), bounds.top());
