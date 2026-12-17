@@ -15,6 +15,9 @@ pub struct TatoHandler {
     conn: PotatoConnection,
     account: String,
     caps: Capabilities,
+    /// Resolved `upload.getFile` locations. The next 128 KiB chunks of the same
+    /// file skip `messages.getHistory` (that lookup was once per chunk and stalled playback).
+    file_locs: FileLocCache,
 }
 
 impl TatoHandler {
@@ -26,6 +29,7 @@ impl TatoHandler {
             conn,
             account,
             caps: Capabilities::default(),
+            file_locs: FileLocCache::default(),
         })
     }
 
@@ -246,22 +250,39 @@ fn fetch_bytes(
         .parse()
         .map_err(|_| IpcError::Other("message_id must be an integer".into()))?;
 
-    let (spec, access_hash) =
-        resolve_or_name(&mut handler.conn, channel).map_err(|e| IpcError::Other(e))?;
-    let raw = fetch_history_at(&mut handler.conn, &spec, access_hash, msg_id)
-        .map_err(|e| IpcError::Other(e))?;
-    let media_bytes = types::find_message_media(&raw, msg_id as u32)
-        .map_err(|e| IpcError::Other(e))?
-        .ok_or_else(|| IpcError::Other(format!("media not found for message {msg_id}")))?;
-    let loc = extract_media_location(&media_bytes).map_err(|e| IpcError::Other(e))?;
-    if loc.revision != revision {
-        return Err(IpcError::Other(format!(
-            "revision mismatch: got {}, expected {revision}",
-            loc.revision
-        )));
+    let key = (
+        channel.to_string(),
+        message_id.to_string(),
+        revision.to_string(),
+    );
+    // One retry: a stale file reference is dropped and resolved again.
+    let mut bytes = None;
+    let mut last_err: Option<String> = None;
+    for _attempt in 0..2 {
+        let location = match handler.file_locs.get(&key) {
+            Some(loc) => loc,
+            None => {
+                let loc = resolve_location(handler, channel, revision, msg_id)?;
+                handler.file_locs.insert(key.clone(), loc.clone());
+                loc
+            }
+        };
+        match fetch_range(&mut handler.conn, &location, offset, length) {
+            Ok(buf) => {
+                bytes = Some(buf);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                handler.file_locs.invalidate(&key);
+            }
+        }
     }
-    let mut bytes = fetch_range(&mut handler.conn, &loc.location, offset, length)
-        .map_err(|e| IpcError::Other(e))?;
+    let mut bytes = bytes.ok_or_else(|| {
+        IpcError::Other(
+            last_err.unwrap_or_else(|| format!("upload.getFile failed for message {message_id}")),
+        )
+    })?;
     // If MTProto returned more than asked (or a buggy length), never put a
     // multi-MiB hex blob into one IPC frame — trim to the requested window and
     // refuse anything that still exceeds the preferred hex budget.
@@ -286,6 +307,56 @@ fn fetch_bytes(
         page: None,
         data_hex: Some(hex::encode(bytes)),
     })
+}
+
+fn resolve_location(
+    handler: &mut TatoHandler,
+    channel: &str,
+    revision: &str,
+    msg_id: i32,
+) -> Result<Vec<u8>> {
+    let (spec, access_hash) =
+        resolve_or_name(&mut handler.conn, channel).map_err(|e| IpcError::Other(e))?;
+    let raw = fetch_history_at(&mut handler.conn, &spec, access_hash, msg_id)
+        .map_err(|e| IpcError::Other(e))?;
+    let media_bytes = types::find_message_media(&raw, msg_id as u32)
+        .map_err(|e| IpcError::Other(e))?
+        .ok_or_else(|| IpcError::Other(format!("media not found for message {msg_id}")))?;
+    let loc = extract_media_location(&media_bytes).map_err(|e| IpcError::Other(e))?;
+    if loc.revision != revision {
+        return Err(IpcError::Other(format!(
+            "revision mismatch: got {}, expected {revision}",
+            loc.revision
+        )));
+    }
+    Ok(loc.location)
+}
+
+/// Small FIFO of file locations so sequential 128 KiB reads do not repeat history RPCs.
+#[derive(Debug, Default)]
+struct FileLocCache {
+    slots: Vec<((String, String, String), Vec<u8>)>,
+}
+
+impl FileLocCache {
+    fn get(&self, key: &(String, String, String)) -> Option<Vec<u8>> {
+        self.slots
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, loc)| loc.clone())
+    }
+
+    fn insert(&mut self, key: (String, String, String), location: Vec<u8>) {
+        self.slots.retain(|(k, _)| k != &key);
+        self.slots.push((key, location));
+        if self.slots.len() > 32 {
+            self.slots.remove(0);
+        }
+    }
+
+    fn invalidate(&mut self, key: &(String, String, String)) {
+        self.slots.retain(|(k, _)| k != key);
+    }
 }
 
 fn fetch_history_at(
@@ -319,8 +390,7 @@ fn resolve_account(conn: &mut PotatoConnection) -> std::result::Result<String, S
     // users.getUsers + inputUserSelf — same identity probe as `tatotalk status`.
     let mut w = TLWriter::new();
     w.ctor(
-        schema::find_ctor("users.getUsers")
-            .ok_or_else(|| "users.getUsers missing".to_string())?,
+        schema::find_ctor("users.getUsers").ok_or_else(|| "users.getUsers missing".to_string())?,
     );
     w.ctor(types::C_VECTOR).int(1).ctor(0xF7C1B13F); // inputUserSelf
     let raw = conn.invoke(&w.build())?;
@@ -330,4 +400,32 @@ fn resolve_account(conn: &mut PotatoConnection) -> std::result::Result<String, S
     }
     // Fallback: opaque auth key id (never the key bytes).
     Ok(format!("tato:key_{:016x}", conn.key_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileLocCache;
+
+    fn key(n: u8) -> (String, String, String) {
+        (format!("ch{n}"), format!("{n}"), format!("rev{n}"))
+    }
+
+    #[test]
+    fn file_location_is_reused_until_invalidated_and_capped() {
+        let mut cache = FileLocCache::default();
+        let first = key(1);
+        cache.insert(first.clone(), b"loc-1".to_vec());
+        assert_eq!(cache.get(&first).as_deref(), Some(&b"loc-1"[..]));
+        cache.insert(first.clone(), b"loc-1b".to_vec());
+        assert_eq!(cache.get(&first).as_deref(), Some(&b"loc-1b"[..]));
+        cache.invalidate(&first);
+        assert!(cache.get(&first).is_none());
+
+        for n in 0..40u8 {
+            cache.insert(key(n), vec![n]);
+        }
+        assert!(cache.slots.len() <= 32);
+        assert!(cache.get(&key(0)).is_none(), "oldest location should drop");
+        assert_eq!(cache.get(&key(39)).as_deref(), Some(&[39][..]));
+    }
 }

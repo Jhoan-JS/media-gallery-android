@@ -1,7 +1,8 @@
 //! Background media work — never run connector IPC / decrypt loops on the egui thread.
 //!
 //! Mirrors Android Lite: thumbs decode off-UI; viewer `prepare` waits for chunk 0 only;
-//! video reads stream 128 KiB ranges on demand and cancel on leave.
+//! video playback prefetches the next 128 KiB chunks on an I/O thread while the
+//! decoder only waits for the chunk it is reading. Cancel on leave.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,8 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 use gallery_core::{
-    decode_rgba, open_source, BufferedMediaSource, CacheByteSource, DownloadQueue, MediaCache,
-    MediaItem, RgbaImage, StepOutcome, VaultSession, CHUNK_BYTES,
+    decode_rgba, drive_playback, open_source, video_still_png, BufferedMediaSource, DownloadQueue,
+    MediaCache, MediaItem, RemoteBytes, RgbaImage, StepOutcome, VaultSession, CHUNK_BYTES,
 };
 
 use crate::ipc_bridge::IpcRemote;
@@ -279,15 +280,57 @@ fn fetch_thumb_rgba(
     cache: &mut MediaCache,
     item: &MediaItem,
 ) -> Option<RgbaImage> {
-    let bytes = match cache.thumbnail(session, &mut VaultOnlyRemote, item) {
-        Ok(b) => b,
-        Err(_) => {
-            let mut remote = IpcRemote::connect_from_env().ok()?;
-            let _ = remote.hydrate_channels_from_catalog(session.catalog());
-            cache.thumbnail(session, &mut remote, item).ok()?
+    if let Some(img) = cached_image_preview(session, cache, item) {
+        return Some(img);
+    }
+    // Android `rememberVideoThumbnail(allowRemote = false)` when the bytes are
+    // already in the vault (after a view, or a partial download).
+    if item.is_video() && cache.has_chunk(session, item, 0) {
+        if let Some(img) = store_video_still(session, cache, &mut VaultOnlyRemote, item) {
+            return Some(img);
         }
-    };
-    decode_rgba(&bytes).ok()
+    }
+    let mut remote = IpcRemote::connect_from_env().ok()?;
+    let _ = remote.hydrate_channels_from_catalog(session.catalog());
+    if let Ok(bytes) = remote.thumbnail(item) {
+        if let Ok(img) = decode_rgba(&bytes) {
+            let _ = cache.store_thumbnail(session, item, &bytes);
+            return Some(img);
+        }
+    }
+    // Connector thumbs for MP4 are a file prefix, not a bitmap. Android falls
+    // through to a decoded still; we do the same, fetching only the preview budget.
+    if item.is_video() {
+        return store_video_still(session, cache, &mut remote, item);
+    }
+    None
+}
+
+fn cached_image_preview(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    item: &MediaItem,
+) -> Option<RgbaImage> {
+    let bytes = cache.cached_preview(session, item).ok()??;
+    match decode_rgba(&bytes) {
+        Ok(img) => Some(img),
+        Err(_) => {
+            let _ = cache.discard_thumbnail(session, item);
+            None
+        }
+    }
+}
+
+fn store_video_still<S: RemoteBytes>(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    remote: &mut S,
+    item: &MediaItem,
+) -> Option<RgbaImage> {
+    let png = video_still_png(session, cache, remote, item).ok()?;
+    let img = decode_rgba(&png).ok()?;
+    let _ = cache.store_thumbnail(session, item, &png);
+    Some(img)
 }
 
 fn run_viewer_job(
@@ -696,27 +739,38 @@ fn decode_video_at_inner<S: gallery_core::RemoteBytes>(
     tx: &Sender<ViewerOutcome>,
     generation: JobGen,
 ) -> std::result::Result<(RgbaImage, u64, u64, u32), String> {
-    let (image, pts_ms, duration_ms) = {
-        let source =
-            CacheByteSource::new(session, cache, remote, item.clone(), Arc::clone(&cancel));
-        let mut player = open_source(source, Arc::clone(&cancel)).map_err(|e| e.to_string())?;
-        let duration_ms = player
-            .duration_ms()
-            .max(u64::from(item.duration).saturating_mul(1000));
-        let frame = if do_seek || target_ms > 0 {
-            player
-                .seek_ms(target_ms)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "no frame at seek position".to_string())?
-        } else {
-            player
-                .next_frame()
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "no video frame decoded (need H.264/MP4)".to_string())?
-        };
-        (frame.image, frame.pts_ms, duration_ms)
-    };
-    let buffered = count_buffered(cache, session, item);
+    let (image, pts_ms, duration_ms, buffered) = drive_playback(
+        session,
+        cache,
+        remote,
+        item,
+        Arc::clone(&cancel),
+        |source| {
+            let level = source.buffered_counter();
+            let flag = source.cancel_flag();
+            let mut player = open_source(source, flag).map_err(|e| e.to_string())?;
+            let duration_ms = player
+                .duration_ms()
+                .max(u64::from(item.duration).saturating_mul(1000));
+            let frame = if do_seek || target_ms > 0 {
+                player
+                    .seek_ms(target_ms)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "no frame at seek position".to_string())?
+            } else {
+                player
+                    .next_frame()
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "no video frame decoded (need H.264/MP4)".to_string())?
+            };
+            Ok::<_, String>((
+                frame.image,
+                frame.pts_ms,
+                duration_ms,
+                level.load(Ordering::Relaxed),
+            ))
+        },
+    )?;
     let _ = tx.send(ViewerOutcome::VideoProgress {
         generation,
         note: format!("Frame @ {pts_ms} ms / {duration_ms} ms · {buffered} chunk(s)"),
@@ -751,91 +805,129 @@ fn play_video_loop<S: gallery_core::RemoteBytes>(
         duration_ms: u64::from(item.duration).saturating_mul(1000),
     });
 
-    let source = CacheByteSource::new(session, cache, remote, item.clone(), Arc::clone(&cancel));
-    let mut player = open_source(source, Arc::clone(&cancel)).map_err(|e| e.to_string())?;
-    let duration_ms = player
-        .duration_ms()
-        .max(u64::from(item.duration).saturating_mul(1000));
+    drive_playback(
+        session,
+        cache,
+        remote,
+        item,
+        Arc::clone(&cancel),
+        |source| {
+            let level = source.buffered_counter();
+            let flag = source.cancel_flag();
+            let mut player = open_source(source, Arc::clone(&flag)).map_err(|e| e.to_string())?;
+            let duration_ms = player
+                .duration_ms()
+                .max(u64::from(item.duration).saturating_mul(1000));
+            let buffered_now = level.load(Ordering::Relaxed).max(buffered_at_open);
 
-    // Refresh duration once the demuxer is open (catalog duration may be stale/0).
-    let _ = tx.send(ViewerOutcome::VideoProgress {
-        generation,
-        note: format!(
-            "Playing · {} · {buffered_at_open}/{} chunk(s)",
-            format_bytes_short(item.size),
-            item.chunks()
-        ),
-        buffered_chunks: buffered_at_open,
-        pts_ms: from_ms,
-        duration_ms,
-    });
-
-    let mut last_pts = 0u64;
-    if from_ms > 0 {
-        if let Some(frame) = player.seek_ms(from_ms).map_err(|e| e.to_string())? {
-            last_pts = frame.pts_ms;
-            let _ = tx.send(ViewerOutcome::VideoFrame {
+            // Refresh duration once the demuxer is open (catalog duration may be stale/0).
+            let _ = tx.send(ViewerOutcome::VideoProgress {
                 generation,
-                image: frame.image,
-                pts_ms: frame.pts_ms,
+                note: format!(
+                    "Playing · {} · {buffered_now}/{} chunk(s)",
+                    format_bytes_short(item.size),
+                    item.chunks()
+                ),
+                buffered_chunks: buffered_now,
+                pts_ms: from_ms,
                 duration_ms,
-                buffered_chunks: 0,
             });
-        }
-    } else {
-        // First decoded frame ASAP — no PTS pacing before the UI sees motion.
-        if let Some(frame) = player.next_frame().map_err(|e| e.to_string())? {
-            last_pts = frame.pts_ms;
-            let _ = tx.send(ViewerOutcome::VideoFrame {
-                generation,
-                image: frame.image,
-                pts_ms: frame.pts_ms,
-                duration_ms,
-                buffered_chunks: 0,
-            });
-        } else {
-            return Err("no video frame decoded (need H.264/MP4)".into());
-        }
-    }
 
-    let wall_start = std::time::Instant::now();
-    let pts_origin = last_pts;
-
-    while !cancel.load(Ordering::Acquire) {
-        let Some(frame) = player.next_frame().map_err(|e| e.to_string())? else {
-            break;
-        };
-        // Pace to presentation timestamps (cap catch-up sleeps).
-        let target = wall_start + Duration::from_millis(frame.pts_ms.saturating_sub(pts_origin));
-        let now = std::time::Instant::now();
-        if target > now {
-            let wait = (target - now).min(Duration::from_millis(80));
-            let slice = Duration::from_millis(10);
-            let mut left = wait;
-            while left > Duration::ZERO && !cancel.load(Ordering::Acquire) {
-                let step = left.min(slice);
-                thread::sleep(step);
-                left = left.saturating_sub(step);
+            let mut last_pts = 0u64;
+            if from_ms > 0 {
+                match player.seek_ms(from_ms) {
+                    Ok(Some(frame)) => {
+                        last_pts = frame.pts_ms;
+                        let _ = tx.send(ViewerOutcome::VideoFrame {
+                            generation,
+                            image: frame.image,
+                            pts_ms: frame.pts_ms,
+                            duration_ms,
+                            buffered_chunks: level.load(Ordering::Relaxed),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return Ok((last_pts, duration_ms));
+                        }
+                        return Err(e.to_string());
+                    }
+                }
+            } else {
+                // First decoded frame ASAP — no PTS pacing before the UI sees motion.
+                match player.next_frame() {
+                    Ok(Some(frame)) => {
+                        last_pts = frame.pts_ms;
+                        let _ = tx.send(ViewerOutcome::VideoFrame {
+                            generation,
+                            image: frame.image,
+                            pts_ms: frame.pts_ms,
+                            duration_ms,
+                            buffered_chunks: level.load(Ordering::Relaxed),
+                        });
+                    }
+                    Ok(None) => {
+                        return Err("no video frame decoded (need H.264/MP4)".into());
+                    }
+                    Err(e) => {
+                        if cancel.load(Ordering::Acquire) {
+                            return Ok((last_pts, duration_ms));
+                        }
+                        return Err(e.to_string());
+                    }
+                }
             }
-        }
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
-        last_pts = frame.pts_ms;
-        if tx
-            .send(ViewerOutcome::VideoFrame {
-                generation,
-                image: frame.image,
-                pts_ms: frame.pts_ms,
-                duration_ms,
-                buffered_chunks: 0,
-            })
-            .is_err()
-        {
-            break;
-        }
-    }
-    Ok((last_pts, duration_ms))
+
+            let wall_start = std::time::Instant::now();
+            let pts_origin = last_pts;
+
+            while !cancel.load(Ordering::Acquire) {
+                let frame = match player.next_frame() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // Leave / pause sets the cancel flag while a read is in flight.
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        return Err(e.to_string());
+                    }
+                };
+                // Pace to presentation timestamps (cap catch-up sleeps).
+                let target =
+                    wall_start + Duration::from_millis(frame.pts_ms.saturating_sub(pts_origin));
+                let now = std::time::Instant::now();
+                if target > now {
+                    let wait = (target - now).min(Duration::from_millis(80));
+                    let slice = Duration::from_millis(10);
+                    let mut left = wait;
+                    while left > Duration::ZERO && !cancel.load(Ordering::Acquire) {
+                        let step = left.min(slice);
+                        thread::sleep(step);
+                        left = left.saturating_sub(step);
+                    }
+                }
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                last_pts = frame.pts_ms;
+                if tx
+                    .send(ViewerOutcome::VideoFrame {
+                        generation,
+                        image: frame.image,
+                        pts_ms: frame.pts_ms,
+                        duration_ms,
+                        buffered_chunks: level.load(Ordering::Relaxed),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok((last_pts, duration_ms))
+        },
+    )
 }
 
 /// Ensure chunk 0 is present. No-ops when open/play already cached it (no double-prepare).

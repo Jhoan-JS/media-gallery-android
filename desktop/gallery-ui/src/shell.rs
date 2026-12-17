@@ -114,6 +114,8 @@ pub struct GalleryApp {
     settings_phrase: String,
     settings_phrase_confirm: String,
     idle_mins_buf: String,
+    /// Update/sync clicked while the vault key is still on a viewer worker.
+    sync_after_idle: bool,
 }
 
 impl GalleryApp {
@@ -167,6 +169,7 @@ impl GalleryApp {
             settings_phrase: String::new(),
             settings_phrase_confirm: String::new(),
             idle_mins_buf: idle_mins_string(lock_prefs.idle_lock_secs),
+            sync_after_idle: false,
         }
     }
 }
@@ -1797,8 +1800,42 @@ impl GalleryApp {
             self.toast = "Connect already in progress…".into();
             return;
         }
+        let worker_busy = self.media_jobs.viewer_busy()
+            || self.media_jobs.thumb_busy()
+            || self.media_jobs.download_busy();
+        match sync_start(self.unlocked, self.session.is_some(), worker_busy) {
+            SyncStart::NeedsUnlock => {
+                self.sync_after_idle = false;
+                self.toast = "Unlock the vault first.".into();
+                return;
+            }
+            SyncStart::QueueUntilIdle => {
+                // #19 soft-cancel still holds the key after Back. The library
+                // stays visible; do not call that a lock. Start sync on reclaim.
+                if !self.sync_after_idle {
+                    self.toast =
+                        "Update queued — it will run when the viewer returns the vault.".into();
+                }
+                self.sync_after_idle = true;
+                return;
+            }
+            SyncStart::Ready => {
+                self.sync_after_idle = false;
+            }
+        }
+        self.spawn_tato_sync();
+    }
+
+    fn maybe_start_queued_sync(&mut self) {
+        if self.sync_after_idle && self.connect_rx.is_none() {
+            self.connect_tato();
+        }
+    }
+
+    fn spawn_tato_sync(&mut self) {
         let Some(session) = self.session.take() else {
-            self.toast = "Unlock the vault first.".into();
+            self.sync_after_idle = true;
+            self.toast = "Update queued — it will run when the viewer returns the vault.".into();
             return;
         };
         let mut media_cache = std::mem::take(&mut self.media_cache);
@@ -2191,9 +2228,11 @@ impl GalleryApp {
             || self.media_jobs.viewer_busy()
             || self.media_jobs.download_busy()
             || self.connect_rx.is_some()
+            || self.sync_after_idle
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        self.maybe_start_queued_sync();
     }
 
     fn persist_active_viewport(&mut self) {
@@ -2243,6 +2282,7 @@ impl GalleryApp {
         self.video_duration_ms = 0;
         self.video_playing = false;
         self.video_buffered = 0;
+        self.sync_after_idle = false;
         let strict = VaultSession::strict_enabled(&self.vault_root);
         self.status = if strict {
             "Vault locked. Enter strict passphrase to unlock. There is no recovery.".into()
@@ -2804,6 +2844,28 @@ fn rail_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, primary
     res.clicked()
 }
 
+/// Whether Update/sync may take the vault key.
+///
+/// A real lock clears `unlocked`. After leaving a video the key is only lent
+/// to the worker until [`crate::media_jobs::MediaJobs::poll_viewer`] returns it
+/// (#19). That state must queue sync, not report "Unlock the vault first."
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncStart {
+    NeedsUnlock,
+    QueueUntilIdle,
+    Ready,
+}
+
+fn sync_start(unlocked: bool, session_present: bool, worker_busy: bool) -> SyncStart {
+    if !unlocked {
+        SyncStart::NeedsUnlock
+    } else if !session_present || worker_busy {
+        SyncStart::QueueUntilIdle
+    } else {
+        SyncStart::Ready
+    }
+}
+
 fn tool(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -3015,5 +3077,19 @@ mod presentation_tests {
         };
         assert!(!matches_filter(&image, "verde", true));
         assert!(matches_filter(&image, "verde", false));
+    }
+
+    #[test]
+    fn update_after_viewer_queues_until_the_session_returns() {
+        assert_eq!(
+            sync_start(false, false, false),
+            SyncStart::NeedsUnlock,
+            "a locked vault is the only Unlock path"
+        );
+        // Library still showing, key lent to the viewer after Back.
+        assert_eq!(sync_start(true, false, true), SyncStart::QueueUntilIdle);
+        assert_eq!(sync_start(true, false, false), SyncStart::QueueUntilIdle);
+        assert_eq!(sync_start(true, true, true), SyncStart::QueueUntilIdle);
+        assert_eq!(sync_start(true, true, false), SyncStart::Ready);
     }
 }

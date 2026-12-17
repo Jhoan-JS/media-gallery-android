@@ -19,6 +19,7 @@ pub mod error;
 pub mod image_decode;
 pub mod media;
 pub mod media_cache;
+pub mod playback;
 pub mod session_lock;
 pub mod source;
 pub mod theme;
@@ -34,9 +35,10 @@ pub use download::{
     DownloadRow, DownloadStatus, StepOutcome, Transfer, ERROR_CHANGED, ERROR_NO_SPACE,
 };
 pub use error::{Result, VaultError};
-pub use image_decode::{decode_rgba, RgbaImage};
+pub use image_decode::{decode_rgba, encode_preview_png, RgbaImage};
 pub use media::MediaItem;
 pub use media_cache::{MediaCache, RemoteBytes};
+pub use playback::{drive_playback, video_still_png};
 pub use session_lock::{SessionLockPrefs, DEFAULT_IDLE_LOCK_SECS, STRICT_PASSPHRASE_MIN_LEN};
 pub use source::SourceKind;
 pub use vault::{vault_exists, VaultSession};
