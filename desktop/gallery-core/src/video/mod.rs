@@ -1,9 +1,11 @@
-//! Progressive H.264/MP4 decode fed from 128 KiB vault/IPC chunks (no plaintext temps).
+//! Progressive MP4 decode fed from 128 KiB vault/IPC chunks (no plaintext temps).
 //!
-//! Demux via `mp4` over [`crate::chunk_io::ProgressiveIo`]; decode via OpenH264.
-//! Audio is ignored in v1 — picture frames drive the viewer.
+//! H.264 is demuxed with `mp4` and decoded with OpenH264. HEVC (`hvc1` / `hev1` / …)
+//! goes to the OS decoder: Media Foundation on Windows, GStreamer on Linux.
+//! Plaintext stays in RAM. Audio is ignored in v1 — picture frames drive the viewer.
 
 mod avcc;
+mod hevc;
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +29,7 @@ pub struct VideoFrame {
 }
 
 /// Progressive MP4/H.264 player over a seekable byte source.
-pub struct VideoPlayer<R: Read + Seek> {
+struct H264Player<R: Read + Seek> {
     mp4: Mp4Reader<R>,
     track_id: u32,
     sample_count: u32,
@@ -42,7 +44,7 @@ pub struct VideoPlayer<R: Read + Seek> {
     cancel: Arc<AtomicBool>,
 }
 
-impl<R: Read + Seek> VideoPlayer<R> {
+impl<R: Read + Seek> H264Player<R> {
     /// Open an MP4 demuxer on `reader` (size must match the media object).
     pub fn open(mut reader: R, size: u64, cancel: Arc<AtomicBool>) -> Result<Self> {
         if cancel.load(Ordering::Acquire) {
@@ -53,7 +55,10 @@ impl<R: Read + Seek> VideoPlayer<R> {
         let sample_entry = sniff_video_sample_entry(&mut reader, size).ok().flatten();
         if let Some(fourcc) = sample_entry {
             if is_hevc(fourcc) {
-                return Err(hevc_unsupported(fourcc));
+                return Err(hevc::decode_error(
+                    fourcc,
+                    "the OS HEVC decoder is missing or rejected this clip. Install it and reopen this clip.",
+                ));
             }
         }
         reader
@@ -83,7 +88,10 @@ impl<R: Read + Seek> VideoPlayer<R> {
                 VaultError::Catalog(format!("media type: {named}"))
             })?;
             if media_type == mp4::MediaType::H265 {
-                return Err(hevc_unsupported(*b"hev1"));
+                return Err(hevc::decode_error(
+                    sample_entry.unwrap_or(*b"hev1"),
+                    "the OS HEVC decoder is missing or rejected this clip. Install it and reopen this clip.",
+                ));
             }
             if media_type != mp4::MediaType::H264 {
                 return Err(VaultError::Catalog(format!(
@@ -263,11 +271,93 @@ fn fourcc_label(fourcc: &[u8; 4]) -> String {
     }
 }
 
-fn hevc_unsupported(fourcc: [u8; 4]) -> VaultError {
-    VaultError::Catalog(format!(
-        "HEVC ({}) cannot be decoded with OpenH264; Android plays this codec with the device decoder",
-        fourcc_label(&fourcc)
-    ))
+enum Engine<R: Read + Seek> {
+    H264(H264Player<R>),
+    Hevc(hevc::Player<R>),
+}
+
+/// Progressive MP4 player. H.264 uses OpenH264. HEVC uses the OS decoder.
+pub struct VideoPlayer<R: Read + Seek> {
+    inner: Engine<R>,
+}
+
+impl<R: Read + Seek> VideoPlayer<R> {
+    /// Open an MP4 demuxer on `reader` (size must match the media object).
+    pub fn open(mut reader: R, size: u64, cancel: Arc<AtomicBool>) -> Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(VaultError::Catalog("viewer closed".into()));
+        }
+        let sample_entry = sniff_video_sample_entry(&mut reader, size).ok().flatten();
+        if let Some(fourcc) = sample_entry {
+            if is_hevc(fourcc) {
+                reader
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|e| VaultError::Catalog(format!("mp4 header: {e}")))?;
+                let player = hevc::Player::open(reader, size, fourcc, cancel)?;
+                return Ok(Self {
+                    inner: Engine::Hevc(player),
+                });
+            }
+        }
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| VaultError::Catalog(format!("mp4 header: {e}")))?;
+        let player = H264Player::open(reader, size, cancel)?;
+        Ok(Self {
+            inner: Engine::H264(player),
+        })
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        match &self.inner {
+            Engine::H264(player) => player.duration_ms(),
+            Engine::Hevc(player) => player.duration_ms(),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match &self.inner {
+            Engine::H264(player) => player.width(),
+            Engine::Hevc(player) => player.width(),
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match &self.inner {
+            Engine::H264(player) => player.height(),
+            Engine::Hevc(player) => player.height(),
+        }
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        match &self.inner {
+            Engine::H264(player) => player.sample_count(),
+            Engine::Hevc(player) => player.sample_count(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        match &self.inner {
+            Engine::H264(player) => player.is_cancelled(),
+            Engine::Hevc(player) => player.is_cancelled(),
+        }
+    }
+
+    /// Decode the next picture, or `Ok(None)` at end-of-stream / cancel.
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+        match &mut self.inner {
+            Engine::H264(player) => player.next_frame(),
+            Engine::Hevc(player) => player.next_frame(),
+        }
+    }
+
+    /// Seek to approximately `target_ms` (nearest sync sample at or before).
+    pub fn seek_ms(&mut self, target_ms: u64) -> Result<Option<VideoFrame>> {
+        match &mut self.inner {
+            Engine::H264(player) => player.seek_ms(target_ms),
+            Engine::Hevc(player) => player.seek_ms(target_ms),
+        }
+    }
 }
 
 /// First video-track sample-entry fourcc (`avc1`, `hvc1`, …).
@@ -454,6 +544,10 @@ mod tests {
         assert!(msg.contains("HEVC"), "{msg}");
         assert!(msg.contains("hvc1"), "{msg}");
         assert!(!msg.contains("unsupported media type"), "{msg}");
+        #[cfg(windows)]
+        assert!(msg.contains("Media Foundation"), "{msg}");
+        #[cfg(target_os = "linux")]
+        assert!(msg.contains("GStreamer"), "{msg}");
     }
 
     #[test]

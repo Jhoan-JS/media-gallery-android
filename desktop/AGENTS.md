@@ -60,7 +60,7 @@ Phases landed as PRs **#5–#15** on `media-gallery-android`. Summary:
 | Thumbs / chunks | Async thumbs; 128 KiB ranges; MediaCache; progressive stream (not full-file wait) |
 | Downloads | Resumable offline queue; vault-only writes |
 | Lock / strict | Idle/minimize lock; strict passphrase; OS isolation docs/scripts |
-| Video + light UI | Progressive **H.264** (OpenH264) Play/Pause/scrub/Restart; full-bleed viewer; rail selected `#303A29`; Videos filter |
+| Video + light UI | Progressive **H.264** (OpenH264); **HEVC** via Windows Media Foundation or Linux GStreamer, in RAM, no temp files; Play/Pause/scrub/Restart; full-bleed viewer; rail selected `#303A29`; Videos filter |
 | Daily launcher | `gallery-connector` rename; gallery spawns `--serve` on Connect when needed |
 
 **Known UX debt.** Functionally OK after video PR; visual polish (Codex/Astra) may still refine DESIGN.md density. Prefer polish over new features; do **not** invent a new brand.
