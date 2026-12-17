@@ -4,6 +4,7 @@
 //! video playback prefetches the next 128 KiB chunks on an I/O thread while the
 //! decoder only waits for the chunk it is reading. Cancel on leave.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -22,9 +23,14 @@ use crate::ipc_bridge::{check_cancel, IpcRemote, SharedConnector};
 /// Generation counter so stale jobs cannot clobber a newer viewer open.
 pub type JobGen = u64;
 
+/// Android Lite `State.gridPreviews` — two low-priority workers for grid thumbs.
+const THUMB_WORKERS: usize = 2;
+
 pub struct MediaJobs {
-    thumb_rx: Option<Receiver<ThumbOutcome>>,
-    thumb_cancel: Option<Arc<AtomicBool>>,
+    thumb_tx: Sender<ThumbOutcome>,
+    thumb_rx: Receiver<ThumbOutcome>,
+    /// In-flight thumb jobs keyed by `MediaItem::cache_key` (cancel flags).
+    thumb_inflight: HashMap<String, Arc<AtomicBool>>,
     viewer_rx: Option<Receiver<ViewerOutcome>>,
     viewer_cancel: Option<Arc<AtomicBool>>,
     viewer_closed: Option<Arc<AtomicBool>>,
@@ -105,9 +111,11 @@ pub enum DownloadCommand {
 
 impl MediaJobs {
     pub fn new() -> Self {
+        let (thumb_tx, thumb_rx) = mpsc::channel();
         Self {
-            thumb_rx: None,
-            thumb_cancel: None,
+            thumb_tx,
+            thumb_rx,
+            thumb_inflight: HashMap::new(),
             viewer_rx: None,
             viewer_cancel: None,
             viewer_closed: None,
@@ -124,7 +132,16 @@ impl MediaJobs {
     }
 
     pub fn thumb_busy(&self) -> bool {
-        self.thumb_rx.is_some()
+        !self.thumb_inflight.is_empty()
+    }
+
+    /// Free slots in the grid-preview pool (Android `gridPreviews` size = 2).
+    pub fn thumb_slots_free(&self) -> usize {
+        THUMB_WORKERS.saturating_sub(self.thumb_inflight.len())
+    }
+
+    pub fn thumb_inflight(&self, cache_key: &str) -> bool {
+        self.thumb_inflight.contains_key(cache_key)
     }
 
     pub fn viewer_busy(&self) -> bool {
@@ -137,15 +154,21 @@ impl MediaJobs {
         connector: SharedConnector,
         item: MediaItem,
     ) {
-        if self.thumb_busy() {
+        // Keep IPC free while the viewer owns the connector path.
+        if self.viewer_busy() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.thumb_rx = Some(rx);
+        let key = item.cache_key();
+        if self.thumb_inflight.contains_key(&key) {
+            return;
+        }
+        if self.thumb_inflight.len() >= THUMB_WORKERS {
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.thumb_cancel = Some(Arc::clone(&cancel));
+        self.thumb_inflight.insert(key.clone(), Arc::clone(&cancel));
+        let tx = self.thumb_tx.clone();
         thread::spawn(move || {
-            let key = item.cache_key();
             let image = access.open().and_then(|session| {
                 fetch_thumb_rgba(
                     &session,
@@ -168,18 +191,13 @@ impl MediaJobs {
     }
 
     pub fn poll_thumb(&mut self) -> Option<ThumbOutcome> {
-        match self.thumb_rx.as_ref()?.try_recv() {
+        match self.thumb_rx.try_recv() {
             Ok(out) => {
-                self.thumb_rx = None;
-                self.thumb_cancel = None;
+                self.thumb_inflight.remove(&out.cache_key);
                 Some(out)
             }
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.thumb_rx = None;
-                self.thumb_cancel = None;
-                None
-            }
+            Err(mpsc::TryRecvError::Disconnected) => None,
         }
     }
 
@@ -194,7 +212,7 @@ impl MediaJobs {
         ctx: eframe::egui::Context,
     ) -> JobGen {
         debug_assert!(!self.viewer_busy());
-        self.cancel_thumbnail();
+        self.cancel_thumbnails();
         self.viewer_gen += 1;
         let generation = self.viewer_gen;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -221,10 +239,11 @@ impl MediaJobs {
         generation
     }
 
-    fn cancel_thumbnail(&self) {
-        if let Some(cancel) = &self.thumb_cancel {
+    fn cancel_thumbnails(&mut self) {
+        for cancel in self.thumb_inflight.values() {
             cancel.store(true, Ordering::Release);
         }
+        // Outcomes still arrive on `thumb_rx`; `poll_thumb` clears the slots.
     }
 
     pub fn cancel_viewer(&mut self) {
@@ -341,7 +360,7 @@ impl MediaJobs {
 
 impl Drop for MediaJobs {
     fn drop(&mut self) {
-        self.cancel_thumbnail();
+        self.cancel_thumbnails();
         self.cancel_viewer();
         self.background_cancel.store(true, Ordering::Release);
     }
@@ -857,6 +876,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let session = VaultSession::create(&dir, b"4242", None).unwrap();
         (dir, session)
+    }
+
+    #[test]
+    fn thumb_pool_runs_two_jobs_and_hits_vault_without_ipc() {
+        // Timing/cache only — bundled fixture JPEG, no account media.
+        let jpeg = include_bytes!("../../gallery-core/src/testdata_demo.jpg");
+        let (dir, session) = temp_session();
+        let a = MediaItem {
+            id: 11,
+            channel: 1,
+            name: "a.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: jpeg.len() as u64,
+            date: 0,
+            width: 1,
+            height: 1,
+            duration: 0,
+            revision: "ta".into(),
+            content_key: String::new(),
+        };
+        let b = MediaItem {
+            id: 12,
+            channel: 1,
+            name: "b.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: jpeg.len() as u64,
+            date: 0,
+            width: 1,
+            height: 1,
+            duration: 0,
+            revision: "tb".into(),
+            content_key: String::new(),
+        };
+        session.put_chunk(&a.thumb_chunk_id(), jpeg).unwrap();
+        session.put_chunk(&b.thumb_chunk_id(), jpeg).unwrap();
+
+        let connector = Arc::new(Mutex::new(
+            crate::connector_spawn::ConnectorSupervisor::new(),
+        ));
+        let mut jobs = MediaJobs::new();
+        let started = Instant::now();
+        jobs.start_thumb(session.worker_access(), Arc::clone(&connector), a.clone());
+        jobs.start_thumb(session.worker_access(), Arc::clone(&connector), b.clone());
+        assert_eq!(jobs.thumb_slots_free(), 0);
+        assert!(jobs.thumb_inflight(&a.cache_key()));
+        assert!(jobs.thumb_inflight(&b.cache_key()));
+
+        let mut got = 0u8;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got < 2 && Instant::now() < deadline {
+            if let Some(out) = jobs.poll_thumb() {
+                assert!(out.image.ok().flatten().is_some(), "vault thumb decode");
+                got += 1;
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(got, 2, "both vault-cached thumbs should complete");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "vault hit must not take multi-second IPC path"
+        );
+        assert!(!jobs.thumb_busy());
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
