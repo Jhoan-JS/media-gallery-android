@@ -26,9 +26,9 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<RgbaImage> {
         return decode_jpeg(bytes);
     }
     // Some connectors omit a sniffable header; try JPEG then PNG.
-    decode_jpeg(bytes).or_else(|_| decode_png(bytes)).map_err(|_| {
-        VaultError::Catalog("format not decoded as image (need JPEG or PNG)".into())
-    })
+    decode_jpeg(bytes)
+        .or_else(|_| decode_png(bytes))
+        .map_err(|_| VaultError::Catalog("format not decoded as image (need JPEG or PNG)".into()))
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
@@ -103,29 +103,32 @@ fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
     })
 }
 
-/// Android `PREVIEW_EDGE`: grid stills are small JPEGs there; we emit PNG
-/// (no JPEG encoder in this crate) and shrink until the blob fits one chunk.
+/// Android `MediaCache.PREVIEW_EDGE`.
 const PREVIEW_EDGE: u32 = 384;
+/// Android `previewBytes` JPEG quality.
+const PREVIEW_QUALITY: u8 = 80;
 
-/// Scale to at most 384 px on the long edge and encode an RGBA PNG ≤ 128 KiB.
-pub fn encode_preview_png(image: &RgbaImage) -> Result<Vec<u8>> {
+/// Android `previewBytes`: long edge ≤ 384, JPEG quality 80, one 128 KiB chunk.
+///
+/// A smaller frame is stored at its real size (never upscaled). A larger frame
+/// is area-averaged down to 384 — not nearest-neighbor, and not halved again
+/// just to squeeze a PNG into the chunk.
+pub fn encode_preview(image: &RgbaImage) -> Result<Vec<u8>> {
     if image.width == 0 || image.height == 0 {
         return Err(VaultError::Catalog("empty video still".into()));
     }
-    let mut edge = PREVIEW_EDGE.min(image.width.max(image.height));
-    loop {
-        let scaled = scale_max_edge(image, edge.max(1));
-        let png = encode_png(&scaled)?;
-        if png.len() <= crate::CHUNK_BYTES as usize {
-            return Ok(png);
+    let scaled = scale_max_edge(image, PREVIEW_EDGE);
+    // Quality steps only. Dropping the edge is what made high-detail clips blurry.
+    for quality in [PREVIEW_QUALITY, 60, 45, 30, 20, 12] {
+        let jpeg = encode_jpeg(&scaled, quality)?;
+        if jpeg.len() <= crate::CHUNK_BYTES as usize {
+            return Ok(jpeg);
         }
-        if edge <= 32 {
-            return Err(VaultError::InvalidChunk("thumbnail size"));
-        }
-        edge /= 2;
     }
+    Err(VaultError::InvalidChunk("thumbnail size"))
 }
 
+/// Area-average downscale. Frames already within `edge` are returned unchanged.
 fn scale_max_edge(src: &RgbaImage, edge: u32) -> RgbaImage {
     let max_dim = src.width.max(src.height).max(1);
     if max_dim <= edge {
@@ -135,14 +138,29 @@ fn scale_max_edge(src: &RgbaImage, edge: u32) -> RgbaImage {
     let h = (u64::from(src.height) * u64::from(edge) / u64::from(max_dim)).max(1) as u32;
     let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
     for y in 0..h {
-        let sy = ((u64::from(y) * u64::from(src.height)) / u64::from(h)) as u32;
-        let sy = sy.min(src.height.saturating_sub(1));
+        let y0 = ((u64::from(y) * u64::from(src.height)) / u64::from(h)) as u32;
+        let y1 = ((u64::from(y + 1) * u64::from(src.height)) / u64::from(h)) as u32;
+        let y1 = y1.max(y0.saturating_add(1)).min(src.height);
         for x in 0..w {
-            let sx = ((u64::from(x) * u64::from(src.width)) / u64::from(w)) as u32;
-            let sx = sx.min(src.width.saturating_sub(1));
-            let si = ((sy * src.width + sx) * 4) as usize;
+            let x0 = ((u64::from(x) * u64::from(src.width)) / u64::from(w)) as u32;
+            let x1 = ((u64::from(x + 1) * u64::from(src.width)) / u64::from(w)) as u32;
+            let x1 = x1.max(x0.saturating_add(1)).min(src.width);
+            let mut acc = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let si = ((sy * src.width + sx) * 4) as usize;
+                    for c in 0..4 {
+                        acc[c] += u64::from(src.pixels[si + c]);
+                    }
+                    count += 1;
+                }
+            }
             let di = ((y * w + x) * 4) as usize;
-            pixels[di..di + 4].copy_from_slice(&src.pixels[si..si + 4]);
+            let count = count.max(1);
+            for c in 0..4 {
+                pixels[di + c] = (acc[c] / count) as u8;
+            }
         }
     }
     RgbaImage {
@@ -152,20 +170,17 @@ fn scale_max_edge(src: &RgbaImage, edge: u32) -> RgbaImage {
     }
 }
 
-fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
+fn encode_jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| VaultError::Catalog(format!("png encode: {e}")))?;
-    writer
-        .write_image_data(&image.pixels)
-        .map_err(|e| VaultError::Catalog(format!("png encode: {e}")))?;
-    writer
-        .finish()
-        .map_err(|e| VaultError::Catalog(format!("png encode: {e}")))?;
+    let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
+    encoder
+        .encode(
+            &image.pixels,
+            image.width as u16,
+            image.height as u16,
+            jpeg_encoder::ColorType::Rgba,
+        )
+        .map_err(|e| VaultError::Catalog(format!("jpeg encode: {e}")))?;
     Ok(out)
 }
 
@@ -201,11 +216,65 @@ mod tests {
             height: 200,
             pixels: vec![40u8; 800 * 200 * 4],
         };
-        let png = encode_preview_png(&image).unwrap();
-        assert!(png.starts_with(b"\x89PNG"));
+        let png = encode_preview(&image).unwrap();
+        assert!(png.starts_with(&[0xff, 0xd8]));
         assert!(png.len() <= crate::CHUNK_BYTES as usize);
         let back = decode_rgba(&png).unwrap();
         assert!(back.width <= 384 && back.height <= 384);
         assert_eq!(back.width.max(back.height), 384);
+    }
+
+    #[test]
+    fn high_detail_preview_stays_384_and_is_not_stretched() {
+        // Photographic noise does not fit in a 128 KiB PNG at 384 px, so the
+        // old encoder halved the edge until it did. Android stores a JPEG
+        // (quality 80) at PREVIEW_EDGE and never upscales a smaller frame.
+        let big = noisy_image(960, 540);
+        let bytes = encode_preview(&big).unwrap();
+        assert!(
+            bytes.starts_with(&[0xff, 0xd8]),
+            "preview must be a JPEG still, got {:02x?}",
+            &bytes[..bytes.len().min(8)]
+        );
+        assert!(bytes.len() <= crate::CHUNK_BYTES as usize);
+        let back = decode_rgba(&bytes).unwrap();
+        assert_eq!(
+            back.width.max(back.height),
+            384,
+            "long edge {}x{} — high-detail still was crushed",
+            back.width,
+            back.height
+        );
+        let ratio = back.width as f32 / back.height as f32;
+        assert!(
+            (ratio - 960.0 / 540.0).abs() < 0.05,
+            "aspect stretched: {ratio}"
+        );
+
+        let small = noisy_image(120, 80);
+        let small_bytes = encode_preview(&small).unwrap();
+        let small_back = decode_rgba(&small_bytes).unwrap();
+        assert_eq!(
+            (small_back.width, small_back.height),
+            (120, 80),
+            "smaller-than-384 frame was scaled"
+        );
+    }
+
+    fn noisy_image(width: u32, height: u32) -> RgbaImage {
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let mut state = 0x1234_5678u32;
+        for px in pixels.chunks_mut(4) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[0] = (state >> 16) as u8;
+            px[1] = (state >> 8) as u8;
+            px[2] = state as u8;
+            px[3] = 255;
+        }
+        RgbaImage {
+            width,
+            height,
+            pixels,
+        }
     }
 }
