@@ -2,9 +2,9 @@
 
 > Agent handoff for the desktop gallery, living next to the code. A Library mirror may exist in the Project store; use this file — do not require opening the store.
 
-**Audience.** Codex / Astra / Cursor agents picking up visual polish or later connectors. Read this before changing UI or architecture.
+**Audience.** Codex / Astra / Cursor agents picking up **video playback**, visual polish, or later connectors. Read this before changing UI or architecture.
 
-**Owner preference (Azbryn Marte, 2026-12-17).** After lock/strict + visual polish: **daily UX** — `gallery` alone starts `gallery-connector` with default IPC/secret. Rename `connector-tato` → `gallery-connector` is done. **Telegram stays deferred** (TED-17) until daily path is solid; plug Telegram into `gallery-connector/src/sources/` later. Gallery never gains network crates.
+**Owner preference (Azbryn Marte, 2026-12-17).** DESIGN.md shell polish already landed. **Current priority is real video decode / playback** — open latency and motion on the live daily gallery (msg-154 HEVC still reported broken). Daily UX (`gallery` spawns `gallery-connector`) is in place. **Telegram stays deferred** (TED-17). Gallery never gains network crates.
 
 ---
 
@@ -63,7 +63,7 @@ Phases landed as PRs **#5–#15** on `media-gallery-android`. Summary:
 | Video + light UI | Progressive **H.264** (OpenH264); **HEVC** via Windows Media Foundation or Linux GStreamer (startup window + refill, in RAM, no temp files); Play/Pause/scrub/Restart; full-bleed viewer; rail selected `#303A29`; Videos filter |
 | Daily launcher | `gallery-connector` rename; gallery spawns `--serve` on Connect when needed |
 
-**Known UX debt.** Functionally OK after video PR; visual polish (Codex/Astra) may still refine DESIGN.md density. Prefer polish over new features; do **not** invent a new brand.
+**Known residual (playback).** Code for OS HEVC + startup-window open is on `main` (#25, #26), but **Azbryn still sees msg-154 as a black spinner / not playing in daily use**. Treat that as open until verified live — do not close from unit tests alone. See **Playback / reproducción** below.
 
 **Out of scope until asked.** Telegram source plugin, web/local import, phone↔PC favorites sync, macOS, Gallery Full AI, cloud sync, telemetry.
 
@@ -116,6 +116,65 @@ Per-source isolation (like Android): `library.db` / `library-{key}.db`, `vault` 
 
 ---
 
+## Playback / reproducción (Codex owns this)
+
+**Goal.** Opening a video in Gallery Lite on Windows should feel like Android Lite: spinner briefly (if at all), then **picture + motion**, including long HEVC clips such as **msg-154** (`hvc1`, ~34 MiB). DESIGN.md chrome is already good enough — **do not prioritize more visual polish**; fix real decode/open latency and continuous playback.
+
+### Decode paths (do not regress)
+
+| Codec | Path | Notes |
+| --- | --- | --- |
+| **H.264** | OpenH264 (`gallery-core` video demux + decode) | Progressive `read_at` from vault/IPC; working baseline |
+| **HEVC** (`hvc1` / `hev1` / …) | **Windows:** Media Foundation (`video/mf.rs`), `MFSTARTUP_NOSOCKET` · **Linux:** GStreamer `appsrc` (`video/gst.rs`) | In-RAM plaintext only; **no temp files**; missing OS codec → name HEVC + MF/GStreamer, not “unsupported media type” |
+
+Shared rules: **128 KiB** AES-GCM chunks (`max_range` / `rpc_block`); MediaCache + **prefetch / connector redial** fill ahead of the playhead; gallery crates stay **offline** (`check-gallery-no-network.sh`); network only in `gallery-connector` over IPC.
+
+### What PRs #19–#26 already did
+
+| PR | Fix |
+| --- | --- |
+| **#19** | Vault session leak when leaving the video viewer |
+| **#20** | Autoplay on open; skip double-prepare |
+| **#21** | Android-like open spinner; fuller Tato catalogue sync |
+| **#22** | Prefetch video chunks; MP4 stills; Update after leave |
+| **#23** | Still quality (~384 px); refill missing chunk over IPC |
+| **#24** | Name HEVC when OpenH264 cannot decode it |
+| **#25** | **OS HEVC decode** (MF / GStreamer) — end of “unsupported media type” for msg-154 |
+| **#26** | **Startup window** — open decrypts **32 × 128 KiB** (Android initial lookahead), not the whole catalog object; first MF sample bounded; refill + rebuild source when the prefix ends (same shape on GStreamer) |
+
+**Why #26 mattered.** After #25, msg-154 no longer failed the codec check, but `mf::read_plaintext` / `gst::read_all` still waited on the **entire** object (~274 chunks) before the first picture → ~40s black spinner / duration 0:00. Startup window + refill is the intended fix vs full-file decrypt.
+
+**Lab note (not a daily-use proof).** Offline vault timing example on the agent PC once showed msg-154 open→demux ~291 ms with a cached prefix; that does **not** override Azbryn’s report that daily Gallery Lite still stalls. Codex must reproduce on the **live** gallery + connector path.
+
+### Known residual — verify live
+
+- **msg-154:** Azbryn still reports **black spinner / no play** in daily use after #25–#26. Assume broken until you open it yourself in `gallery` (PIN unlock → Connect Tato → open that clip) and see motion like Android.
+- Compare with a known-good **H.264** clip (e.g. msg-153) on the same machine.
+- Prefer wall-clock open→first frame→continuous motion over green unit tests alone. Example helper on tree: `cargo run -p gallery-core --example hevc_open_timing --release` (needs vault PIN via env; do not print secrets).
+
+### Codex assignment
+
+**Do**
+
+- Own `desktop/gallery-core/src/video/` (and only the gallery-ui open/play wiring needed for latency/motion)
+- Keep progressive 128 KiB + prefetch/redial; keep startup-window open (do not reintroduce full-object decrypt on open)
+- Keep gallery offline; connector separate; no plaintext temps
+- Prove the fix on **live** Windows Gallery Lite with msg-154 (and an H.264 control)
+- Open a focused playback PR when behavior actually improves
+
+**Don’t**
+
+- Treat DESIGN.md / shell polish as the task
+- Add Telegram / new connectors
+- “Fix” by documenting that #26 should work without live verification
+- Link network into gallery crates
+
+**Done when.** Azbryn opens msg-154 in daily gallery and it plays (picture + motion) with open latency in the same ballpark as Android Lite — not a permanent black spinner.
+
+Live-test notes from #26 (Project Library, if mounted): `internal/hevc-open-stall.md`. Related: `internal/os-hevc-playback.md`.
+
+---
+
 ## Build / verify
 
 ```sh
@@ -125,7 +184,7 @@ cargo build -p gallery-ui -p gallery-connector
 ./scripts/check-gallery-no-network.sh   # must pass
 ```
 
-Video path needs **nasm** + C++ (OpenH264). SQLCipher needs C/CMake/Perl.
+Video path needs **nasm** + C++ (OpenH264). HEVC on Windows uses Media Foundation; Linux needs GStreamer (+ libav in CI). SQLCipher needs C/CMake/Perl.
 
 Windows daily:
 
