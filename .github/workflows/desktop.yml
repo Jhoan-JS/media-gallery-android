@@ -39,7 +39,10 @@ jobs:
           sudo apt-get install -y \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libssl-dev pkg-config \
-            cmake perl build-essential nasm g++
+            cmake perl build-essential nasm g++ \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav
           # rustc links -lstdc++ via cc; expose GCC's libstdc++.so for the linker.
           echo "LIBRARY_PATH=/usr/lib/gcc/x86_64-linux-gnu/13${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 

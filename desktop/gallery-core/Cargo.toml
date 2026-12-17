@@ -26,3 +26,20 @@ jpeg-encoder = { workspace = true }
 png = { workspace = true }
 openh264 = { workspace = true }
 mp4 = { workspace = true }
+
+# OS HEVC only. These crates do not open sockets; Media Foundation is started
+# with MFSTARTUP_NOSOCKET and GStreamer is fed from an in-memory appsrc.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
+windows-core = "=0.58.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# 0.24.5 rust-version is 1.83, inside the workspace MSRV. 0.25 needs rustc 1.92.
+# Renamed so the Rust crates are `gst` and `gst_app`, matching the bindings.
+gst = { package = "gstreamer", version = "=0.24.5" }
+gst-app = { package = "gstreamer-app", version = "=0.24.5" }

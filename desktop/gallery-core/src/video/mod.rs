@@ -1,11 +1,13 @@
-//! Progressive H.264/MP4 decode fed from 128 KiB vault/IPC chunks (no plaintext temps).
+//! Progressive MP4 decode fed from 128 KiB vault/IPC chunks (no plaintext temps).
 //!
-//! Demux via `mp4` over [`crate::chunk_io::ProgressiveIo`]; decode via OpenH264.
-//! Audio is ignored in v1 — picture frames drive the viewer.
+//! H.264 is demuxed with `mp4` and decoded with OpenH264. HEVC (`hvc1` / `hev1` / …)
+//! goes to the OS decoder: Media Foundation on Windows, GStreamer on Linux.
+//! Plaintext stays in RAM. Audio is ignored in v1 — picture frames drive the viewer.
 
 mod avcc;
+mod hevc;
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -27,7 +29,7 @@ pub struct VideoFrame {
 }
 
 /// Progressive MP4/H.264 player over a seekable byte source.
-pub struct VideoPlayer<R: Read + Seek> {
+struct H264Player<R: Read + Seek> {
     mp4: Mp4Reader<R>,
     track_id: u32,
     sample_count: u32,
@@ -42,18 +44,36 @@ pub struct VideoPlayer<R: Read + Seek> {
     cancel: Arc<AtomicBool>,
 }
 
-impl<R: Read + Seek> VideoPlayer<R> {
+impl<R: Read + Seek> H264Player<R> {
     /// Open an MP4 demuxer on `reader` (size must match the media object).
-    pub fn open(reader: R, size: u64, cancel: Arc<AtomicBool>) -> Result<Self> {
+    pub fn open(mut reader: R, size: u64, cancel: Arc<AtomicBool>) -> Result<Self> {
         if cancel.load(Ordering::Acquire) {
             return Err(VaultError::Catalog("viewer closed".into()));
         }
+        // The `mp4` crate only keeps avc1/hev1 in stsd and reports any other
+        // sample entry as "unsupported media type" (hvc1 is the common HEVC box).
+        let sample_entry = sniff_video_sample_entry(&mut reader, size).ok().flatten();
+        if let Some(fourcc) = sample_entry {
+            if is_hevc(fourcc) {
+                return Err(hevc::decode_error(
+                    fourcc,
+                    "the OS HEVC decoder is missing or rejected this clip. Install it and reopen this clip.",
+                ));
+            }
+        }
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| VaultError::Catalog(format!("mp4 header: {e}")))?;
         let mp4 = Mp4Reader::read_header(reader, size)
             .map_err(|e| VaultError::Catalog(format!("mp4 header: {e}")))?;
-        Self::from_mp4(mp4, cancel)
+        Self::from_mp4(mp4, sample_entry, cancel)
     }
 
-    fn from_mp4(mp4: Mp4Reader<R>, cancel: Arc<AtomicBool>) -> Result<Self> {
+    fn from_mp4(
+        mp4: Mp4Reader<R>,
+        sample_entry: Option<[u8; 4]>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let (track_id, sample_count, timescale, duration_ms, width, height) = {
             let (id, track) = mp4
                 .tracks()
@@ -61,9 +81,18 @@ impl<R: Read + Seek> VideoPlayer<R> {
                 .find(|(_, t)| matches!(t.track_type(), Ok(mp4::TrackType::Video)))
                 .map(|(id, t)| (*id, t))
                 .ok_or_else(|| VaultError::Catalog("no video track".into()))?;
-            let media_type = track
-                .media_type()
-                .map_err(|e| VaultError::Catalog(format!("media type: {e}")))?;
+            let media_type = track.media_type().map_err(|e| {
+                let named = sample_entry
+                    .map(|fcc| format!("{} ({e})", fourcc_label(&fcc)))
+                    .unwrap_or_else(|| e.to_string());
+                VaultError::Catalog(format!("media type: {named}"))
+            })?;
+            if media_type == mp4::MediaType::H265 {
+                return Err(hevc::decode_error(
+                    sample_entry.unwrap_or(*b"hev1"),
+                    "the OS HEVC decoder is missing or rejected this clip. Install it and reopen this clip.",
+                ));
+            }
             if media_type != mp4::MediaType::H264 {
                 return Err(VaultError::Catalog(format!(
                     "unsupported video codec {media_type:?} (need H.264/AVC1)"
@@ -87,8 +116,7 @@ impl<R: Read + Seek> VideoPlayer<R> {
             .ok_or_else(|| VaultError::Catalog("missing video track".into()))?;
         let converter = Mp4BitstreamConverter::for_mp4_track(track)
             .map_err(|e| VaultError::Catalog(e.into()))?;
-        let decoder =
-            Decoder::new().map_err(|e| VaultError::Catalog(format!("openh264: {e}")))?;
+        let decoder = Decoder::new().map_err(|e| VaultError::Catalog(format!("openh264: {e}")))?;
 
         Ok(Self {
             mp4,
@@ -225,8 +253,253 @@ impl<R: Read + Seek> VideoPlayer<R> {
     }
 }
 
+fn is_hevc(fourcc: [u8; 4]) -> bool {
+    matches!(
+        &fourcc,
+        b"hvc1" | b"hev1" | b"hvc2" | b"dvh1" | b"dvhe" | b"dvh2"
+    )
+}
+
+fn fourcc_label(fourcc: &[u8; 4]) -> String {
+    if fourcc.iter().all(|b| b.is_ascii_graphic()) {
+        String::from_utf8_lossy(fourcc).into_owned()
+    } else {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            fourcc[0], fourcc[1], fourcc[2], fourcc[3]
+        )
+    }
+}
+
+enum Engine<R: Read + Seek> {
+    H264(H264Player<R>),
+    Hevc(hevc::Player<R>),
+}
+
+/// Progressive MP4 player. H.264 uses OpenH264. HEVC uses the OS decoder.
+pub struct VideoPlayer<R: Read + Seek> {
+    inner: Engine<R>,
+}
+
+impl<R: Read + Seek> VideoPlayer<R> {
+    /// Open an MP4 demuxer on `reader` (size must match the media object).
+    pub fn open(mut reader: R, size: u64, cancel: Arc<AtomicBool>) -> Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(VaultError::Catalog("viewer closed".into()));
+        }
+        let sample_entry = sniff_video_sample_entry(&mut reader, size).ok().flatten();
+        if let Some(fourcc) = sample_entry {
+            if is_hevc(fourcc) {
+                reader
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|e| VaultError::Catalog(format!("mp4 header: {e}")))?;
+                let player = hevc::Player::open(reader, size, fourcc, cancel)?;
+                return Ok(Self {
+                    inner: Engine::Hevc(player),
+                });
+            }
+        }
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| VaultError::Catalog(format!("mp4 header: {e}")))?;
+        let player = H264Player::open(reader, size, cancel)?;
+        Ok(Self {
+            inner: Engine::H264(player),
+        })
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        match &self.inner {
+            Engine::H264(player) => player.duration_ms(),
+            Engine::Hevc(player) => player.duration_ms(),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match &self.inner {
+            Engine::H264(player) => player.width(),
+            Engine::Hevc(player) => player.width(),
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match &self.inner {
+            Engine::H264(player) => player.height(),
+            Engine::Hevc(player) => player.height(),
+        }
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        match &self.inner {
+            Engine::H264(player) => player.sample_count(),
+            Engine::Hevc(player) => player.sample_count(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        match &self.inner {
+            Engine::H264(player) => player.is_cancelled(),
+            Engine::Hevc(player) => player.is_cancelled(),
+        }
+    }
+
+    /// Decode the next picture, or `Ok(None)` at end-of-stream / cancel.
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+        match &mut self.inner {
+            Engine::H264(player) => player.next_frame(),
+            Engine::Hevc(player) => player.next_frame(),
+        }
+    }
+
+    /// Seek to approximately `target_ms` (nearest sync sample at or before).
+    pub fn seek_ms(&mut self, target_ms: u64) -> Result<Option<VideoFrame>> {
+        match &mut self.inner {
+            Engine::H264(player) => player.seek_ms(target_ms),
+            Engine::Hevc(player) => player.seek_ms(target_ms),
+        }
+    }
+}
+
+/// First video-track sample-entry fourcc (`avc1`, `hvc1`, …).
+///
+/// `mp4` 0.14 drops unknown `stsd` children, so `hvc1` never reaches [`mp4::MediaType`].
+fn sniff_video_sample_entry<R: Read + Seek>(
+    reader: &mut R,
+    file_size: u64,
+) -> std::io::Result<Option<[u8; 4]>> {
+    let mut pos = 0u64;
+    while pos + 8 <= file_size {
+        let (typ, total, header) = read_box_at(reader, pos, file_size)?;
+        if total < header {
+            break;
+        }
+        let end = pos.saturating_add(total);
+        if typ == *b"moov" {
+            return video_entry_in(reader, pos + header, end.min(file_size));
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    Ok(None)
+}
+
+fn video_entry_in<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> std::io::Result<Option<[u8; 4]>> {
+    let mut pos = start;
+    while pos + 8 <= end {
+        let (typ, total, header) = read_box_at(reader, pos, end)?;
+        if total < header {
+            break;
+        }
+        let box_end = pos.saturating_add(total).min(end);
+        if box_end <= pos {
+            break;
+        }
+        if typ == *b"trak" {
+            if let Some(fourcc) = entry_if_video(reader, pos + header, box_end)? {
+                return Ok(Some(fourcc));
+            }
+        }
+        pos = box_end;
+    }
+    Ok(None)
+}
+
+fn entry_if_video<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> std::io::Result<Option<[u8; 4]>> {
+    let mut handler = None;
+    let mut entry = None;
+    scan_track(reader, start, end, &mut handler, &mut entry)?;
+    if handler == Some(*b"vide") {
+        Ok(entry)
+    } else {
+        Ok(None)
+    }
+}
+
+fn scan_track<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    handler: &mut Option<[u8; 4]>,
+    entry: &mut Option<[u8; 4]>,
+) -> std::io::Result<()> {
+    const CONTAINERS: &[[u8; 4]] = &[*b"mdia", *b"minf", *b"stbl", *b"edts", *b"udta", *b"meta"];
+    let mut pos = start;
+    while pos + 8 <= end {
+        let (typ, total, header) = read_box_at(reader, pos, end)?;
+        if total < header {
+            break;
+        }
+        let box_end = pos.saturating_add(total).min(end);
+        if box_end <= pos {
+            break;
+        }
+        let payload = pos + header;
+        if typ == *b"hdlr" && payload + 12 <= box_end {
+            reader.seek(SeekFrom::Start(payload + 8))?;
+            let mut kind = [0u8; 4];
+            reader.read_exact(&mut kind)?;
+            *handler = Some(kind);
+        } else if typ == *b"stsd" && payload + 16 <= box_end {
+            reader.seek(SeekFrom::Start(payload + 12))?;
+            let mut fourcc = [0u8; 4];
+            reader.read_exact(&mut fourcc)?;
+            *entry = Some(fourcc);
+        } else if CONTAINERS.iter().any(|name| *name == typ) {
+            scan_track(reader, payload, box_end, handler, entry)?;
+        }
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn read_box_at<R: Read + Seek>(
+    reader: &mut R,
+    pos: u64,
+    limit: u64,
+) -> std::io::Result<([u8; 4], u64, u64)> {
+    reader.seek(SeekFrom::Start(pos))?;
+    let mut hdr = [0u8; 8];
+    reader.read_exact(&mut hdr)?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let typ = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    if size32 == 1 {
+        let mut ext = [0u8; 8];
+        reader.read_exact(&mut ext)?;
+        let largesize = u64::from_be_bytes(ext);
+        if largesize < 16 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad mp4 largesize",
+            ));
+        }
+        Ok((typ, largesize, 16))
+    } else if size32 == 0 {
+        Ok((typ, limit.saturating_sub(pos), 8))
+    } else if size32 < 8 {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad mp4 box size",
+        ))
+    } else {
+        Ok((typ, u64::from(size32), 8))
+    }
+}
+
 /// Open a player over an in-RAM MP4 slice (tests / tiny fixtures).
-pub fn open_slice(bytes: &'static [u8], cancel: Arc<AtomicBool>) -> Result<VideoPlayer<ProgressiveIo<SliceByteSource<'static>>>> {
+pub fn open_slice(
+    bytes: &'static [u8],
+    cancel: Arc<AtomicBool>,
+) -> Result<VideoPlayer<ProgressiveIo<SliceByteSource<'static>>>> {
     let size = bytes.len() as u64;
     let io = ProgressiveIo::new(SliceByteSource::with_cancel(bytes, Arc::clone(&cancel)));
     VideoPlayer::open(io, size, cancel)
@@ -247,6 +520,35 @@ mod tests {
     use super::*;
     static DEMO: &[u8] = include_bytes!("../testdata_tiny.mp4");
     static DEMO_STREAM: &[u8] = include_bytes!("../testdata_demo.mp4");
+
+    #[test]
+    fn hvc1_names_hevc_instead_of_unsupported_media_type() {
+        // Same fixture as a working H.264 clip, with the sample-entry fourcc
+        // rewritten to hvc1 (Apple HEVC). The mp4 crate drops that box and
+        // reports "unsupported media type". OpenH264 cannot decode HEVC.
+        let mut bytes = DEMO.to_vec();
+        // ftyp also lists the brand "avc1". The sample entry is the avc1 box after stsd.
+        let stsd = bytes.windows(4).position(|w| w == b"stsd").expect("stsd");
+        let rel = bytes[stsd..]
+            .windows(4)
+            .position(|w| w == b"avc1")
+            .expect("sample entry");
+        let pos = stsd + rel;
+        bytes[pos..pos + 4].copy_from_slice(b"hvc1");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = match VideoPlayer::open(std::io::Cursor::new(bytes), DEMO.len() as u64, cancel) {
+            Ok(_) => panic!("hvc1 must not open as H.264"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("HEVC"), "{msg}");
+        assert!(msg.contains("hvc1"), "{msg}");
+        assert!(!msg.contains("unsupported media type"), "{msg}");
+        #[cfg(windows)]
+        assert!(msg.contains("Media Foundation"), "{msg}");
+        #[cfg(target_os = "linux")]
+        assert!(msg.contains("GStreamer"), "{msg}");
+    }
 
     #[test]
     fn decodes_first_frame_from_fixture() {
