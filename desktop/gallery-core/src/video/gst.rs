@@ -259,19 +259,20 @@ fn read_all<R: Read + Seek>(
     Ok(buf)
 }
 
-fn make_element(name: &str, fourcc: [u8; 4]) -> Result<gst::Element> {
-    gst::ElementFactory::make(name)
+fn make_element(factory: &str, instance: &str, fourcc: [u8; 4]) -> Result<gst::Element> {
+    gst::ElementFactory::make(factory)
+        .name(instance)
         .build()
-        .map_err(|_| codec_missing(fourcc, &format!("GStreamer has no `{name}` element")))
+        .map_err(|_| codec_missing(fourcc, &format!("GStreamer has no `{factory}` element")))
 }
 
 fn build_pipeline(fourcc: [u8; 4], plaintext: Arc<Secret>) -> Result<gst::Pipeline> {
     let pipeline = gst::Pipeline::with_name("gallery-hevc");
-    let appsrc_el = make_element("appsrc", fourcc)?;
-    let demux = make_element("qtdemux", fourcc)?;
-    let decode = make_element("decodebin", fourcc)?;
-    let convert = make_element("videoconvert", fourcc)?;
-    let sink_el = make_element("appsink", fourcc)?;
+    let appsrc_el = make_element("appsrc", "src", fourcc)?;
+    let demux = make_element("qtdemux", "demux", fourcc)?;
+    let decode = make_element("decodebin", "decode", fourcc)?;
+    let convert = make_element("videoconvert", "convert", fourcc)?;
+    let sink_el = make_element("appsink", "sink", fourcc)?;
     sink_el.set_property("sync", false);
     sink_el.set_property("max-buffers", 1u32);
     sink_el.set_property("drop", false);

@@ -40,5 +40,6 @@ windows-core = "=0.58.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # 0.24.5 rust-version is 1.83, inside the workspace MSRV. 0.25 needs rustc 1.92.
-gstreamer = "=0.24.5"
-gstreamer-app = "=0.24.5"
+# Renamed so the Rust crates are `gst` and `gst_app`, matching the bindings.
+gst = { package = "gstreamer", version = "=0.24.5" }
+gst-app = { package = "gstreamer-app", version = "=0.24.5" }
