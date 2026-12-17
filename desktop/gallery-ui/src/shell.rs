@@ -1,3 +1,4 @@
+use crate::icons::{draw, Icon};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -11,9 +12,9 @@ use eframe::egui::{
 use gallery_core::{
     format_bytes, percent, remaining_label, theme, vault_exists, Destination, DownloadQueue,
     DownloadRow, DownloadStatus, MediaCache, MediaItem, RgbaImage, SessionLockPrefs, SourceKind,
-    StepOutcome, VaultError, VaultSession, ERROR_CHANGED, ERROR_NO_SPACE, STRICT_PASSPHRASE_MIN_LEN,
+    StepOutcome, VaultError, VaultSession, ERROR_CHANGED, ERROR_NO_SPACE,
+    STRICT_PASSPHRASE_MIN_LEN,
 };
-use gallery_ipc::default_secret_path;
 
 use crate::ipc_bridge::IpcRemote;
 use crate::media_jobs::{
@@ -31,9 +32,10 @@ struct ConnectOutcome {
 /// Approximate DESIGN.md rail breakpoint (600 dp wide, 340 dp high) in egui points.
 const RAIL_MIN_WIDTH: f32 = 600.0;
 const RAIL_MIN_HEIGHT: f32 = 340.0;
-const RAIL_WIDTH: f32 = 148.0;
+const RAIL_WIDTH: f32 = 104.0;
 /// DESIGN.md 48 dp touch targets.
 const TOUCH: f32 = 48.0;
+const WAIT_FOR_MEDIA: &str = "Waiting for media…";
 
 enum Screen {
     Unlock,
@@ -51,6 +53,7 @@ enum Overlay {
 
 #[derive(Clone, Copy)]
 enum Action {
+    Browse,
     OpenImport,
     OpenSources,
     SelectLocal,
@@ -193,11 +196,15 @@ impl GalleryApp {
             .frame(
                 Frame::none()
                     .fill(color(theme::SURFACE))
-                    .inner_margin(Margin::same(32.0)),
+                    .inner_margin(Margin::same(16.0)),
             )
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(48.0);
+                let space=((ui.available_height()-440.)*0.42).max(0.);
+                egui::ScrollArea::vertical().show(ui,|ui|ui.vertical_centered(|ui| {
+                    ui.add_space(space);
+                    let (r,_)=ui.allocate_exact_size(Vec2::splat(64.),Sense::hover());
+                    gallery_mark(ui,r.center(),56.);
+                    ui.add_space(10.);
                     ui.label(
                         RichText::new("Gallery Lite")
                             .size(28.0)
@@ -223,18 +230,18 @@ impl GalleryApp {
                             .password(true)
                             .desired_width(280.0)
                             .hint_text("Vault passphrase");
-                        let response = ui.add(edit);
+                        let response = ui.add(edit.margin(Margin::symmetric(12.,12.)));
                         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             self.submit_unlock();
                         }
                     } else {
-                        ui.label(RichText::new("PIN").size(14.0).color(color(theme::TEXT)));
+                        ui.label(RichText::new(if exists{"Enter your PIN"}else{"Create a PIN"}).size(14.0).color(color(theme::TEXT)));
                         ui.add_space(6.0);
                         let edit = TextEdit::singleline(&mut self.pin)
                             .password(true)
-                            .desired_width(240.0)
+                            .desired_width(280.0)
                             .hint_text("PIN");
-                        let response = ui.add(edit);
+                        let response = ui.add(edit.margin(Margin::symmetric(12.,12.)));
                         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             self.submit_unlock();
                         }
@@ -276,7 +283,7 @@ impl GalleryApp {
 
                     ui.add_space(16.0);
                     let label = if exists { "Unlock" } else { "Create vault" };
-                    if accent_button(ui, label, Vec2::new(240.0, 36.0)).clicked() {
+                    if accent_button(ui, label, Vec2::new(280.0, TOUCH)).clicked() {
                         self.submit_unlock();
                     }
 
@@ -286,13 +293,7 @@ impl GalleryApp {
                             .size(13.0)
                             .color(color(theme::MUTED)),
                     );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(format!("Vault: {}", self.vault_root.display()))
-                            .size(11.0)
-                            .color(color(theme::OUTLINE)),
-                    );
-                });
+                }));
             });
     }
 
@@ -357,19 +358,13 @@ impl GalleryApp {
                 }
                 self.viewports.hydrate_from_session(self.source, &session);
                 let _ = DownloadQueue::on_unlock(&session);
-                let has_work = session
-                    .catalog()
-                    .next_download()
-                    .ok()
-                    .flatten()
-                    .is_some();
+                let has_work = session.catalog().next_download().ok().flatten().is_some();
                 self.session = Some(session);
                 self.refresh_counts();
                 self.refresh_download_rows();
                 if has_work {
                     self.download_queue.wake();
-                    self.download_notice =
-                        "Resuming offline downloads after unlock (IPC → encrypted vault).".into();
+                    self.download_notice = "Resuming your downloads.".into();
                 }
                 self.unlocked = true;
                 self.pin.clear();
@@ -445,93 +440,98 @@ impl GalleryApp {
     }
 
     fn shell_ui(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && !matches!(self.overlay, Overlay::Viewer | Overlay::None)
+        {
+            self.overlay = Overlay::None;
+            self.settings_phrase.clear();
+            self.settings_phrase_confirm.clear();
+        }
         let rect = ctx.screen_rect();
         let wide = rect.width() >= RAIL_MIN_WIDTH && rect.height() >= RAIL_MIN_HEIGHT;
 
-        if wide {
+        let viewer = matches!(self.overlay, Overlay::Viewer);
+        if !viewer {
             egui::SidePanel::left("nav_rail")
                 .exact_width(RAIL_WIDTH)
                 .resizable(false)
-                .frame(panel_frame())
+                .show_separator_line(false)
+                .frame(
+                    Frame::none()
+                        .fill(color(theme::SURFACE_RAISED))
+                        .inner_margin(Margin::symmetric(8., 8.)),
+                )
                 .show(ctx, |ui| {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Gallery")
-                            .size(18.0)
-                            .color(color(theme::ACCENT)),
-                    );
-                    ui.add_space(16.0);
+                    let large = wide && rect.height() >= 542.;
+                    if large {
+                        ui.add_space(10.);
+                        let (logo, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 48.),
+                            Sense::hover(),
+                        );
+                        gallery_mark(ui, logo.center(), 40.);
+                        ui.add_space(22.);
+                    }
+                    ui.spacing_mut().item_spacing.y = if large { 6. } else { 1. };
                     self.nav_destinations(ui);
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                        ui.add_space(12.0);
-                        if quiet_button(ui, "Lock").clicked() {
+                        if rail_item(ui, Icon::Lock, "Lock", false, false) {
                             self.lock();
                         }
-                        ui.add_space(4.0);
-                        if quiet_button(ui, "Settings").clicked() {
+                        if rail_item(
+                            ui,
+                            Icon::Settings,
+                            "Settings",
+                            matches!(self.overlay, Overlay::Settings),
+                            false,
+                        ) {
                             self.overlay = Overlay::Settings;
                             self.settings_phrase.clear();
                             self.settings_phrase_confirm.clear();
                             self.idle_mins_buf = idle_mins_string(self.lock_prefs.idle_lock_secs);
-                        }
-                    });
-                });
-        } else {
-            egui::TopBottomPanel::bottom("nav_bar")
-                .exact_height(72.0)
-                .frame(panel_frame())
-                .show(ctx, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        self.nav_destinations(ui);
-                        if quiet_button(ui, "Settings").clicked() {
-                            self.overlay = Overlay::Settings;
-                            self.settings_phrase.clear();
-                            self.settings_phrase_confirm.clear();
-                            self.idle_mins_buf = idle_mins_string(self.lock_prefs.idle_lock_secs);
-                        }
-                        if quiet_button(ui, "Lock").clicked() {
-                            self.lock();
                         }
                     });
                 });
         }
-
-        let viewer = matches!(self.overlay, Overlay::Viewer);
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
                     .fill(color(theme::SURFACE))
                     // DESIGN.md: viewer is full-screen; other pages keep content insets.
                     .inner_margin(if viewer {
-                        Margin::symmetric(12.0, 10.0)
+                        Margin::symmetric(16.0, 8.0)
                     } else {
                         Margin::symmetric(20.0, 16.0)
                     }),
             )
-            .show(ctx, |ui| {
-                match self.overlay {
-                    Overlay::SourcePicker => self.source_picker(ui),
-                    Overlay::Filters => self.filters_panel(ui),
-                    Overlay::Import => self.import_panel(ui),
-                    Overlay::Viewer => self.viewer_panel(ui),
-                    Overlay::Settings => self.settings_panel(ui),
-                    Overlay::None => self.destination_body(ui),
+            .show(ctx, |ui| match self.overlay {
+                Overlay::SourcePicker => self.source_picker(ui),
+                Overlay::Filters => self.filters_panel(ui),
+                Overlay::Import => {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.import_panel(ui));
                 }
+                Overlay::Viewer => self.viewer_panel(ui),
+                Overlay::Settings => {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_panel(ui));
+                }
+                Overlay::None => self.destination_body(ui),
             });
     }
 
     fn nav_destinations(&mut self, ui: &mut egui::Ui) {
         for dest in Destination::ALL {
-            if nav_button(ui, dest, self.destination == dest) {
+            if nav_button(
+                ui,
+                dest,
+                self.destination == dest && !matches!(self.overlay, Overlay::Settings),
+            ) {
                 self.switch_destination(dest);
             }
-            ui.add_space(4.0);
         }
     }
 
     fn switch_destination(&mut self, dest: Destination) {
-        if dest == self.destination {
+        if dest == self.destination && matches!(self.overlay, Overlay::None) {
             return;
         }
         self.persist_active_viewport();
@@ -549,16 +549,19 @@ impl GalleryApp {
             Destination::Saved => {
                 self.directory_header(ui, "Saved", self.source.label());
                 if self.favorite_count == 0 {
-                    let action = empty_block(
+                    if empty_block(
                         ui,
                         "No saved items",
-                        "Favorites stay on this PC. They are not synced with your phone.",
-                        &[],
-                    );
-                    let _ = action;
+                        "Your favorite photos and videos will appear here on this PC.",
+                        &[("Browse library", Action::Browse)],
+                    )
+                    .is_some()
+                    {
+                        self.switch_destination(Destination::Library);
+                    }
                 } else {
                     ui.label(
-                        RichText::new(format!("{} saved item(s)", self.favorite_count))
+                        RichText::new(format!("Saved on this PC · {}", self.favorite_count))
                             .size(14.0)
                             .color(color(theme::MUTED)),
                     );
@@ -597,10 +600,7 @@ impl GalleryApp {
                     .download_rows
                     .iter()
                     .filter(|r| {
-                        matches!(
-                            r.status,
-                            DownloadStatus::Queued | DownloadStatus::Running
-                        )
+                        matches!(r.status, DownloadStatus::Queued | DownloadStatus::Running)
                     })
                     .count() as i64;
                 let prog = self.download_rows.iter().map(|r| r.progress).sum();
@@ -610,82 +610,98 @@ impl GalleryApp {
             .session
             .as_ref()
             .and_then(|s| {
-                s.catalog()
-                    .list_media(None, 500)
-                    .ok()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter(|i| s.catalog().is_offline(i).unwrap_or(false))
-                            .count()
-                    })
+                s.catalog().list_media(None, 500).ok().map(|items| {
+                    items
+                        .iter()
+                        .filter(|i| s.catalog().is_offline(i).unwrap_or(false))
+                        .count()
+                })
             })
             .unwrap_or(0);
 
-        if total == 0 && self.download_rows.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "Queue empty · {saved} saved offline on this PC"
-                ))
-                .size(14.0)
-                .color(color(theme::MUTED)),
-            );
-        } else {
-            ui.label(
-                RichText::new(format!(
-                    "{pending} queued · {total} in list · {saved} saved · {}",
-                    format_bytes(bytes)
-                ))
-                .size(14.0)
-                .color(color(theme::MUTED)),
-            );
-        }
-        ui.add_space(8.0);
-
-        let live = self.download_queue.running && pending > 0;
-        ui.horizontal(|ui| {
-            let all_label = if live { "Pause all" } else { "Resume all" };
-            if accent_button(ui, all_label, Vec2::new(140.0, TOUCH - 8.0)).clicked() && total > 0 {
-                if live {
-                    self.pause_all_downloads();
-                } else {
-                    self.resume_all_downloads();
-                }
-            }
-            ui.add_space(8.0);
-            if quiet_button(ui, "Cancel queue").clicked() && total > 0 {
-                self.cancel_all_downloads();
-            }
-        });
-        ui.add_space(8.0);
-
-        let notice = if !self.download_notice.is_empty() {
-            self.download_notice.clone()
-        } else if total == 0 {
-            "Offline copies use connector IPC → AES-GCM vault chunks. No plaintext temps."
-                .into()
-        } else if live {
-            "Downloading… progress is chunk-aligned (128 KiB) and resumable after pause or unlock."
-                .into()
-        } else {
-            "Queue stopped. Resume all, or open a file and choose Save offline.".into()
-        };
-        ui.label(
-            RichText::new(notice)
-                .size(12.0)
-                .color(color(theme::MUTED)),
-        );
-        ui.add_space(12.0);
-
         if self.download_rows.is_empty() && total == 0 {
-            let _ = empty_block(
+            if !self.download_notice.is_empty() {
+                ui.label(
+                    RichText::new(&self.download_notice)
+                        .size(13.0)
+                        .color(color(theme::MUTED)),
+                );
+            }
+            let body = if saved == 0 {
+                "Open a photo or video in Library and choose Save offline.".into()
+            } else {
+                format!("{saved} saved offline on this PC. Open an item in Library to download another.")
+            };
+            if empty_block(
                 ui,
-                "No downloads",
-                "From the viewer, choose Save offline. Bytes stream over IPC into the encrypted vault.",
-                &[],
-            );
+                "No downloads in the queue",
+                &body,
+                &[("Browse library", Action::Browse)],
+            )
+            .is_some()
+            {
+                self.switch_destination(Destination::Library);
+            }
             return;
         }
+
+        let live = self.download_queue.running && pending > 0;
+        let actions_enabled = total > 0;
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Download queue").size(16.0).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "{total} in queue · {saved} saved offline · {} transferred",
+                        format_bytes(bytes)
+                    ))
+                    .size(13.0)
+                    .color(color(theme::MUTED)),
+                );
+            });
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(242., TOUCH),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let all_label = if live { "Pause all" } else { "Resume all" };
+                    if ui
+                        .add_enabled_ui(actions_enabled, |ui| {
+                            accent_button(ui, all_label, Vec2::new(104.0, TOUCH))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if live {
+                            self.pause_all_downloads();
+                        } else {
+                            self.resume_all_downloads();
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            actions_enabled,
+                            egui::Button::new("Cancel queue")
+                                .fill(Color32::TRANSPARENT)
+                                .min_size(Vec2::new(96.0, TOUCH)),
+                        )
+                        .clicked()
+                    {
+                        self.cancel_all_downloads();
+                    }
+                },
+            );
+        });
+        let notice = if !self.download_notice.is_empty() {
+            self.download_notice.as_str()
+        } else if live {
+            "Downloads can resume after you pause or lock Gallery."
+        } else {
+            "Resume the queue to continue downloading."
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new(notice).size(13.0).color(color(theme::MUTED)));
+        ui.add_space(12.0);
 
         let rows = self.download_rows.clone();
         let transfer = self.download_queue.transfer().cloned();
@@ -693,17 +709,11 @@ impl GalleryApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for row in &rows {
-                ui.add_space(6.0);
                 let name = if row.name.is_empty() {
                     "Outside catalogue"
                 } else {
                     row.name.as_str()
                 };
-                ui.label(
-                    RichText::new(name)
-                        .size(16.0)
-                        .color(color(theme::TEXT)),
-                );
 
                 let current = row.status == DownloadStatus::Running && live;
                 let label = if current {
@@ -717,16 +727,6 @@ impl GalleryApp {
                     }
                 };
                 let pct = percent(row.progress, row.size);
-                ui.label(
-                    RichText::new(format!("{label} · {pct}%"))
-                        .size(13.0)
-                        .color(color(theme::MUTED)),
-                );
-                let bar = egui::ProgressBar::new(pct as f32 / 100.0)
-                    .desired_width(ui.available_width())
-                    .animate(current);
-                ui.add(bar);
-
                 let mut detail = format!(
                     "{} / {}",
                     format_bytes(row.progress),
@@ -750,45 +750,158 @@ impl GalleryApp {
                         }
                     }
                 }
-                ui.label(
-                    RichText::new(detail)
-                        .size(12.0)
-                        .color(color(theme::MUTED)),
-                );
-                if row.status == DownloadStatus::Error && !row.error.is_empty() {
-                    ui.label(
-                        RichText::new(download_error_label(&row.error))
-                            .size(13.0)
-                            .color(Color32::from_rgb(0xE0, 0x6C, 0x75)),
-                    );
-                }
-
-                ui.horizontal(|ui| {
-                    let pausable = (row.status == DownloadStatus::Running
-                        || row.status == DownloadStatus::Queued)
-                        && live;
-                    let toggle = if pausable {
-                        "Pause"
-                    } else if row.status == DownloadStatus::Error {
-                        "Retry"
-                    } else {
-                        "Resume"
-                    };
-                    if quiet_button(ui, toggle).clicked() {
-                        action = Some(if pausable {
-                            DlAction::Pause(row.channel, row.id)
+                let error_color = Color32::from_rgb(0xEA, 0xB4, 0xAC);
+                let status_color = if row.status == DownloadStatus::Error {
+                    error_color
+                } else if current {
+                    color(theme::ACCENT)
+                } else {
+                    color(theme::MUTED)
+                };
+                Frame::none()
+                    .fill(color(theme::SURFACE_RAISED))
+                    .stroke(Stroke::new(1.0_f32, color(theme::OUTLINE)))
+                    .rounding(12.0)
+                    .inner_margin(Margin::symmetric(16.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let wide = ui.available_width() >= 680.;
+                        let info_width = if wide {
+                            ui.available_width() - 305.
                         } else {
-                            DlAction::Resume(row.channel, row.id)
-                        });
-                    }
-                    if quiet_button(ui, "Download first").clicked() {
-                        action = Some(DlAction::Prioritize(row.channel, row.id));
-                    }
-                    if quiet_button(ui, "Cancel").clicked() {
-                        action = Some(DlAction::Remove(row.channel, row.id));
-                    }
-                });
-                ui.separator();
+                            ui.available_width()
+                        };
+                        let mut layout = if wide {
+                            egui::Layout::left_to_right(egui::Align::Center)
+                        } else {
+                            egui::Layout::top_down(egui::Align::Min)
+                        };
+                        layout.main_wrap = false;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), if wide { 62. } else { 116. }),
+                            layout,
+                            |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(info_width, 62.),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(info_width);
+                                        ui.horizontal(|ui| {
+                                            let status = format!("{label} · {pct}%");
+                                            let status_width = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    status.clone(),
+                                                    egui::FontId::proportional(13.0),
+                                                    status_color,
+                                                )
+                                                .size()
+                                                .x;
+                                            let name_width = (ui.available_width()
+                                                - status_width
+                                                - ui.spacing().item_spacing.x)
+                                                .max(1.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(name_width, 22.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(name)
+                                                                .size(16.0)
+                                                                .color(color(theme::TEXT)),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(name);
+                                                },
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(status)
+                                                            .size(13.0)
+                                                            .color(status_color),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::ProgressBar::new(pct as f32 / 100.0)
+                                                .desired_width(ui.available_width())
+                                                .desired_height(6.0)
+                                                .fill(if row.status == DownloadStatus::Error {
+                                                    error_color
+                                                } else {
+                                                    color(theme::ACCENT)
+                                                })
+                                                .animate(current),
+                                        );
+                                        ui.label(
+                                            RichText::new(detail)
+                                                .size(13.0)
+                                                .color(color(theme::MUTED)),
+                                        );
+                                        if row.status == DownloadStatus::Error
+                                            && !row.error.is_empty()
+                                        {
+                                            ui.label(
+                                                RichText::new(download_error_label(&row.error))
+                                                    .size(13.0)
+                                                    .color(error_color),
+                                            );
+                                        }
+                                    },
+                                );
+                                if wide {
+                                    ui.add_space(10.);
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let pausable = (row.status == DownloadStatus::Running
+                                        || row.status == DownloadStatus::Queued)
+                                        && live;
+                                    let toggle = if pausable {
+                                        "Pause"
+                                    } else if row.status == DownloadStatus::Error {
+                                        "Retry"
+                                    } else {
+                                        "Resume"
+                                    };
+                                    let control = |label, primary| {
+                                        egui::Button::new(RichText::new(label).size(13.0).color(
+                                            if primary {
+                                                color(theme::ACCENT)
+                                            } else {
+                                                color(theme::MUTED)
+                                            },
+                                        ))
+                                        .min_size(Vec2::splat(TOUCH))
+                                        .fill(if primary {
+                                            color(theme::SELECTED)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .rounding(8.0)
+                                    };
+                                    if ui.add(control(toggle, true)).clicked() {
+                                        action = Some(if pausable {
+                                            DlAction::Pause(row.channel, row.id)
+                                        } else {
+                                            DlAction::Resume(row.channel, row.id)
+                                        });
+                                    }
+                                    if ui.add(control("Download first", false)).clicked() {
+                                        action = Some(DlAction::Prioritize(row.channel, row.id));
+                                    }
+                                    if ui.add(control("Cancel", false)).clicked() {
+                                        action = Some(DlAction::Remove(row.channel, row.id));
+                                    }
+                                });
+                            },
+                        );
+                    });
+                ui.add_space(8.0);
             }
         });
 
@@ -798,434 +911,647 @@ impl GalleryApp {
     }
 
     fn library_page(&mut self, ui: &mut egui::Ui) {
+        self.ensure_library_items();
         self.library_header(ui);
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(16.0);
-
         if !self.toast.is_empty() {
-            ui.label(
-                RichText::new(&self.toast)
-                    .size(13.0)
-                    .color(color(theme::ACCENT)),
-            );
-            ui.add_space(12.0);
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                if tool(ui, Icon::Close, "Dismiss", false, true).clicked() {
+                    self.toast.clear();
+                }
+                ui.label(
+                    RichText::new(&self.toast)
+                        .size(13.)
+                        .color(color(theme::MUTED)),
+                );
+            });
         }
-
-        let empty = self.media_count == 0;
-        let searching = !self
-            .viewports
-            .view(self.source, Destination::Library)
-            .search
-            .trim()
-            .is_empty();
-
-        let action = if empty && searching {
-            empty_block(
-                ui,
-                "No matches",
-                "Try a different search or clear filters.",
-                &[("Clear search", Action::ClearSearch)],
-            )
-        } else if empty {
-            if self.source.is_local() {
+        ui.add_space(12.);
+        let view = self.viewports.view(self.source, Destination::Library);
+        if self.library_items.is_empty() && view.search.trim().is_empty() && !view.videos_only {
+            if self.session.is_none()
+                && (self.connect_rx.is_some()
+                    || self.media_jobs.thumb_busy()
+                    || self.media_jobs.download_busy())
+            {
+                ui.centered_and_justified(|ui| {
+                    ui.spinner();
+                });
+                return;
+            }
+            let action = if self.source.is_local() {
                 empty_block(
                     ui,
-                    "Nothing here yet",
-                    "Import local files or set up a source. Connectors stay in a separate process — this gallery never dials the network.",
+                    "Your library is empty",
+                    "Import photos and videos to keep encrypted copies on this PC.",
                     &[
-                        ("Import local files", Action::OpenImport),
-                        ("Set up a source", Action::OpenSources),
+                        ("Import files", Action::OpenImport),
+                        ("View sources", Action::OpenSources),
                     ],
                 )
             } else {
                 empty_block(
                     ui,
-                    "Nothing here yet",
-                    "Connect the Tato connector over IPC (Sources → Connect Tato), or switch to On this device.",
+                    "Bring your Tato library here",
+                    "Open the Tato connector to browse photos and videos from your channels.",
                     &[
-                        ("Connect Tato (IPC)", Action::ConnectTato),
-                        ("Sources", Action::OpenSources),
+                        ("Connect Tato", Action::ConnectTato),
                         ("On this device", Action::SelectLocal),
                     ],
                 )
+            };
+            if let Some(action) = action {
+                self.run_action(action);
             }
         } else {
-            ui.label(
-                RichText::new(format!(
-                    "{} item(s) · {} channel(s) · decrypt-in-RAM · no plaintext temps",
-                    self.media_count, self.channel_count,
-                ))
-                .size(13.0)
-                .color(color(theme::MUTED)),
-            );
-            ui.add_space(10.0);
             self.library_grid(ui);
-            None
-        };
-
-        if let Some(action) = action {
-            self.run_action(action);
         }
     }
 
     fn library_grid(&mut self, ui: &mut egui::Ui) {
-        self.ensure_library_items();
-        if self.library_items.is_empty() {
-            ui.label(
-                RichText::new("Catalog has rows but none matched this source filter.")
-                    .size(13.0)
-                    .color(color(theme::MUTED)),
-            );
+        let view = self.viewports.view(self.source, Destination::Library);
+        let query = view.search.trim().to_lowercase();
+        let visible: Vec<_> = self
+            .library_items
+            .iter()
+            .filter(|item| matches_filter(item, &query, view.videos_only))
+            .collect();
+        if visible.is_empty() {
+            if empty_block(
+                ui,
+                "No matches",
+                "Try another name or remove the current filters.",
+                &[("Clear filters", Action::ClearSearch)],
+            )
+            .is_some()
+            {
+                self.run_action(Action::ClearSearch);
+            }
             return;
         }
-
-        let mut open: Option<MediaItem> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let width = ui.available_width();
-            let cell = 120.0;
-            let cols = ((width / (cell + 8.0)).floor() as usize).max(1);
-            let items = self.library_items.clone();
-            for row in items.chunks(cols) {
-                ui.horizontal(|ui| {
-                    for item in row {
-                        let wanted = Vec2::new(cell, cell + 28.0);
-                        let (rect, response) = ui.allocate_exact_size(wanted, Sense::click());
-                        ui.painter()
-                            .rect_filled(rect, 4.0, color(theme::SURFACE_RAISED));
-                        if let Some(tex) = self.thumb_textures.get(&item.cache_key()) {
-                            let img = rect.shrink2(Vec2::new(4.0, 18.0));
-                            ui.painter().image(
-                                tex.id(),
-                                img,
-                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "…",
-                                egui::FontId::proportional(18.0),
-                                color(theme::MUTED),
-                            );
+        let mut open = None;
+        let mut next_thumb = None;
+        let gap = 6.;
+        let output = egui::ScrollArea::vertical()
+            .id_salt(("library-grid", self.source.key()))
+            .vertical_scroll_offset(view.scroll_offset)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let width = ui.available_width().floor();
+                let cols = ((width + gap) / 164.).floor().max(2.) as usize;
+                let side = (width - gap * (cols - 1) as f32) / cols as f32;
+                ui.spacing_mut().item_spacing = Vec2::splat(gap);
+                for row in visible.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        for item in row {
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    &item.name,
+                                )
+                            });
+                            let key = item.cache_key();
+                            if next_thumb.is_none()
+                                && !self.thumb_miss.contains_key(&key)
+                                && !self.thumb_textures.contains_key(&key)
+                            {
+                                next_thumb = Some((*item).clone());
+                            }
+                            let p = ui.painter();
+                            p.rect_filled(rect, 8., color(theme::SURFACE_RAISED));
+                            if let Some(tex) = self.thumb_textures.get(&key) {
+                                let uv = cover_uv(tex.size_vec2());
+                                egui::Image::new((tex.id(), rect.size()))
+                                    .uv(uv)
+                                    .rounding(8.)
+                                    .paint_at(ui, rect);
+                            } else {
+                                draw(
+                                    p,
+                                    if item.is_video() {
+                                        Icon::Play
+                                    } else {
+                                        Icon::Photos
+                                    },
+                                    rect.center(),
+                                    32.,
+                                    color(theme::MUTED),
+                                );
+                                if self.thumb_miss.contains_key(&key) {
+                                    p.text(
+                                        rect.center() + egui::vec2(0., 28.),
+                                        egui::Align2::CENTER_CENTER,
+                                        "No preview",
+                                        egui::FontId::proportional(12.),
+                                        color(theme::MUTED),
+                                    );
+                                }
+                            }
+                            if item.is_video() {
+                                let time = if item.duration > 0 {
+                                    format_timestamp_ms(item.duration as u64 * 1000)
+                                } else {
+                                    String::new()
+                                };
+                                let text = p.layout_no_wrap(
+                                    time,
+                                    egui::FontId::proportional(12.),
+                                    Color32::WHITE,
+                                );
+                                let badge = egui::Rect::from_min_size(
+                                    rect.min + Vec2::splat(8.),
+                                    egui::vec2(
+                                        if text.text().is_empty() {
+                                            24.
+                                        } else {
+                                            28. + text.size().x
+                                        },
+                                        24.,
+                                    ),
+                                );
+                                p.rect_filled(badge, 12., Color32::from_black_alpha(185));
+                                draw(
+                                    p,
+                                    Icon::Play,
+                                    badge.left_center() + egui::vec2(12., 0.),
+                                    13.,
+                                    Color32::WHITE,
+                                );
+                                p.galley(
+                                    badge.left_center() + egui::vec2(21., -text.size().y / 2.),
+                                    text,
+                                    Color32::WHITE,
+                                );
+                            }
+                            let hover = response.hovered() || response.has_focus();
+                            if hover || !self.thumb_textures.contains_key(&key) {
+                                let label = egui::Rect::from_min_max(
+                                    rect.left_bottom() + egui::vec2(0., -32.),
+                                    rect.max,
+                                );
+                                p.rect_filled(
+                                    label,
+                                    egui::Rounding {
+                                        sw: 8.,
+                                        se: 8.,
+                                        ..Default::default()
+                                    },
+                                    Color32::from_black_alpha(185),
+                                );
+                                p.text(
+                                    label.left_center() + egui::vec2(10., 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    truncate(&item.name, ((side - 28.) / 9.) as usize),
+                                    egui::FontId::proportional(13.),
+                                    color(theme::TEXT),
+                                );
+                            }
+                            if hover {
+                                p.rect_stroke(
+                                    rect.shrink(1.),
+                                    8.,
+                                    Stroke::new(2.0_f32, color(theme::ACCENT)),
+                                );
+                            }
+                            if response.clicked() {
+                                open = Some((*item).clone());
+                            }
+                            response.on_hover_text(format!(
+                                "{} · {}",
+                                item.name,
+                                format_bytes(item.size)
+                            ));
                         }
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 4.0, rect.bottom() - 14.0),
-                            egui::Align2::LEFT_BOTTOM,
-                            truncate(&item.name, 14),
-                            egui::FontId::proportional(11.0),
-                            color(theme::TEXT),
-                        );
-                        if response.clicked() {
-                            open = Some(item.clone());
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-            }
-        });
-
-        // Prefetch missing thumbs (one per frame to stay responsive).
-        self.prefetch_one_thumb(ui.ctx());
-
+                    });
+                }
+            });
+        self.viewports
+            .view_mut(self.source, Destination::Library)
+            .scroll_offset = output.state.offset.y;
         if let Some(item) = open {
             self.open_viewer(ui.ctx(), item);
+        } else {
+            self.prefetch_one_thumb(next_thumb);
         }
     }
 
     fn library_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Library")
-                    .size(24.0)
-                    .color(color(theme::TEXT)),
-            );
-            ui.add_space(12.0);
-            let source_label = format!("{} ▾", self.source.label());
-            if chip_button(ui, &source_label).clicked() {
-                self.overlay = Overlay::SourcePicker;
+            ui.set_height(TOUCH);
+            ui.label(RichText::new("Library").size(24.).color(color(theme::TEXT)));
+            if !self.library_items.is_empty() && ui.available_width() > 430. {
+                let view = self.viewports.view(self.source, Destination::Library);
+                let query = view.search.trim().to_lowercase();
+                let n = self
+                    .library_items
+                    .iter()
+                    .filter(|item| matches_filter(item, &query, view.videos_only))
+                    .count();
+                ui.label(
+                    RichText::new(if n == 1 {
+                        "1 item".into()
+                    } else {
+                        format!("{n} items")
+                    })
+                    .size(14.)
+                    .color(color(theme::MUTED)),
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if chip_button(ui, "Filters").clicked() {
-                    self.overlay = Overlay::Filters;
+                if tool(ui, Icon::Down, self.source.label(), true, false).clicked() {
+                    self.overlay = Overlay::SourcePicker;
+                }
+                if self.source.is_local()
+                    && self.media_count > 0
+                    && tool(
+                        ui,
+                        Icon::Add,
+                        "Import files",
+                        false,
+                        ui.available_width() < 290.,
+                    )
+                    .clicked()
+                {
+                    self.overlay = Overlay::Import;
                 }
             });
         });
-        ui.add_space(10.0);
-
+        ui.add_space(8.);
         let view = self.viewports.view_mut(self.source, Destination::Library);
-        let search = TextEdit::singleline(&mut view.search)
-            .desired_width(f32::INFINITY)
-            .hint_text("Search by name")
-            .frame(true);
-        ui.add_sized([ui.available_width(), TOUCH - 8.0], search);
+        ui.horizontal(|ui| {
+            let label = if view.videos_only {
+                "Videos"
+            } else {
+                "Filters"
+            };
+            let text = ui.painter().layout_no_wrap(
+                label.into(),
+                egui::FontId::proportional(15.),
+                color(theme::TEXT),
+            );
+            let width = ui.available_width() - text.size().x - 58. - ui.spacing().item_spacing.x;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(width, TOUCH), Sense::hover());
+            ui.painter()
+                .rect_filled(r, 14., color(theme::SURFACE_RAISED));
+            draw(
+                ui.painter(),
+                Icon::Search,
+                r.left_center() + egui::vec2(24., 0.),
+                20.,
+                color(theme::MUTED),
+            );
+            let field = r.shrink2(egui::vec2(46., 0.));
+            let mut editor = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(field)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let resp = editor.add_sized(
+                field.size(),
+                TextEdit::singleline(&mut view.search)
+                    .frame(false)
+                    .vertical_align(egui::Align::Center)
+                    .hint_text(RichText::new("Search by name").color(color(theme::MUTED))),
+            );
+            if resp.has_focus() {
+                ui.painter()
+                    .rect_stroke(r, 14., Stroke::new(1.0_f32, color(theme::ACCENT)));
+            }
+            if resp.changed() {
+                view.scroll_offset = 0.;
+            }
+            if !view.search.is_empty() {
+                let clear = egui::Rect::from_min_size(
+                    r.right_top() - egui::vec2(48., 0.),
+                    Vec2::splat(48.),
+                );
+                draw(
+                    ui.painter(),
+                    Icon::Close,
+                    clear.center(),
+                    17.,
+                    color(theme::MUTED),
+                );
+                if ui
+                    .interact(clear, ui.id().with("clear"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Clear search")
+                    .clicked()
+                {
+                    view.search.clear();
+                    view.scroll_offset = 0.;
+                }
+            }
+            if tool(ui, Icon::Tune, label, view.videos_only, false).clicked() {
+                self.overlay = Overlay::Filters;
+            }
+        });
     }
 
     fn sources_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Sources")
-                .size(24.0)
-                .color(color(theme::TEXT)),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("On this PC")
-                .size(14.0)
-                .color(color(theme::ACCENT)),
-        );
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(12.0);
-
-        if !self.toast.is_empty() {
+        self.directory_header(ui, "Sources", "Choose where to browse photos and videos.");
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            self.source_rows(ui);
+            ui.add_space(20.);
             ui.label(
-                RichText::new(&self.toast)
-                    .size(13.0)
-                    .color(color(theme::ACCENT)),
+                RichText::new("Tato connection")
+                    .size(16.)
+                    .color(color(theme::TEXT)),
             );
-            ui.add_space(12.0);
-        }
-
-        let mut chosen: Option<SourceKind> = None;
-        let mut setup: Option<SourceKind> = None;
-        for kind in SourceKind::ALL {
-            let selected = kind == self.source;
-            let detail = kind.detail(selected);
-            if link_row(ui, kind.label(), detail) {
-                if kind.is_local() || selected {
-                    chosen = Some(kind);
-                } else {
-                    setup = Some(kind);
-                }
-            }
-        }
-
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new(format!(
-                "Start connector-tato --mock or --serve in another terminal (IPC secret auto-pairs at {}). Optional GALLERY_IPC_ENDPOINT:",
-                default_secret_path().display()
-            ))
-            .size(13.0)
-            .color(color(theme::MUTED)),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if accent_button(ui, "Connect Tato (IPC)", Vec2::new(200.0, TOUCH - 8.0)).clicked() {
+            ui.label(
+                RichText::new(
+                    "Open the connector on this PC, then connect to refresh your library.",
+                )
+                .size(13.)
+                .color(color(theme::MUTED)),
+            );
+            ui.add_space(8.);
+            if self.connect_rx.is_some() {
+                ui.spinner();
+            } else if accent_button(ui, "Connect Tato", egui::vec2(150., TOUCH)).clicked() {
                 self.connect_tato();
             }
-            if quiet_button(ui, "How to run connector").clicked() {
-                self.toast = format!(
-                    "connector-tato --mock (CI) or --serve (AuthKey). Secret auto: {}. Gallery never reads authkey.bin.",
-                    default_secret_path().display()
-                );
+            if !self.toast.is_empty() {
+                ui.label(RichText::new(&self.toast).color(color(theme::MUTED)));
             }
         });
+    }
 
-        if let Some(kind) = chosen {
-            self.select_source(kind);
-        }
-        if let Some(kind) = setup {
-            if kind == SourceKind::Tato {
-                self.toast =
-                    "Tato uses a separate connector process. Click Connect Tato (IPC) after --mock/--serve."
-                        .into();
-            } else {
-                self.toast = format!(
-                    "{} is not connected yet. Use a separate connector process — gallery stays offline.",
-                    kind.label()
+    fn source_rows(&mut self, ui: &mut egui::Ui) {
+        for kind in SourceKind::ALL {
+            let selected = self.source == kind;
+            let (icon, detail) = match kind {
+                SourceKind::Tato => (Icon::Chat, "Photos and videos from your channels"),
+                SourceKind::Local => (Icon::Computer, "Encrypted files imported on this PC"),
+                SourceKind::Telegram => (Icon::Layers, "Not available yet"),
+            };
+            let enabled = kind != SourceKind::Telegram;
+            let (r, res) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 74.),
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            res.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    enabled,
+                    selected,
+                    kind.label(),
+                )
+            });
+            let p = ui.painter();
+            p.rect_filled(
+                r,
+                14.,
+                color(if selected || (enabled && res.hovered()) {
+                    theme::SELECTED
+                } else {
+                    theme::SURFACE_RAISED
+                }),
+            );
+            if res.has_focus() {
+                p.rect_stroke(r, 14., Stroke::new(1.0_f32, color(theme::ACCENT)));
+            }
+            let c = r.left_center();
+            let ink = color(if enabled { theme::ACCENT } else { theme::MUTED });
+            draw(p, icon, c + egui::vec2(32., 0.), 24., ink);
+            p.text(
+                c + egui::vec2(62., -11.),
+                egui::Align2::LEFT_CENTER,
+                kind.label(),
+                egui::FontId::proportional(16.),
+                if enabled { color(theme::TEXT) } else { ink },
+            );
+            p.text(
+                c + egui::vec2(62., 12.),
+                egui::Align2::LEFT_CENTER,
+                detail,
+                egui::FontId::proportional(13.),
+                color(theme::MUTED),
+            );
+            if enabled {
+                draw(
+                    p,
+                    if selected { Icon::Check } else { Icon::Next },
+                    r.right_center() - egui::vec2(28., 0.),
+                    20.,
+                    ink,
                 );
+                if res
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.select_source(kind);
+                    self.overlay = Overlay::None;
+                    self.destination = Destination::Library;
+                    self.toast.clear();
+                }
             }
         }
     }
 
     fn viewer_panel(&mut self, ui: &mut egui::Ui) {
-        // DESIGN.md: viewer gets the full screen; Back restores grid position.
+        let Some(item) = self.viewer_item.clone() else {
+            self.close_viewer();
+            return;
+        };
+        let is_video = item.is_video();
+        let mut back = ui.input(|i| i.key_pressed(egui::Key::Escape));
         ui.horizontal(|ui| {
-            if quiet_button(ui, "← Back").clicked() {
-                self.close_viewer();
-            }
-            ui.add_space(12.0);
-            let title = self
-                .viewer_item
-                .as_ref()
-                .map(|i| i.name.as_str())
-                .unwrap_or("Viewer");
-            ui.label(
-                RichText::new(title)
-                    .size(24.0)
-                    .color(color(theme::TEXT)),
+            back |= tool(ui, Icon::Back, "Back", false, true).clicked();
+            let narrow = ui.available_width() < 540.;
+            let width = (ui.available_width() - if narrow { 62. } else { 175. }).max(64.);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, TOUCH),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&item.name)
+                                .size(22.)
+                                .color(color(theme::TEXT)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&item.name);
+                    let detail = format!(
+                        "{}  ·  {}  ·  {}",
+                        self.source.label(),
+                        item.mime
+                            .split('/')
+                            .next_back()
+                            .unwrap_or("")
+                            .to_uppercase(),
+                        format_bytes(item.size)
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail).size(13.).color(color(theme::MUTED)),
+                        )
+                        .truncate(),
+                    );
+                },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if accent_button(ui, "Save offline", Vec2::new(140.0, TOUCH - 8.0)).clicked() {
-                    if let Some(item) = self.viewer_item.clone() {
-                        self.enqueue_offline(item);
-                    }
+                if tool(ui, Icon::Download, "Save offline", true, narrow).clicked() {
+                    self.enqueue_offline(item.clone());
                 }
             });
         });
-        ui.add_space(6.0);
-        if let Some(item) = &self.viewer_item {
+        if back {
+            self.close_viewer();
+            return;
+        }
+        if !self.toast.is_empty() {
             ui.label(
-                RichText::new(format!(
-                    "{} · {} · rev {} · decrypt-in-RAM · no plaintext temp",
-                    item.mime,
-                    format_bytes(item.size),
-                    if item.revision.is_empty() {
-                        "(none)"
-                    } else {
-                        &item.revision
-                    }
-                ))
-                .size(13.0)
-                .color(color(theme::MUTED)),
+                RichText::new(&self.toast)
+                    .size(13.)
+                    .color(color(theme::MUTED)),
             );
         }
-
-        let is_video = self
-            .viewer_item
-            .as_ref()
-            .map(|i| i.is_video())
-            .unwrap_or(false);
-
+        let h = (ui.available_height() - if is_video { 62. } else { 0. }).max(1.);
+        let (stage, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+        if let Some(tex) = &self.viewer_texture {
+            let size = tex.size_vec2();
+            let scale = (stage.width() / size.x)
+                .min(stage.height() / size.y)
+                .min(4.);
+            let show = egui::Rect::from_center_size(stage.center(), size * scale);
+            egui::Image::new((tex.id(), show.size())).paint_at(ui, show);
+        }
+        if self.viewer_texture.is_none() || self.viewer_note.starts_with("Playback failed") {
+            let note = if self.viewer_note.starts_with("Decoding") {
+                "Preparing video…"
+            } else {
+                self.viewer_note.as_str()
+            };
+            let text = ui.painter().layout(
+                note.into(),
+                egui::FontId::proportional(15.),
+                color(theme::TEXT),
+                stage.width().min(520.) - 24.,
+            );
+            let rect = egui::Rect::from_center_size(stage.center(), text.size());
+            ui.painter()
+                .rect_filled(rect.expand(12.), 12., color(theme::SURFACE_RAISED));
+            ui.painter().galley(rect.min, text, color(theme::TEXT));
+        }
         if is_video {
-            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let play_label = if self.video_playing { "Pause" } else { "Play" };
-                if accent_button(ui, play_label, Vec2::new(88.0, TOUCH - 8.0)).clicked() {
+                let (icon, label) = if self.video_playing {
+                    (Icon::Pause, "Pause")
+                } else {
+                    (Icon::Play, "Play")
+                };
+                if tool(ui, icon, label, true, true).clicked() {
                     if self.video_playing {
                         self.pause_video();
                     } else {
                         self.play_video();
                     }
                 }
-                if quiet_button(ui, "Restart").clicked() {
+                if tool(ui, Icon::Restart, "Restart", false, true).clicked() {
                     self.request_video_seek_ms(0);
                 }
-                ui.add_space(8.0);
                 ui.label(
-                    RichText::new(format!(
-                        "{} / {} · {} chunk(s)",
-                        format_timestamp_ms(self.video_pts_ms),
-                        format_timestamp_ms(self.video_duration_ms),
-                        self.video_buffered
-                    ))
-                    .size(13.0)
-                    .color(color(theme::MUTED)),
+                    RichText::new(format_timestamp_ms(self.video_pts_ms))
+                        .monospace()
+                        .size(14.),
                 );
-            });
-            ui.add_space(6.0);
-            let dur = self.video_duration_ms.max(1) as f32;
-            let mut t = (self.video_pts_ms as f32 / dur).clamp(0.0, 1.0);
-            let scrub = ui.add(
-                egui::Slider::new(&mut t, 0.0..=1.0)
-                    .show_value(false)
-                    .trailing_fill(true),
-            );
-            if scrub.drag_stopped() {
-                let ms = (t * dur) as u64;
-                self.request_video_seek_ms(ms);
-            }
-        }
-
-        ui.add_space(10.0);
-
-        if let Some(tex) = &self.viewer_texture {
-            let avail = ui.available_size();
-            let size = tex.size_vec2();
-            let scale = (avail.x / size.x)
-                .min(avail.y / size.y.max(1.0))
-                .clamp(0.05, 4.0);
-            let show = size * scale;
-            ui.allocate_ui_with_layout(
-                avail,
-                egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                |ui| {
-                    ui.image((tex.id(), show));
-                },
-            );
-        } else if !self.viewer_note.is_empty() {
-            ui.centered_and_justified(|ui| {
+                let duration = self.video_duration_ms.max(1) as f32;
+                let mut value = (self.video_pts_ms as f32 / duration).clamp(0., 1.);
+                let duration_text = format_timestamp_ms(self.video_duration_ms);
+                let label_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        duration_text.clone(),
+                        egui::FontId::monospace(14.),
+                        color(theme::MUTED),
+                    )
+                    .size()
+                    .x;
+                ui.spacing_mut().slider_width = (ui.available_width() - label_width - 10.).max(80.);
+                let scrub = ui.add(
+                    egui::Slider::new(&mut value, 0.0..=1.0)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                if scrub.drag_stopped() || (scrub.changed() && !scrub.dragged()) {
+                    self.request_video_seek_ms((value * duration) as u64);
+                }
                 ui.label(
-                    RichText::new(&self.viewer_note)
-                        .size(14.0)
+                    RichText::new(duration_text)
+                        .monospace()
+                        .size(14.)
                         .color(color(theme::MUTED)),
                 );
             });
         }
-        if !self.viewer_note.is_empty() && self.viewer_texture.is_some() {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(&self.viewer_note)
-                    .size(12.0)
-                    .color(color(theme::MUTED)),
-            );
-        }
     }
 
     fn source_picker(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Change source")
-                .size(20.0)
-                .color(color(theme::TEXT)),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Libraries on this PC are independent of your phone.")
-                .size(13.0)
-                .color(color(theme::MUTED)),
-        );
-        ui.add_space(16.0);
-
-        let mut chosen = None;
-        for kind in SourceKind::ALL {
-            let selected = kind == self.source;
-            if link_row(ui, kind.label(), kind.detail(selected)) {
-                chosen = Some(kind);
+        ui.horizontal(|ui| {
+            if tool(ui, Icon::Back, "Back", false, true).clicked() {
+                self.overlay = Overlay::None;
             }
-        }
-
-        ui.add_space(16.0);
-        if quiet_button(ui, "Close").clicked() {
-            self.overlay = Overlay::None;
-        }
-
-        if let Some(kind) = chosen {
-            self.select_source(kind);
-            self.overlay = Overlay::None;
-            self.destination = Destination::Library;
-        }
+            ui.label(
+                RichText::new("Choose a source")
+                    .size(24.)
+                    .color(color(theme::TEXT)),
+            );
+        });
+        ui.add_space(16.);
+        self.source_rows(ui);
     }
 
     fn filters_panel(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Filters")
-                .size(20.0)
-                .color(color(theme::TEXT)),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Local to this PC — not synced with the phone.")
-                .size(13.0)
-                .color(color(theme::MUTED)),
-        );
-        ui.add_space(16.0);
-
-        {
-            let view = self.viewports.view_mut(self.source, Destination::Library);
-            ui.checkbox(
-                &mut view.videos_only,
-                RichText::new("Videos only")
-                    .size(15.0)
-                    .color(color(theme::TEXT)),
-            );
-        }
-
-        ui.add_space(16.0);
-        if accent_button(ui, "Done", Vec2::new(120.0, TOUCH - 8.0)).clicked() {
+        self.directory_header(ui, "Filters", self.source.label());
+        let view = self.viewports.view_mut(self.source, Destination::Library);
+        ui.label(RichText::new("Media type").size(16.));
+        ui.add_space(8.);
+        ui.horizontal(|ui| {
+            for (value, label) in [(false, "All media"), (true, "Videos only")] {
+                let selected = view.videos_only == value;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(label).size(15.).color(color(if selected {
+                                theme::ACCENT
+                            } else {
+                                theme::TEXT
+                            })),
+                        )
+                        .selected(selected)
+                        .fill(color(if selected {
+                            theme::SELECTED
+                        } else {
+                            theme::SURFACE_RAISED
+                        }))
+                        .min_size(egui::vec2(124., TOUCH))
+                        .rounding(18.),
+                    )
+                    .clicked()
+                {
+                    view.videos_only = value;
+                    view.scroll_offset = 0.;
+                }
+            }
+        });
+        ui.add_space(22.);
+        if accent_button(ui, "Done", egui::vec2(120., TOUCH)).clicked() {
             self.overlay = Overlay::None;
-            self.library_items.clear();
             self.persist_active_viewport();
         }
     }
@@ -1238,11 +1564,9 @@ impl GalleryApp {
         );
         ui.add_space(8.0);
         ui.label(
-            RichText::new(
-                "Encrypt a copy into the vault. The original file stays where it is. No plaintext temp files.",
-            )
-            .size(13.0)
-            .color(color(theme::MUTED)),
+            RichText::new("Gallery encrypts a copy on this PC and leaves the original in place.")
+                .size(13.0)
+                .color(color(theme::MUTED)),
         );
         ui.add_space(16.0);
 
@@ -1348,23 +1672,25 @@ impl GalleryApp {
         self.thumb_textures.clear();
         self.thumb_miss.clear();
         self.refresh_counts();
-        self.toast = format!("Source: {}", kind.label());
+        self.toast.clear();
     }
 
     fn ensure_library_items(&mut self) {
-        if !self.library_items.is_empty() {
+        if !self.library_items.is_empty()
+            || self.media_count == 0
+            || self.source == SourceKind::Telegram
+        {
             return;
         }
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let videos_only = self
-            .viewports
-            .view(self.source, Destination::Library)
-            .videos_only;
         // Tato rows live under remote channels; local imports use channel 1.
-        let mut items = if self.source.is_local() {
-            session.catalog().list_media(Some(1), 200).unwrap_or_default()
+        let items = if self.source.is_local() {
+            session
+                .catalog()
+                .list_media(Some(1), 200)
+                .unwrap_or_default()
         } else {
             session
                 .catalog()
@@ -1377,14 +1703,11 @@ impl GalleryApp {
                 })
                 .collect()
         };
-        if videos_only {
-            items.retain(|m| m.is_video());
-        }
+
         self.library_items = items;
     }
 
-    fn prefetch_one_thumb(&mut self, ctx: &egui::Context) {
-        let _ = ctx;
+    fn prefetch_one_thumb(&mut self, visible: Option<MediaItem>) {
         if self.media_jobs.thumb_busy() || self.session.is_none() {
             return;
         }
@@ -1395,15 +1718,15 @@ impl GalleryApp {
         {
             return;
         }
-        let Some(item) = self
-            .library_items
-            .iter()
-            .find(|i| {
-                let k = i.cache_key();
-                !self.thumb_textures.contains_key(&k) && !self.thumb_miss.contains_key(&k)
-            })
-            .cloned()
-        else {
+        let Some(item) = visible.or_else(|| {
+            self.library_items
+                .iter()
+                .find(|i| {
+                    let k = i.cache_key();
+                    !self.thumb_textures.contains_key(&k) && !self.thumb_miss.contains_key(&k)
+                })
+                .cloned()
+        }) else {
             return;
         };
         let Some(session) = self.session.take() else {
@@ -1425,7 +1748,7 @@ impl GalleryApp {
         let mut media_cache = std::mem::take(&mut self.media_cache);
         let (tx, rx) = mpsc::channel();
         self.connect_rx = Some(rx);
-        self.toast = "Connecting to Tato (background)…".into();
+        self.toast = "Connecting to Tato…".into();
 
         thread::spawn(move || {
             let outcome = match IpcRemote::connect_from_env() {
@@ -1452,7 +1775,9 @@ impl GalleryApp {
                 Err(e) => ConnectOutcome {
                     session,
                     media_cache,
-                    result: Err(format!("IPC connect failed: {e}")),
+                    result: Err(format!(
+                        "Could not reach the Tato connector. Check that it is running. {e}"
+                    )),
                 },
             };
             let _ = tx.send(outcome);
@@ -1468,7 +1793,7 @@ impl GalleryApp {
                 self.connect_rx = None;
                 self.media_cache = outcome.media_cache;
                 match outcome.result {
-                    Ok((account, channels, media)) => {
+                    Ok((_account, _channels, _media)) => {
                         self.session = Some(outcome.session);
                         self.source = SourceKind::Tato;
                         self.library_items.clear();
@@ -1477,9 +1802,7 @@ impl GalleryApp {
                         self.refresh_counts();
                         self.destination = Destination::Library;
                         self.overlay = Overlay::None;
-                        self.toast = format!(
-                            "Connected as {account}: {channels} channel(s), {media} media. Thumbs load on demand."
-                        );
+                        self.toast.clear();
                     }
                     Err(e) => {
                         self.session = Some(outcome.session);
@@ -1502,6 +1825,7 @@ impl GalleryApp {
     fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
         let _ = ctx;
         self.media_jobs.cancel_viewer();
+        self.toast.clear();
         self.viewer_item = Some(item.clone());
         self.viewer_texture = None;
         self.video_pts_ms = 0;
@@ -1509,17 +1833,18 @@ impl GalleryApp {
         self.video_playing = false;
         self.video_buffered = 0;
         self.viewer_note = if item.is_video() {
-            "Opening video — progressive H.264 decode (chunk 0 first)…".into()
+            "Opening video…".into()
         } else {
-            "Loading image (background IPC → vault ciphertext → RAM decrypt)…".into()
+            "Opening image…".into()
         };
         self.overlay = Overlay::Viewer;
 
-        if self.connect_rx.is_some() || self.media_jobs.download_busy() || self.media_jobs.thumb_busy()
+        if self.connect_rx.is_some()
+            || self.media_jobs.download_busy()
+            || self.media_jobs.thumb_busy()
         {
             // Wait until session is free; poll will retry via note.
-            self.viewer_note =
-                "Waiting for background Connect/download/thumb to finish, then opening…".into();
+            self.viewer_note = WAIT_FOR_MEDIA.into();
             return;
         }
 
@@ -1581,8 +1906,7 @@ impl GalleryApp {
         self.video_playing = true;
         self.viewer_note = "Playing…".into();
         let from = self.video_pts_ms;
-        self.viewer_generation =
-            start_video_play(&mut self.media_jobs, session, cache, item, from);
+        self.viewer_generation = start_video_play(&mut self.media_jobs, session, cache, item, from);
     }
 
     fn pause_video(&mut self) {
@@ -1601,8 +1925,7 @@ impl GalleryApp {
         self.video_duration_ms = 0;
         self.video_playing = false;
         self.video_buffered = 0;
-        // Restore grid scroll position for this PC.
-        let _ = self.viewports.view(self.source, Destination::Library);
+        // The grid reads its per-source scroll offset when the viewer closes.
     }
 
     fn poll_media_jobs(&mut self, ctx: &egui::Context) {
@@ -1694,7 +2017,8 @@ impl GalleryApp {
                                 self.viewer_texture = Some(tex);
                                 self.viewer_note.clear();
                             } else {
-                                self.viewer_note = "Image decoded but texture upload failed.".into();
+                                self.viewer_note =
+                                    "Image decoded but texture upload failed.".into();
                             }
                         }
                         ViewerResult::Video {
@@ -1760,7 +2084,7 @@ impl GalleryApp {
             && self.session.is_some()
             && !self.media_jobs.viewer_busy()
             && self.viewer_texture.is_none()
-            && self.viewer_note.contains("Waiting for background")
+            && self.viewer_note == WAIT_FOR_MEDIA
         {
             if let Some(item) = self.viewer_item.clone() {
                 self.open_viewer(ctx, item);
@@ -1839,7 +2163,7 @@ impl GalleryApp {
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Session lock · strict mode · IPC pairing")
+            RichText::new("Privacy and security")
                 .size(14.0)
                 .color(color(theme::ACCENT)),
         );
@@ -1928,12 +2252,10 @@ impl GalleryApp {
                     match session.disable_strict(self.settings_phrase.as_bytes()) {
                         Ok(()) => {
                             self.settings_phrase.clear();
-                            self.toast =
-                                "Strict mode disabled. PIN unlock restored.".into();
+                            self.toast = "Strict mode disabled. PIN unlock restored.".into();
                         }
                         Err(VaultError::WrongCredentials) => {
-                            self.toast =
-                                "Incorrect passphrase. Strict mode stays on.".into();
+                            self.toast = "Incorrect passphrase. Strict mode stays on.".into();
                             self.settings_phrase.clear();
                         }
                         Err(e) => self.toast = format!("Could not disable strict mode: {e}"),
@@ -1984,30 +2306,17 @@ impl GalleryApp {
             }
         }
 
-        ui.add_space(24.0);
+        ui.add_space(20.);
         ui.label(
-            RichText::new("IPC pairing")
-                .size(16.0)
+            RichText::new("Source connections")
+                .size(16.)
                 .color(color(theme::TEXT)),
         );
-        ui.add_space(4.0);
         ui.label(
-            RichText::new(format!(
-                "Auto-managed secret (shared with connector-tato):\n{}",
-                default_secret_path().display()
-            ))
-            .size(13.0)
-            .color(color(theme::MUTED)),
+            RichText::new("Gallery pairs automatically with the local connector on this PC.")
+                .size(13.)
+                .color(color(theme::MUTED)),
         );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(
-                "Override with GALLERY_IPC_SECRET or GALLERY_IPC_SECRET_FILE if needed (CI).",
-            )
-            .size(12.0)
-            .color(color(theme::OUTLINE)),
-        );
-
         ui.add_space(24.0);
         if quiet_button(ui, "Close").clicked() {
             self.overlay = Overlay::None;
@@ -2047,16 +2356,16 @@ impl GalleryApp {
 
     fn enqueue_offline(&mut self, item: MediaItem) {
         let Some(session) = self.session.as_ref() else {
-            self.toast = "Unlock the vault first.".into();
+            self.toast = "Media is loading. Try saving again in a moment.".into();
             return;
         };
         if session.catalog().is_offline(&item).unwrap_or(false) {
-            self.toast = "Already saved offline in the encrypted vault.".into();
+            self.toast = "Already saved offline.".into();
             return;
         }
         match session.catalog().enqueue_downloads(&[item.clone()]) {
             Ok(0) => {
-                self.toast = "Nothing to queue (missing, changed, or already offline).".into();
+                self.toast = "This item has changed or is already saved.".into();
             }
             Ok(n) => {
                 self.download_queue.wake();
@@ -2068,15 +2377,10 @@ impl GalleryApp {
                     .download_rows
                     .iter()
                     .filter(|r| {
-                        matches!(
-                            r.status,
-                            DownloadStatus::Queued | DownloadStatus::Running
-                        )
+                        matches!(r.status, DownloadStatus::Queued | DownloadStatus::Running)
                     })
                     .count();
-                self.download_notice = format!(
-                    "Queued {n} · {pending} in Downloads (IPC → vault ciphertext)."
-                );
+                self.download_notice = format!("Added {n} to the queue · {pending} pending.");
                 self.toast = self.download_notice.clone();
             }
             Err(e) => self.toast = format!("Queue failed: {e}"),
@@ -2148,9 +2452,10 @@ impl GalleryApp {
 
     fn run_action(&mut self, action: Action) {
         match action {
+            Action::Browse => self.switch_destination(Destination::Library),
             Action::ConnectTato => self.connect_tato(),
             Action::OpenImport => {
-                self.source = SourceKind::Local;
+                self.select_source(SourceKind::Local);
                 self.overlay = Overlay::Import;
             }
             Action::OpenSources => {
@@ -2159,10 +2464,10 @@ impl GalleryApp {
             }
             Action::SelectLocal => self.select_source(SourceKind::Local),
             Action::ClearSearch => {
-                self.viewports
-                    .view_mut(self.source, Destination::Library)
-                    .search
-                    .clear();
+                let view = self.viewports.view_mut(self.source, Destination::Library);
+                view.videos_only = false;
+                view.scroll_offset = 0.;
+                view.search.clear();
             }
         }
     }
@@ -2194,11 +2499,7 @@ fn truncate(s: &str, max: usize) -> String {
     t
 }
 
-fn texture_from_rgba(
-    ctx: &egui::Context,
-    name: &str,
-    img: &RgbaImage,
-) -> Option<TextureHandle> {
+fn texture_from_rgba(ctx: &egui::Context, name: &str, img: &RgbaImage) -> Option<TextureHandle> {
     let w = img.width as usize;
     let h = img.height as usize;
     if img.pixels.len() != w * h * 4 {
@@ -2208,107 +2509,259 @@ fn texture_from_rgba(
     Some(ctx.load_texture(name, color, TextureOptions::LINEAR))
 }
 
+fn matches_filter(item: &MediaItem, query: &str, videos_only: bool) -> bool {
+    (!videos_only || item.is_video())
+        && (query.is_empty() || item.name.to_lowercase().contains(query))
+}
+
+fn cover_uv(size: Vec2) -> egui::Rect {
+    let short = size.x.min(size.y);
+    egui::Rect::from_center_size(
+        egui::pos2(0.5, 0.5),
+        egui::vec2(short / size.x.max(1.), short / size.y.max(1.)),
+    )
+}
+
 fn empty_block(
     ui: &mut egui::Ui,
     title: &str,
     body: &str,
     actions: &[(&str, Action)],
 ) -> Option<Action> {
-    ui.label(RichText::new(title).size(18.0).color(color(theme::TEXT)));
-    ui.add_space(8.0);
-    ui.label(RichText::new(body).size(14.0).color(color(theme::MUTED)));
     let mut chosen = None;
-    if !actions.is_empty() {
-        ui.add_space(20.0);
-        ui.horizontal_wrapped(|ui| {
-            for (label, action) in actions {
-                if accent_button(ui, label, Vec2::new(0.0, TOUCH - 8.0)).clicked() {
-                    chosen = Some(*action);
-                }
-                ui.add_space(8.0);
+    let h = ui.available_height();
+    let w = ui.available_width();
+    ui.vertical_centered(|ui| {
+        ui.add_space(((h - 245.) * 0.44).max(0.));
+        if h >= 222. {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(128., 92.), Sense::hover());
+            let c = r.center();
+            let p = ui.painter();
+            let icon = if title.contains("saved") {
+                Icon::Heart
+            } else if title.to_lowercase().contains("download") {
+                Icon::Download
+            } else if title.contains("matches") {
+                Icon::Search
+            } else {
+                Icon::Photos
+            };
+            for (x, y, a, fill) in [
+                (-17., -5., -0.21, theme::SURFACE_RAISED),
+                (12., -4., 0.18, theme::OUTLINE),
+                (0., 7., 0., theme::SELECTED),
+            ] {
+                let rotation = egui::emath::Rot2::from_angle(a);
+                let points = [
+                    (-32., -27.),
+                    (32., -27.),
+                    (37., -22.),
+                    (37., 22.),
+                    (32., 27.),
+                    (-32., 27.),
+                    (-37., 22.),
+                    (-37., -22.),
+                ]
+                .iter()
+                .map(|&(dx, dy)| c + egui::vec2(x, y) + rotation * egui::vec2(dx, dy))
+                .collect();
+                p.add(egui::Shape::convex_polygon(
+                    points,
+                    color(fill),
+                    Stroke::new(1.5_f32, color(theme::SURFACE)),
+                ));
             }
-        });
-    }
+            draw(p, icon, c + egui::vec2(0., 7.), 32., color(theme::ACCENT));
+            ui.add_space(10.);
+        }
+        ui.label(RichText::new(title).size(21.).color(color(theme::TEXT)));
+        ui.label(RichText::new(body).size(14.).color(color(theme::MUTED)));
+        if !actions.is_empty() {
+            ui.add_space(14.);
+            let width = actions
+                .iter()
+                .map(|(label, _)| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            label.to_string(),
+                            egui::FontId::proportional(15.),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                        + 32.
+                })
+                .sum::<f32>()
+                + 8. * (actions.len() - 1) as f32;
+            ui.allocate_ui_with_layout(
+                egui::vec2(width.min(w), TOUCH),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    for (index, (label, action)) in actions.iter().enumerate() {
+                        let len = ui
+                            .painter()
+                            .layout_no_wrap(
+                                label.to_string(),
+                                egui::FontId::proportional(15.),
+                                Color32::WHITE,
+                            )
+                            .size()
+                            .x
+                            + 32.;
+                        let button = if index == 0 {
+                            accent_button(ui, label, egui::vec2(len, TOUCH))
+                        } else {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(*label).size(15.).color(color(theme::ACCENT)),
+                                )
+                                .min_size(egui::vec2(len, TOUCH))
+                                .fill(color(theme::SURFACE_RAISED))
+                                .rounding(16.),
+                            )
+                        };
+                        if button.clicked() {
+                            chosen = Some(*action);
+                        }
+                    }
+                },
+            );
+        }
+    });
     chosen
 }
 
-fn link_row(ui: &mut egui::Ui, name: &str, detail: &str) -> bool {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        if response.hovered() {
-            painter.rect(
-                rect,
-                Rounding::same(6.0),
-                color(theme::SELECTED),
-                Stroke::NONE,
-            );
-        }
-        painter.text(
-            egui::pos2(rect.left() + 12.0, rect.top() + 12.0),
-            egui::Align2::LEFT_TOP,
-            name,
-            egui::FontId::proportional(16.0),
-            color(theme::TEXT),
-        );
-        if !detail.is_empty() {
-            painter.text(
-                egui::pos2(rect.left() + 12.0, rect.top() + 32.0),
-                egui::Align2::LEFT_TOP,
-                detail,
-                egui::FontId::proportional(13.0),
-                color(theme::MUTED),
-            );
-        }
-        painter.hline(
-            rect.left()..=rect.right(),
-            rect.bottom(),
-            Stroke::new(1.0_f32, color(theme::OUTLINE)),
-        );
-    }
-    response.clicked()
+fn gallery_mark(ui: &egui::Ui, at: egui::Pos2, size: f32) {
+    let p = ui.painter();
+    let d = size * 0.07;
+    p.rect_filled(
+        egui::Rect::from_center_size(at + egui::vec2(-d, -d), Vec2::splat(size * 0.84)),
+        9.,
+        color(theme::ACCENT),
+    );
+    p.rect(
+        egui::Rect::from_center_size(at + Vec2::splat(d), Vec2::splat(size * 0.9)),
+        9.,
+        color(theme::SELECTED),
+        Stroke::new(2.0_f32, color(theme::SURFACE_RAISED)),
+    );
+    draw(
+        p,
+        Icon::Photos,
+        at + Vec2::splat(d),
+        size * 0.60,
+        color(theme::ACCENT),
+    );
 }
 
 fn nav_button(ui: &mut egui::Ui, dest: Destination, selected: bool) -> bool {
-    let fill = if selected {
-        color(theme::SELECTED)
-    } else {
-        Color32::TRANSPARENT
+    let icon = match dest {
+        Destination::Library => Icon::Photos,
+        Destination::Saved => Icon::Heart,
+        Destination::Downloads => Icon::Download,
+        Destination::Sources => Icon::Layers,
     };
-    let text_color = if selected {
+    rail_item(ui, icon, dest.label(), selected, true)
+}
+
+fn rail_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, primary: bool) -> bool {
+    let tall = ui.ctx().screen_rect().height() >= 542.;
+    let h = if !tall {
+        52.
+    } else if primary {
+        70.
+    } else {
+        60.
+    };
+    let (r, res) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::click());
+    res.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let ink = if selected || res.hovered() {
+        color(theme::ACCENT)
+    } else {
+        color(theme::MUTED)
+    };
+    let c = r.center() - egui::vec2(0., 10.);
+    if selected || res.hovered() || res.has_focus() {
+        ui.painter().rect(
+            egui::Rect::from_center_size(c, egui::vec2(62., if tall { 34. } else { 28. })),
+            18.,
+            color(theme::SELECTED),
+            if res.has_focus() {
+                Stroke::new(1.0_f32, ink)
+            } else {
+                Stroke::NONE
+            },
+        );
+    }
+    draw(ui.painter(), icon, c, if tall { 23. } else { 20. }, ink);
+    ui.painter().text(
+        r.center() + egui::vec2(0., if tall { 18. } else { 13. }),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.),
+        ink,
+    );
+    res.clicked()
+}
+
+fn tool(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    icon_only: bool,
+) -> egui::Response {
+    let ink = if active {
         color(theme::ACCENT)
     } else {
         color(theme::TEXT)
     };
-    let label = dest.label();
-
-    // DESIGN.md: 48 dp touch targets; labels may wrap to two lines.
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(72.0), TOUCH),
-        Sense::click(),
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.into(), egui::FontId::proportional(15.), ink);
+    let w = if icon_only {
+        TOUCH
+    } else {
+        text.size().x + 58.
+    };
+    let (r, res) = ui.allocate_exact_size(egui::vec2(w, TOUCH), Sense::click());
+    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if active || res.hovered() {
+        color(theme::SELECTED)
+    } else {
+        color(theme::SURFACE_RAISED)
+    };
+    ui.painter().rect(
+        r,
+        14.,
+        fill,
+        if res.has_focus() {
+            Stroke::new(1.0_f32, ink)
+        } else {
+            Stroke::NONE
+        },
     );
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect(rect, Rounding::same(6.0), fill, Stroke::NONE);
-        let galley = painter.layout(
-            label.to_string(),
-            egui::FontId::proportional(14.0),
-            text_color,
-            rect.width() - 8.0,
+    draw(
+        ui.painter(),
+        icon,
+        r.left_center() + egui::vec2(24., 0.),
+        21.,
+        ink,
+    );
+    if !icon_only {
+        ui.painter().galley(
+            r.left_center() + egui::vec2(42., -text.size().y / 2.),
+            text,
+            ink,
         );
-        let pos = egui::pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        painter.galley(pos, galley, text_color);
+        res
+    } else {
+        res.on_hover_text(label)
     }
-
-    if selected {
-        response.clone().on_hover_text(format!("{label} (selected)"));
-    }
-    response.clicked()
 }
 
 fn accent_button(ui: &mut egui::Ui, label: &str, min: Vec2) -> egui::Response {
@@ -2317,41 +2770,45 @@ fn accent_button(ui: &mut egui::Ui, label: &str, min: Vec2) -> egui::Response {
             .color(color(theme::ON_ACCENT))
             .size(15.0),
     )
-    .fill(color(theme::ACCENT));
+    .fill(color(theme::ACCENT))
+    .rounding(16.);
     if min.x > 0.0 {
-        btn = btn.min_size(min);
+        btn = btn.min_size(min.max(egui::vec2(0., TOUCH)));
     } else {
-        btn = btn.min_size(Vec2::new(0.0, min.y.max(36.0)));
+        btn = btn.min_size(Vec2::new(0.0, min.y.max(TOUCH)));
     }
-    ui.add(btn)
-}
-
-fn chip_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(14.0).color(color(theme::TEXT)))
-            .fill(color(theme::SURFACE_RAISED))
-            .stroke(Stroke::new(1.0_f32, color(theme::OUTLINE)))
-            .min_size(Vec2::new(0.0, TOUCH - 8.0)),
-    )
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(13.0).color(color(theme::MUTED)))
+        egui::Button::new(RichText::new(label).size(14.0).color(color(theme::MUTED)))
+            .min_size(Vec2::splat(TOUCH))
             .fill(Color32::TRANSPARENT),
     )
-}
-
-fn panel_frame() -> Frame {
-    Frame::none()
-        .fill(color(theme::SURFACE_RAISED))
-        .stroke(Stroke::new(1.0_f32, color(theme::OUTLINE)))
-        .inner_margin(Margin::symmetric(12.0, 8.0))
 }
 
 fn apply_design_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals.dark_mode = true;
+    style.visuals.override_text_color = Some(color(theme::TEXT));
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, color(theme::OUTLINE));
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, color(theme::OUTLINE));
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, color(theme::ACCENT));
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, color(theme::ACCENT));
+    style.visuals.widgets.inactive.rounding = Rounding::same(10.);
+    style.visuals.widgets.hovered.rounding = Rounding::same(10.);
+    style.visuals.widgets.active.rounding = Rounding::same(10.);
+    style.visuals.window_rounding = Rounding::same(18.);
+    style.visuals.hyperlink_color = color(theme::ACCENT);
+    style.visuals.warn_fg_color = color(theme::ACCENT);
+    style.visuals.error_fg_color = Color32::from_rgb(234, 180, 172);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(15.));
     style.visuals.panel_fill = color(theme::SURFACE_RAISED);
     style.visuals.window_fill = color(theme::SURFACE);
     style.visuals.extreme_bg_color = color(theme::SURFACE);
@@ -2417,4 +2874,49 @@ fn dirs_next_data() -> PathBuf {
             .join("vault");
     }
     std::env::temp_dir().join("gallery-lite-vault")
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+
+    #[test]
+    fn thumbnails_crop_about_center_without_stretching() {
+        for size in [
+            egui::vec2(960., 540.),
+            egui::vec2(100., 400.),
+            Vec2::splat(128.),
+        ] {
+            let uv = cover_uv(size);
+            assert_eq!(uv.center(), egui::pos2(0.5, 0.5));
+            assert!((uv.width() * size.x - uv.height() * size.y).abs() < 0.001);
+            assert_eq!(uv.width().max(uv.height()), 1.);
+        }
+    }
+
+    #[test]
+    fn media_name_and_type_filters_combine() {
+        let item = MediaItem {
+            id: 1,
+            channel: 2,
+            name: "Vídeo Verde.mp4".into(),
+            mime: "video/mp4".into(),
+            size: 120,
+            date: 0,
+            width: 1280,
+            height: 720,
+            duration: 9,
+            revision: String::new(),
+            content_key: String::new(),
+        };
+        assert!(matches_filter(&item, "vídeo", true));
+        assert!(!matches_filter(&item, "other", false));
+        let image = MediaItem {
+            mime: "image/jpeg".into(),
+            name: "Verde.jpg".into(),
+            ..item
+        };
+        assert!(!matches_filter(&image, "verde", true));
+        assert!(matches_filter(&image, "verde", false));
+    }
 }
