@@ -549,20 +549,49 @@ fn fetch_thumb_rgba(
         };
     }
     let mut remote = live_remote(session, connector, Arc::clone(&cancel));
+    fetch_remote_thumb_rgba(session, cache, item, &mut remote, cancel)
+}
+
+/// Tato / mock remote thumb path (vault miss). Shared with unit tests.
+fn fetch_remote_thumb_rgba<S: RemoteBytes>(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    item: &MediaItem,
+    remote: &mut S,
+    cancel: Arc<AtomicBool>,
+) -> gallery_core::Result<Option<RgbaImage>> {
     match remote.thumbnail(item) {
         Ok(bytes) => {
             if let Ok(img) = decode_rgba(&bytes) {
                 cache.store_thumbnail(session, item, &bytes)?;
                 return Ok(Some(img));
             }
+            // Corrupt / non-image thumb bytes — drop and fall through like Android.
+            let _ = cache.discard_thumbnail(session, item);
         }
         Err(VaultError::ThumbnailUnavailable) => {}
         Err(error) => return Err(error),
     }
     if item.is_video() {
         check_cancel(&cancel)?;
-        return store_video_still(session, cache, &mut remote, item).map(Some);
+        return store_video_still(session, cache, remote, item).map(Some);
     }
+    // Android MediaCache.thumbnail: small images fall back to chunk 0 when the
+    // remote preview is missing so the grid does not stay on a permanent blank.
+    if item.size > 0 && item.size <= u64::from(CHUNK_BYTES) {
+        check_cancel(&cancel)?;
+        match cache.chunk(session, remote, item, 0) {
+            Ok(bytes) => {
+                if let Ok(img) = decode_rgba(&bytes) {
+                    let _ = cache.store_thumbnail(session, item, &bytes);
+                    return Ok(Some(img));
+                }
+            }
+            Err(VaultError::ThumbnailUnavailable) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // True absence — UI soft-retries (PreviewRequests re-request on rebind).
     Ok(None)
 }
 
@@ -876,6 +905,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let session = VaultSession::create(&dir, b"4242", None).unwrap();
         (dir, session)
+    }
+
+    /// Remote that refuses thumbnails but serves chunk 0 (post-sync miss path).
+    struct ChunkOnlyRemote {
+        bytes: Vec<u8>,
+    }
+
+    impl gallery_core::RemoteBytes for ChunkOnlyRemote {
+        fn max_range(&self) -> u32 {
+            CHUNK_BYTES
+        }
+
+        fn thumbnail(&mut self, _item: &MediaItem) -> gallery_core::Result<Vec<u8>> {
+            Err(VaultError::ThumbnailUnavailable)
+        }
+
+        fn chunk(&mut self, _item: &MediaItem, index: u32) -> gallery_core::Result<Vec<u8>> {
+            if index == 0 {
+                Ok(self.bytes.clone())
+            } else {
+                Err(VaultError::InvalidChunk("only chunk 0"))
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_thumb_uses_chunk0_when_thumbnail_unavailable() {
+        // Fixture JPEG only — no account media. Android MediaCache.thumbnail parity.
+        let jpeg = include_bytes!("../../gallery-core/src/testdata_demo.jpg");
+        let (dir, session) = temp_session();
+        let item = MediaItem {
+            id: 22,
+            channel: 1,
+            name: "via-fetch.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: jpeg.len() as u64,
+            date: 0,
+            width: 1,
+            height: 1,
+            duration: 0,
+            revision: "ff".into(),
+            content_key: String::new(),
+        };
+        assert!(item.size <= u64::from(CHUNK_BYTES));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cache = MediaCache::new();
+        let mut remote = ChunkOnlyRemote {
+            bytes: jpeg.to_vec(),
+        };
+        let img = fetch_remote_thumb_rgba(&session, &mut cache, &item, &mut remote, cancel)
+            .unwrap()
+            .expect("chunk0 fallback preview");
+        assert!(!img.pixels.is_empty());
+        assert!(
+            cache.cached_preview(&session, &item).unwrap().is_some(),
+            "fallback preview should be vault-cached for later paints"
+        );
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

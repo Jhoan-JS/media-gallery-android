@@ -9,6 +9,7 @@ mod icons;
 mod ipc_bridge;
 mod media_jobs;
 mod shell;
+mod thumb_policy;
 mod viewport_state;
 
 use eframe::egui;

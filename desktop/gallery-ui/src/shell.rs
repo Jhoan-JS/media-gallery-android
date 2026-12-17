@@ -21,6 +21,9 @@ use gallery_core::{
 
 use crate::ipc_bridge::IpcRemote;
 use crate::media_jobs::{DownloadCommand, MediaJobs, ViewerOutcome, ViewerResult};
+use crate::thumb_policy::{
+    disposition_for_thumb_result, show_no_preview_label, ThumbDisposition,
+};
 use crate::viewport_state::LocalViewports;
 
 /// Background Connect Tato / catalog sync events (Android `SYNC_CHANGED` parity).
@@ -1165,12 +1168,14 @@ impl GalleryApp {
                                     self.thumb_order.push_back(key.clone());
                                 }
                             } else if !self.thumb_miss.contains_key(&key)
+                                && !self.thumb_textures.contains_key(&key)
                                 && self
                                     .thumb_retry
                                     .get(&key)
                                     .is_none_or(|(_, after)| Instant::now() >= *after)
                                 && !self.media_jobs.thumb_inflight(&key)
                             {
+                                // Inline thumb_wanted — grid is already mutably borrowed.
                                 needed_thumbs.push(item.clone());
                             }
                             let p = ui.painter();
@@ -1193,7 +1198,11 @@ impl GalleryApp {
                                     32.,
                                     color(theme::MUTED),
                                 );
-                                if self.thumb_miss.contains_key(&key) {
+                                let soft = self.thumb_retry.get(&key).map(|(n, _)| *n);
+                                if show_no_preview_label(
+                                    self.thumb_miss.contains_key(&key),
+                                    soft,
+                                ) {
                                     p.text(
                                         rect.center() + egui::vec2(0., 28.),
                                         egui::Align2::CENTER_CENTER,
@@ -2155,6 +2164,8 @@ impl GalleryApp {
                         self.destination = Destination::Library;
                     }
                     self.grid = None;
+                    // Drop mid-sync soft/hard misses so the viewport backfills now
+                    // that page RPCs no longer monopolize the connector source.
                     self.thumb_miss.clear();
                     self.thumb_retry.clear();
                     self.refresh_counts();
@@ -2306,38 +2317,50 @@ impl GalleryApp {
         while let Some(out) = self.media_jobs.poll_thumb() {
             got_thumb = true;
             let key = out.cache_key;
-            match out.image {
-                Ok(Some(img)) => {
+            let prior = self.thumb_retry.get(&key).map(|(n, _)| *n).unwrap_or(0);
+            match disposition_for_thumb_result(&out.image, prior) {
+                ThumbDisposition::Ready => {
                     self.thumb_retry.remove(&key);
-                    if let Some(texture) = texture_from_rgba(ctx, "grid-thumbnail", &img) {
-                        let retain = self.thumb_retain.clone();
-                        self.remember_thumb_texture(key, texture, &retain);
+                    self.thumb_miss.remove(&key);
+                    if let Ok(Some(img)) = out.image {
+                        if let Some(texture) = texture_from_rgba(ctx, "grid-thumbnail", &img) {
+                            let retain = self.thumb_retain.clone();
+                            self.remember_thumb_texture(key, texture, &retain);
+                        }
                     }
                 }
-                Err(VaultError::Connector {
-                    retryable: true, ..
-                }) => {
-                    let retry = self
-                        .thumb_retry
-                        .entry(key.clone())
-                        .or_insert((0, Instant::now()));
-                    retry.0 += 1;
-                    if retry.0 <= 2 {
-                        let interval = std::time::Duration::from_millis(500);
-                        retry.1 = Instant::now() + interval;
-                        ctx.request_repaint_after(interval);
-                    } else {
-                        self.thumb_miss.insert(key, ());
-                    }
+                ThumbDisposition::Ignore => {}
+                ThumbDisposition::SoftRetry { attempt, after } => {
+                    // Mid-sync SourceUnavailable and post-sync ThumbnailUnavailable
+                    // keep retrying (Android re-requests on rebind) instead of a
+                    // permanent blank / "No preview" blacklist.
+                    self.thumb_miss.remove(&key);
+                    self.thumb_retry
+                        .insert(key, (attempt, Instant::now() + after));
+                    ctx.request_repaint_after(after);
                 }
-                Err(VaultError::Locked) => {}
-                Ok(None) | Err(_) => {
+                ThumbDisposition::HardMiss => {
+                    self.thumb_retry.remove(&key);
                     self.thumb_miss.insert(key, ());
                 }
             }
         }
         if got_thumb {
             ctx.request_repaint();
+        }
+        // Keep the grid pumping soft backfill while retries are armed.
+        if let Some((_, after)) = self
+            .thumb_retry
+            .values()
+            .min_by_key(|(_, ready)| *ready)
+            .copied()
+        {
+            let now = Instant::now();
+            if after <= now {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(after.saturating_duration_since(now));
+            }
         }
 
         while let Some(out) = self.media_jobs.poll_viewer() {
