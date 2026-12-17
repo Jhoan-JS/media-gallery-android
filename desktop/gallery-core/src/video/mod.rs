@@ -580,6 +580,13 @@ mod tests {
     }
 
     #[test]
+    fn hevc_open_budget_matches_android_lookahead() {
+        assert_eq!(hevc::OPEN_CHUNKS, 32);
+        assert_eq!(hevc::OPEN_BYTES, 32 * u64::from(crate::CHUNK_BYTES));
+        assert_eq!(hevc::REFILL_BYTES, hevc::OPEN_BYTES);
+    }
+
+    #[test]
     fn progressive_reads_do_not_require_full_file_up_front() {
         use std::collections::HashSet;
         use std::sync::Mutex;

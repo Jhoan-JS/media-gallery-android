@@ -1,54 +1,70 @@
 //! In-memory GStreamer HEVC decode.
 //!
 //! The vault reader is not `Send`, and GStreamer pulls on a streaming thread.
-//! The clip is decrypted on the gallery thread into a RAM buffer, then `appsrc`
-//! serves that buffer. The buffer is zeroized when the player drops. Nothing
-//! is written to disk and nothing is given a URI.
+//! Open decrypts a startup window into a growable RAM buffer, then `appsrc`
+//! serves that buffer. When the prefix ends, another window is pulled so
+//! prefetch / redial can keep a long clip moving. The buffer is zeroized when
+//! the player drops. Nothing is written to disk and nothing is given a URI.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gst::prelude::*;
 use gst_app::{AppSink, AppSrc, AppSrcCallbacks, AppStreamType};
 use zeroize::Zeroize;
 
-use super::{codec_missing, decode_error};
+use super::{codec_missing, decode_error, OPEN_BYTES, REFILL_BYTES};
 use crate::error::{Result, VaultError};
 use crate::image_decode::RgbaImage;
 use crate::video::VideoFrame;
 
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(8);
 
-struct Secret(Vec<u8>);
+struct Secret {
+    bytes: Mutex<Vec<u8>>,
+    len: AtomicU64,
+}
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        self.0.zeroize();
+        if let Ok(mut bytes) = self.bytes.lock() {
+            bytes.zeroize();
+        }
     }
 }
 
 impl Secret {
-    fn bytes(&self) -> &[u8] {
-        &self.0
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        let len = bytes.len() as u64;
+        Self {
+            bytes: Mutex::new(bytes),
+            len: AtomicU64::new(len),
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.len.load(Ordering::Acquire)
     }
 }
 
-pub(super) struct Backend<R> {
+pub(super) struct Backend<R: Read + Seek> {
     pipeline: gst::Pipeline,
     appsink: AppSink,
     plaintext: Arc<Secret>,
+    tail: Option<R>,
+    catalog_size: u64,
     cancel: Arc<AtomicBool>,
     fourcc: [u8; 4],
     duration_ms: u64,
     width: u32,
     height: u32,
+    last_pts_ms: u64,
     primed: Option<VideoFrame>,
-    _reader: std::marker::PhantomData<R>,
 }
 
-impl<R> Drop for Backend<R> {
+impl<R: Read + Seek> Drop for Backend<R> {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
@@ -56,13 +72,14 @@ impl<R> Drop for Backend<R> {
 
 impl<R: Read + Seek> Backend<R> {
     pub(super) fn open(
-        reader: R,
+        mut reader: R,
         size: u64,
         fourcc: [u8; 4],
         cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
-        let bytes = read_all(reader, size, fourcc, &cancel)?;
-        let plaintext = Arc::new(Secret(bytes));
+        let bytes = read_prefix(&mut reader, size, OPEN_BYTES, fourcc, &cancel)?;
+        let got = bytes.len() as u64;
+        let plaintext = Arc::new(Secret::from_vec(bytes));
         gst::init()
             .map_err(|err| codec_missing(fourcc, &format!("GStreamer failed to start ({err})")))?;
 
@@ -82,19 +99,22 @@ impl<R: Read + Seek> Backend<R> {
             pipeline,
             appsink,
             plaintext,
+            tail: if got >= size { None } else { Some(reader) },
+            catalog_size: size,
             cancel,
             fourcc,
             duration_ms: 0,
             width: 0,
             height: 0,
+            last_pts_ms: 0,
             primed: None,
-            _reader: std::marker::PhantomData,
         };
         match backend.pull(Some(Instant::now() + FIRST_FRAME_WAIT))? {
             Some(frame) => {
                 backend.width = frame.image.width;
                 backend.height = frame.image.height;
                 backend.duration_ms = backend.query_duration();
+                backend.last_pts_ms = frame.pts_ms;
                 backend.primed = Some(frame);
                 Ok(backend)
             }
@@ -125,7 +145,25 @@ impl<R: Read + Seek> Backend<R> {
         if let Some(frame) = self.primed.take() {
             return Ok(Some(frame));
         }
-        self.pull(None)
+        match self.pull(None)? {
+            Some(frame) => {
+                self.last_pts_ms = frame.pts_ms;
+                Ok(Some(frame))
+            }
+            None => {
+                if self.extend_and_reopen()? {
+                    match self.pull(None)? {
+                        Some(frame) => {
+                            self.last_pts_ms = frame.pts_ms;
+                            Ok(Some(frame))
+                        }
+                        None => Ok(None),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     pub(super) fn seek_ms(&mut self, target_ms: u64) -> Result<Option<VideoFrame>> {
@@ -133,6 +171,21 @@ impl<R: Read + Seek> Backend<R> {
             return Err(VaultError::Catalog("viewer closed".into()));
         }
         self.primed = None;
+        while self.plaintext.len() < self.catalog_size {
+            if self.duration_ms > 0 && self.plaintext.len() > 0 {
+                let approx =
+                    target_ms.saturating_mul(self.catalog_size) / self.duration_ms.max(1);
+                if self.plaintext.len() >= approx.saturating_add(OPEN_BYTES / 4) {
+                    break;
+                }
+            }
+            if !self.extend_prefix(REFILL_BYTES)? {
+                break;
+            }
+        }
+        if self.plaintext.len() < self.catalog_size && self.tail.is_some() {
+            self.rebuild_pipeline(0)?;
+        }
         self.pipeline
             .seek_simple(
                 gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
@@ -149,14 +202,75 @@ impl<R: Read + Seek> Backend<R> {
             match self.pull(None)? {
                 Some(frame) => {
                     let done = frame.pts_ms >= target_ms;
+                    self.last_pts_ms = frame.pts_ms;
                     last = Some(frame);
                     if done {
                         return Ok(last);
                     }
                 }
-                None => return Ok(last),
+                None => {
+                    if self.extend_and_reopen()? {
+                        continue;
+                    }
+                    return Ok(last);
+                }
             }
         }
+    }
+
+    fn extend_and_reopen(&mut self) -> Result<bool> {
+        if self.is_cancelled() {
+            return Err(VaultError::Catalog("viewer closed".into()));
+        }
+        if !self.extend_prefix(REFILL_BYTES)? {
+            return Ok(false);
+        }
+        self.rebuild_pipeline(self.last_pts_ms)?;
+        Ok(true)
+    }
+
+    fn extend_prefix(&mut self, budget: u64) -> Result<bool> {
+        if self.tail.is_none() {
+            return Ok(false);
+        }
+        let before = self.plaintext.len();
+        if before >= self.catalog_size {
+            self.tail = None;
+            return Ok(false);
+        }
+        let catalog_size = self.catalog_size;
+        let fourcc = self.fourcc;
+        let cancel = Arc::clone(&self.cancel);
+        let plaintext = Arc::clone(&self.plaintext);
+        let reader = self.tail.as_mut().expect("tail checked");
+        let added = append_prefix(reader, &plaintext, catalog_size, budget, fourcc, &cancel)?;
+        if self.plaintext.len() >= self.catalog_size {
+            self.tail = None;
+        }
+        Ok(added > 0)
+    }
+
+    fn rebuild_pipeline(&mut self, from_ms: u64) -> Result<()> {
+        let _ = self.pipeline.set_state(gst::State::Null);
+        let pipeline = build_pipeline(self.fourcc, Arc::clone(&self.plaintext))?;
+        let sink_el = pipeline
+            .by_name("sink")
+            .ok_or_else(|| decode_error(self.fourcc, "GStreamer pipeline has no appsink"))?;
+        let appsink = sink_el
+            .downcast::<AppSink>()
+            .map_err(|_| decode_error(self.fourcc, "GStreamer appsink element has the wrong type"))?;
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|_| decode_error(self.fourcc, "GStreamer could not start playback"))?;
+        self.pipeline = pipeline;
+        self.appsink = appsink;
+        if from_ms > 0 {
+            let _ = self.pipeline.seek_simple(
+                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                gst::ClockTime::from_mseconds(from_ms),
+            );
+        }
+        Ok(())
     }
 
     fn query_duration(&self) -> u64 {
@@ -191,37 +305,94 @@ impl<R: Read + Seek> Backend<R> {
                     self.duration_ms = self.query_duration().max(self.duration_ms);
                     return Ok(Some(frame));
                 }
-                None => continue,
+                None => {
+                    if self
+                        .appsink
+                        .is_eos()
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
             }
         }
     }
 }
 
-fn read_all<R: Read + Seek>(
-    mut reader: R,
-    size: u64,
+fn read_prefix<R: Read + Seek>(
+    reader: &mut R,
+    catalog_size: u64,
+    budget: u64,
     fourcc: [u8; 4],
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|err| decode_error(fourcc, &format!("could not rewind the clip ({err})")))?;
-    let len = usize::try_from(size)
+    let limit = catalog_size.min(budget);
+    let cap = usize::try_from(limit)
         .map_err(|_| decode_error(fourcc, "the clip is too large to decrypt into memory"))?;
     let mut buf = Vec::new();
-    buf.try_reserve(len).map_err(|_| {
+    buf.try_reserve(cap).map_err(|_| {
         decode_error(
             fourcc,
             "not enough memory to decrypt this clip. It stays encrypted on disk.",
         )
     })?;
+    pull_into(reader, &mut buf, limit, fourcc, cancel)?;
+    if buf.len() < 12 {
+        let got = buf.len();
+        buf.zeroize();
+        return Err(decode_error(
+            fourcc,
+            &format!("decrypted {got} of {catalog_size} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn append_prefix<R: Read + Seek>(
+    reader: &mut R,
+    secret: &Secret,
+    catalog_size: u64,
+    budget: u64,
+    fourcc: [u8; 4],
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut bytes = secret
+        .bytes
+        .lock()
+        .map_err(|_| decode_error(fourcc, "decrypted clip lock was poisoned"))?;
+    let before = bytes.len() as u64;
+    if before >= catalog_size {
+        return Ok(0);
+    }
+    let limit = before.saturating_add(budget).min(catalog_size);
+    pull_into(reader, &mut bytes, limit, fourcc, cancel)?;
+    let after = bytes.len() as u64;
+    secret.len.store(after, Ordering::Release);
+    Ok(after.saturating_sub(before))
+}
+
+fn pull_into<R: Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: u64,
+    fourcc: [u8; 4],
+    cancel: &AtomicBool,
+) -> Result<()> {
     let mut tmp = [0u8; 128 * 1024];
-    while (buf.len() as u64) < size {
+    while (buf.len() as u64) < limit {
         if cancel.load(Ordering::Acquire) {
             buf.zeroize();
             return Err(VaultError::Catalog("viewer closed".into()));
         }
-        let n = match reader.read(&mut tmp) {
+        let room = (limit as usize).saturating_sub(buf.len());
+        if room == 0 {
+            break;
+        }
+        let chunk = room.min(tmp.len());
+        let n = match reader.read(&mut tmp[..chunk]) {
             Ok(n) => n,
             Err(err) => {
                 if cancel.load(Ordering::Acquire) || err.to_string().contains("viewer closed") {
@@ -238,25 +409,16 @@ fn read_all<R: Read + Seek>(
                 buf.zeroize();
                 return Err(decode_error(
                     fourcc,
-                    &format!("decrypt read failed ({err}); decrypted {got} of {size} bytes"),
+                    &format!("decrypt read failed ({err}); decrypted {got} bytes"),
                 ));
             }
         };
         if n == 0 {
             break;
         }
-        let room = len.saturating_sub(buf.len());
-        buf.extend_from_slice(&tmp[..n.min(room)]);
+        buf.extend_from_slice(&tmp[..n]);
     }
-    if buf.len() < 12 {
-        let got = buf.len();
-        buf.zeroize();
-        return Err(decode_error(
-            fourcc,
-            &format!("decrypted {got} of {size} bytes"),
-        ));
-    }
-    Ok(buf)
+    Ok(())
 }
 
 fn make_element(factory: &str, instance: &str, fourcc: [u8; 4]) -> Result<gst::Element> {
@@ -294,7 +456,7 @@ fn build_pipeline(fourcc: [u8; 4], plaintext: Arc<Secret>) -> Result<gst::Pipeli
     appsrc.set_caps(Some(&gst::Caps::builder("video/mp4").build()));
     appsrc.set_format(gst::Format::Bytes);
     appsrc.set_stream_type(AppStreamType::RandomAccess);
-    appsrc.set_size(plaintext.bytes().len() as i64);
+    appsrc.set_size(plaintext.len() as i64);
     let sink = sink_el
         .downcast::<AppSink>()
         .map_err(|_| decode_error(fourcc, "GStreamer appsink element has the wrong type"))?;
@@ -352,14 +514,19 @@ fn build_pipeline(fourcc: [u8; 4], plaintext: Arc<Secret>) -> Result<gst::Pipeli
                 true
             })
             .need_data(move |src, want| {
-                let data = secret.bytes();
+                let Ok(data) = secret.bytes.lock() else {
+                    let _ = src.end_of_stream();
+                    return;
+                };
                 let off = read_at.load(Ordering::SeqCst) as usize;
-                if off >= data.len() {
+                let len = secret.len.load(Ordering::Acquire) as usize;
+                let available = len.min(data.len());
+                if off >= available {
                     let _ = src.end_of_stream();
                     return;
                 }
                 let hint = if want == 0 { 64 * 1024 } else { want as usize };
-                let n = hint.clamp(4096, 256 * 1024).min(data.len() - off);
+                let n = hint.clamp(4096, 256 * 1024).min(available - off);
                 let chunk = data[off..off + n].to_vec();
                 read_at.store((off + n) as u64, Ordering::SeqCst);
                 let _ = src.push_buffer(gst::Buffer::from_mut_slice(chunk));

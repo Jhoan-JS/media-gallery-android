@@ -110,7 +110,7 @@ Lite `MediaCache` + `BufferedMediaSource` live in `gallery-core` (Android Lite p
 - Aligned **128 KiB** chunks / protocol-2 ranges (`media/{cacheKey}/{index}`)
 - Viewer **prepare** waits for chunk 0 only; seek/play call `read_at` for on-demand ranges
 - Progressive **H.264/MP4** decode (OpenH264) over those reads — Play / scrub / cancel on leave
-- **HEVC** (`hvc1`, `hev1`, and the Dolby fourccs) uses the OS decoder. The decrypted bytes stay in a RAM buffer for Windows Media Foundation (`MFSTARTUP_NOSOCKET`) or Linux GStreamer `appsrc`, and that buffer is zeroized when playback ends. A cached prefix still plays when later chunks are not in the vault yet. Nothing is written to a plaintext file or sent off the machine. If the OS HEVC codec is missing, the viewer says so.
+- **HEVC** (`hvc1`, `hev1`, and the Dolby fourccs) uses the OS decoder. Open decrypts a startup window (32×128 KiB) into RAM for Windows Media Foundation (`MFSTARTUP_NOSOCKET`) or Linux GStreamer `appsrc`, shows the first frame, then refills from progressive prefetch/redial so a long clip keeps playing without waiting on the whole object first. The buffer is zeroized when playback ends. Nothing is written to a plaintext file or sent off the machine. If the OS HEVC codec is missing, the viewer says so.
 - Decrypt **in RAM** per chunk — **no plaintext temp files**, **no full-file prefetch** before H.264 play
 - **Save offline** is the only path that walks every chunk into the vault
 - Revisions isolate cache keys the same way Android `Item.cacheKey()` / `Source` do

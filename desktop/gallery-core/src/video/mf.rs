@@ -1,13 +1,18 @@
 //! In-memory Media Foundation HEVC decode.
 //!
 //! The decrypted reader stays on the gallery thread. `IStream` reads it only
-//! from that thread, into RAM, and never into a file. `MFStartup` is called
-//! with `MFSTARTUP_NOSOCKET` so the source resolver cannot open a network URL.
+//! from that thread's RAM copy, never from a file. `MFStartup` is called with
+//! `MFSTARTUP_NOSOCKET` so the source resolver cannot open a network URL.
+//!
+//! Open decrypts a startup window only. When that prefix ends, another window
+//! is pulled from the progressive reader (prefetch / redial keep feeding it)
+//! and the source reader is rebuilt so playback continues without a plaintext
+//! temp or a full-object wait before the first picture.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
@@ -31,7 +36,7 @@ use windows::Win32::System::Com::{
     STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
 };
 
-use super::{codec_missing, decode_error};
+use super::{codec_missing, decode_error, OPEN_BYTES, REFILL_BYTES};
 use crate::error::{Result, VaultError};
 use crate::image_decode::RgbaImage;
 use crate::video::VideoFrame;
@@ -43,12 +48,18 @@ static MF_LOCK: Mutex<()> = Mutex::new(());
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
 const HNS_PER_MS: i64 = 10_000;
+/// Bound the first `ReadSample` so a truncated/odd prefix cannot spin the open spinner.
+const FIRST_SAMPLE_WAIT: Duration = Duration::from_secs(8);
 
 pub(super) struct Backend<R: Read + Seek> {
     // Drop order: source and byte stream, then the IStream that owns the plaintext.
     source: IMFSourceReader,
     _mf_stream: IMFByteStream,
-    _istream: IStream,
+    istream: IStream,
+    plain: Arc<SharedPlain>,
+    /// Progressive reader positioned after the bytes already in `plain`.
+    tail: Option<R>,
+    catalog_size: u64,
     // Held so Drop runs MFShutdown after the source reader is released.
     #[allow(dead_code)]
     session: MfSession,
@@ -58,9 +69,14 @@ pub(super) struct Backend<R: Read + Seek> {
     duration_ms: u64,
     width: u32,
     height: u32,
+    last_pts_ms: u64,
     primed: Option<VideoFrame>,
-    _reader: PhantomData<R>,
     _lock: MutexGuard<'static, ()>,
+}
+
+struct SharedPlain {
+    file: Mutex<MemFile>,
+    len: AtomicU64,
 }
 
 struct MfSession {
@@ -83,7 +99,7 @@ impl Drop for MfSession {
 
 impl<R: Read + Seek> Backend<R> {
     pub(super) fn open(
-        reader: R,
+        mut reader: R,
         size: u64,
         fourcc: [u8; 4],
         cancel: Arc<AtomicBool>,
@@ -94,13 +110,16 @@ impl<R: Read + Seek> Backend<R> {
         let lock = MF_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let session = startup(fourcc)?;
         // Media Foundation reads the byte stream on a worker thread. The vault
-        // reader cannot move there, so decrypt the clip on this thread first.
-        let bytes = read_plaintext(reader, size, fourcc, &cancel)?;
+        // reader cannot move there, so decrypt a startup window on this thread.
+        let bytes = read_prefix(&mut reader, size, OPEN_BYTES, fourcc, &cancel)?;
         let len = bytes.len() as u64;
         let last_error = Arc::new(Mutex::new(None));
-        let istream: IStream = VaultStream {
+        let plain = Arc::new(SharedPlain {
             file: Mutex::new(MemFile { bytes, pos: 0 }),
-            len,
+            len: AtomicU64::new(len),
+        });
+        let istream: IStream = VaultStream {
+            plain: Arc::clone(&plain),
             cancel: Arc::clone(&cancel),
             last_error: Arc::clone(&last_error),
         }
@@ -115,7 +134,10 @@ impl<R: Read + Seek> Backend<R> {
         let mut backend = Self {
             source,
             _mf_stream: mf_stream,
-            _istream: istream,
+            istream,
+            plain,
+            tail: Some(reader),
+            catalog_size: size,
             session,
             last_error,
             cancel,
@@ -123,14 +145,19 @@ impl<R: Read + Seek> Backend<R> {
             duration_ms,
             width,
             height,
+            last_pts_ms: 0,
             primed: None,
-            _reader: PhantomData,
             _lock: lock,
         };
-        match backend.read_one() {
+        if len >= size {
+            backend.tail = None;
+        }
+        let deadline = Instant::now() + FIRST_SAMPLE_WAIT;
+        match backend.read_one_until(deadline) {
             Ok(Some(frame)) => {
                 backend.width = frame.image.width;
                 backend.height = frame.image.height;
+                backend.last_pts_ms = frame.pts_ms;
                 backend.primed = Some(frame);
                 Ok(backend)
             }
@@ -162,7 +189,25 @@ impl<R: Read + Seek> Backend<R> {
         if let Some(frame) = self.primed.take() {
             return Ok(Some(frame));
         }
-        self.read_one()
+        match self.read_one()? {
+            Some(frame) => {
+                self.last_pts_ms = frame.pts_ms;
+                Ok(Some(frame))
+            }
+            None => {
+                if self.extend_and_reopen()? {
+                    match self.read_one()? {
+                        Some(frame) => {
+                            self.last_pts_ms = frame.pts_ms;
+                            Ok(Some(frame))
+                        }
+                        None => Ok(None),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     pub(super) fn seek_ms(&mut self, target_ms: u64) -> Result<Option<VideoFrame>> {
@@ -170,6 +215,107 @@ impl<R: Read + Seek> Backend<R> {
             return Err(VaultError::Catalog("viewer closed".into()));
         }
         self.primed = None;
+        // Seek may land past the current prefix — pull windows until we cover it
+        // or the progressive reader has nothing more.
+        while self.plain_len() < self.catalog_size {
+            if self.duration_ms > 0 && self.plain_len() > 0 {
+                let approx = target_ms.saturating_mul(self.catalog_size) / self.duration_ms.max(1);
+                if self.plain_len() >= approx.saturating_add(OPEN_BYTES / 4) {
+                    break;
+                }
+            }
+            if !self.extend_prefix(REFILL_BYTES)? {
+                break;
+            }
+        }
+        if self.plain_len() < self.catalog_size && self.tail.is_some() {
+            // Rebuild so MF sees the grown byte stream before seeking.
+            self.rebuild_source(0)?;
+        }
+        self.seek_source(target_ms)?;
+        let mut last = None;
+        loop {
+            match self.read_one()? {
+                Some(frame) => {
+                    let done = frame.pts_ms >= target_ms;
+                    self.last_pts_ms = frame.pts_ms;
+                    last = Some(frame);
+                    if done {
+                        return Ok(last);
+                    }
+                }
+                None => {
+                    if self.extend_and_reopen()? {
+                        continue;
+                    }
+                    return Ok(last);
+                }
+            }
+        }
+    }
+
+    fn plain_len(&self) -> u64 {
+        self.plain.len.load(Ordering::Acquire)
+    }
+
+    fn extend_and_reopen(&mut self) -> Result<bool> {
+        if self.is_cancelled() {
+            return Err(VaultError::Catalog("viewer closed".into()));
+        }
+        if !self.extend_prefix(REFILL_BYTES)? {
+            return Ok(false);
+        }
+        self.rebuild_source(self.last_pts_ms)?;
+        Ok(true)
+    }
+
+    fn extend_prefix(&mut self, budget: u64) -> Result<bool> {
+        if self.tail.is_none() {
+            return Ok(false);
+        }
+        let before = self.plain_len();
+        if before >= self.catalog_size {
+            self.tail = None;
+            return Ok(false);
+        }
+        let catalog_size = self.catalog_size;
+        let fourcc = self.fourcc;
+        let cancel = Arc::clone(&self.cancel);
+        let plain = Arc::clone(&self.plain);
+        let reader = self.tail.as_mut().expect("tail checked");
+        let added = append_prefix(reader, &plain, catalog_size, budget, fourcc, &cancel)?;
+        if self.plain_len() >= self.catalog_size {
+            self.tail = None;
+        }
+        Ok(added > 0)
+    }
+
+    fn rebuild_source(&mut self, from_ms: u64) -> Result<()> {
+        clear_io(&self.last_error);
+        let opened = unsafe { open_reader(&self.istream, self.fourcc) };
+        let (source, mf_stream, width, height, duration_ms) = match opened {
+            Ok(parts) => parts,
+            Err(err) => return Err(prefer_io(self.fourcc, &self.last_error, err)),
+        };
+        // Assigning drops the previous source reader / byte stream first.
+        self.source = source;
+        self._mf_stream = mf_stream;
+        if width > 0 {
+            self.width = width;
+        }
+        if height > 0 {
+            self.height = height;
+        }
+        if duration_ms > 0 {
+            self.duration_ms = duration_ms;
+        }
+        if from_ms > 0 {
+            self.seek_source(from_ms)?;
+        }
+        Ok(())
+    }
+
+    fn seek_source(&mut self, target_ms: u64) -> Result<()> {
         let hns = i64::try_from(target_ms.saturating_mul(HNS_PER_MS as u64)).unwrap_or(i64::MAX);
         let position = PROPVARIANT::from(hns);
         let time_format = GUID::from_u128(0);
@@ -178,88 +324,107 @@ impl<R: Read + Seek> Backend<R> {
                 .SetCurrentPosition(&time_format, &position)
                 .map_err(|err| map_mf(self.fourcc, err))?;
         }
-        let mut last = None;
-        loop {
-            match self.read_one()? {
-                Some(frame) => {
-                    let done = frame.pts_ms >= target_ms;
-                    last = Some(frame);
-                    if done {
-                        return Ok(last);
-                    }
-                }
-                None => return Ok(last),
+        Ok(())
+    }
+
+    fn read_one_until(&mut self, deadline: Instant) -> Result<Option<VideoFrame>> {
+        while Instant::now() < deadline {
+            if self.is_cancelled() {
+                return Err(VaultError::Catalog("viewer closed".into()));
+            }
+            match self.try_read_sample()? {
+                ReadOutcome::Frame(frame) => return Ok(Some(frame)),
+                ReadOutcome::Eos => return Ok(None),
+                ReadOutcome::Retry => continue,
             }
         }
+        Err(decode_error(
+            self.fourcc,
+            "timed out waiting for the first decoded picture",
+        ))
     }
 
     fn read_one(&mut self) -> Result<Option<VideoFrame>> {
         for _ in 0..32 {
-            if self.is_cancelled() {
-                return Err(VaultError::Catalog("viewer closed".into()));
+            match self.try_read_sample()? {
+                ReadOutcome::Frame(frame) => return Ok(Some(frame)),
+                ReadOutcome::Eos => return Ok(None),
+                ReadOutcome::Retry => continue,
             }
-            clear_io(&self.last_error);
-            let mut flags = 0u32;
-            let mut timestamp = 0i64;
-            let mut sample: Option<IMFSample> = None;
-            let read = unsafe {
-                self.source.ReadSample(
-                    VIDEO,
-                    0,
-                    None,
-                    Some(&mut flags),
-                    Some(&mut timestamp),
-                    Some(&mut sample),
-                )
-            };
-            if let Err(err) = read {
-                return Err(prefer_io(
-                    self.fourcc,
-                    &self.last_error,
-                    map_mf(self.fourcc, err),
-                ));
-            }
-            if let Some(msg) = take_io(&self.last_error) {
-                return Err(promote(self.fourcc, msg));
-            }
-            let eos = flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0;
-            let failed = flags & (MF_SOURCE_READERF_ERROR.0 as u32) != 0;
-            if failed {
-                return Err(decode_error(
-                    self.fourcc,
-                    "Media Foundation reported a stream error while decoding",
-                ));
-            }
-            let Some(sample) = sample else {
-                if eos {
-                    return Ok(None);
-                }
-                // Stream tick or a media-type change with no picture yet.
-                continue;
-            };
-            let pts_ms = if timestamp <= 0 {
-                0
-            } else {
-                (timestamp / HNS_PER_MS) as u64
-            };
-            let (width, height) =
-                unsafe { frame_size(&self.source).unwrap_or((self.width, self.height)) };
-            if width == 0 || height == 0 {
-                return Err(decode_error(
-                    self.fourcc,
-                    "Media Foundation decoded a frame with no picture size",
-                ));
-            }
-            let image = unsafe { sample_rgba(&sample, &self.source, width, height, self.fourcc)? };
-            self.width = image.width;
-            self.height = image.height;
-            return Ok(Some(VideoFrame { image, pts_ms }));
         }
         Err(decode_error(
             self.fourcc,
             "Media Foundation did not produce a picture",
         ))
     }
+
+    fn try_read_sample(&mut self) -> Result<ReadOutcome> {
+        if self.is_cancelled() {
+            return Err(VaultError::Catalog("viewer closed".into()));
+        }
+        clear_io(&self.last_error);
+        let mut flags = 0u32;
+        let mut timestamp = 0i64;
+        let mut sample: Option<IMFSample> = None;
+        let read = unsafe {
+            self.source.ReadSample(
+                VIDEO,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut timestamp),
+                Some(&mut sample),
+            )
+        };
+        if let Err(err) = read {
+            return Err(prefer_io(
+                self.fourcc,
+                &self.last_error,
+                map_mf(self.fourcc, err),
+            ));
+        }
+        if let Some(msg) = take_io(&self.last_error) {
+            return Err(promote(self.fourcc, msg));
+        }
+        let eos = flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0;
+        let failed = flags & (MF_SOURCE_READERF_ERROR.0 as u32) != 0;
+        if failed {
+            return Err(decode_error(
+                self.fourcc,
+                "Media Foundation reported a stream error while decoding",
+            ));
+        }
+        let Some(sample) = sample else {
+            if eos {
+                return Ok(ReadOutcome::Eos);
+            }
+            // Stream tick or a media-type change with no picture yet.
+            return Ok(ReadOutcome::Retry);
+        };
+        let pts_ms = if timestamp <= 0 {
+            0
+        } else {
+            (timestamp / HNS_PER_MS) as u64
+        };
+        let (width, height) =
+            unsafe { frame_size(&self.source).unwrap_or((self.width, self.height)) };
+        if width == 0 || height == 0 {
+            return Err(decode_error(
+                self.fourcc,
+                "Media Foundation decoded a frame with no picture size",
+            ));
+        }
+        let image = unsafe { sample_rgba(&sample, &self.source, width, height, self.fourcc)? };
+        self.width = image.width;
+        self.height = image.height;
+        Ok(ReadOutcome::Frame(VideoFrame { image, pts_ms }))
+    }
+}
+
+enum ReadOutcome {
+    Frame(VideoFrame),
+    Eos,
+    Retry,
 }
 
 fn startup(fourcc: [u8; 4]) -> Result<MfSession> {
@@ -281,7 +446,10 @@ fn startup(fourcc: [u8; 4]) -> Result<MfSession> {
             }
             return Err(map_mf(fourcc, err));
         }
-        Ok(MfSession { started: true, com })
+        Ok(MfSession {
+            started: true,
+            com,
+        })
     }
 }
 
@@ -491,31 +659,82 @@ fn take_io(slot: &Mutex<Option<String>>) -> Option<String> {
     slot.lock().ok().and_then(|mut guard| guard.take())
 }
 
-fn read_plaintext<R: Read + Seek>(
-    mut reader: R,
-    size: u64,
+/// Decrypt at most `budget` bytes (or until a hole / EOF). Never waits on the
+/// rest of a long object before the OS decoder can see a faststart prefix.
+fn read_prefix<R: Read + Seek>(
+    reader: &mut R,
+    catalog_size: u64,
+    budget: u64,
     fourcc: [u8; 4],
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|err| decode_error(fourcc, &format!("could not rewind the clip ({err})")))?;
-    let len = usize::try_from(size)
+    let limit = catalog_size.min(budget);
+    let cap = usize::try_from(limit)
         .map_err(|_| decode_error(fourcc, "the clip is too large to decrypt into memory"))?;
     let mut bytes = Vec::new();
-    bytes.try_reserve(len).map_err(|_| {
+    bytes.try_reserve(cap).map_err(|_| {
         decode_error(
             fourcc,
             "not enough memory to decrypt this clip. It stays encrypted on disk.",
         )
     })?;
+    pull_into(reader, &mut bytes, limit, fourcc, cancel)?;
+    if !has_ftyp(&bytes) {
+        let got = bytes.len();
+        bytes.zeroize();
+        return Err(decode_error(
+            fourcc,
+            &format!("decrypted {got} of {catalog_size} bytes and the prefix is not an MP4"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn append_prefix<R: Read + Seek>(
+    reader: &mut R,
+    plain: &SharedPlain,
+    catalog_size: u64,
+    budget: u64,
+    fourcc: [u8; 4],
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut file = plain
+        .file
+        .lock()
+        .map_err(|_| decode_error(fourcc, "decrypted clip lock was poisoned"))?;
+    let before = file.bytes.len() as u64;
+    if before >= catalog_size {
+        return Ok(0);
+    }
+    let limit = before.saturating_add(budget).min(catalog_size);
+    pull_into(reader, &mut file.bytes, limit, fourcc, cancel)?;
+    let after = file.bytes.len() as u64;
+    plain.len.store(after, Ordering::Release);
+    Ok(after.saturating_sub(before))
+}
+
+fn pull_into<R: Read>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    limit: u64,
+    fourcc: [u8; 4],
+    cancel: &AtomicBool,
+) -> Result<()> {
     let mut tmp = [0u8; 128 * 1024];
-    while (bytes.len() as u64) < size {
+    while (bytes.len() as u64) < limit {
         if cancel.load(Ordering::Acquire) {
             bytes.zeroize();
             return Err(VaultError::Catalog("viewer closed".into()));
         }
-        let n = match reader.read(&mut tmp) {
+        let room = (limit as usize).saturating_sub(bytes.len());
+        if room == 0 {
+            break;
+        }
+        let chunk = room.min(tmp.len());
+        let n = match reader.read(&mut tmp[..chunk]) {
             Ok(n) => n,
             Err(err) => {
                 if cancel.load(Ordering::Acquire) || err.to_string().contains("viewer closed") {
@@ -524,32 +743,23 @@ fn read_plaintext<R: Read + Seek>(
                 }
                 // Later chunks may still be on the phone. A faststart prefix
                 // still has moov and the opening pictures.
-                if has_ftyp(&bytes) {
+                if has_ftyp(bytes) {
                     break;
                 }
                 let got = bytes.len();
                 bytes.zeroize();
                 return Err(decode_error(
                     fourcc,
-                    &format!("decrypt read failed ({err}); decrypted {got} of {size} bytes"),
+                    &format!("decrypt read failed ({err}); decrypted {got} bytes"),
                 ));
             }
         };
         if n == 0 {
             break;
         }
-        let room = len.saturating_sub(bytes.len());
-        bytes.extend_from_slice(&tmp[..n.min(room)]);
+        bytes.extend_from_slice(&tmp[..n]);
     }
-    if !has_ftyp(&bytes) {
-        let got = bytes.len();
-        bytes.zeroize();
-        return Err(decode_error(
-            fourcc,
-            &format!("decrypted {got} of {size} bytes and the prefix is not an MP4"),
-        ));
-    }
-    Ok(bytes)
+    Ok(())
 }
 
 fn has_ftyp(bytes: &[u8]) -> bool {
@@ -574,8 +784,7 @@ impl Drop for MemFile {
 /// Decrypted MP4 kept in RAM. Media Foundation may read it from a worker thread.
 #[implement(IStream)]
 struct VaultStream {
-    file: Mutex<MemFile>,
-    len: u64,
+    plain: Arc<SharedPlain>,
     cancel: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
 }
@@ -598,17 +807,18 @@ impl ISequentialStream_Impl for VaultStream_Impl {
         if pv.is_null() {
             return E_POINTER;
         }
-        let Ok(mut file) = stream.file.lock() else {
+        let Ok(mut file) = stream.plain.file.lock() else {
             return stream.fail("decrypted clip lock was poisoned".into());
         };
+        let len = stream.plain.len.load(Ordering::Acquire);
         let pos = file.pos;
-        if pos >= stream.len || cb == 0 {
+        if pos >= len || cb == 0 {
             if !pcbread.is_null() {
                 unsafe { *pcbread = 0 };
             }
             return S_FALSE;
         }
-        let want = u64::from(cb).min(stream.len - pos) as usize;
+        let want = u64::from(cb).min(len - pos) as usize;
         let start = pos as usize;
         let end = start + want;
         if end > file.bytes.len() {
@@ -637,15 +847,16 @@ impl IStream_Impl for VaultStream_Impl {
         plibnewposition: *mut u64,
     ) -> windows::core::Result<()> {
         let stream = &self.this;
-        let Ok(mut file) = stream.file.lock() else {
+        let Ok(mut file) = stream.plain.file.lock() else {
             return Err(E_FAIL.into());
         };
+        let len = stream.plain.len.load(Ordering::Acquire);
         let base = if dworigin == STREAM_SEEK_SET {
             0i128
         } else if dworigin == STREAM_SEEK_CUR {
             file.pos as i128
         } else if dworigin == STREAM_SEEK_END {
-            stream.len as i128
+            len as i128
         } else {
             return Err(E_INVALIDARG.into());
         };
@@ -653,7 +864,7 @@ impl IStream_Impl for VaultStream_Impl {
         if next < 0 {
             return Err(E_INVALIDARG.into());
         }
-        let next = (next as u64).min(stream.len);
+        let next = (next as u64).min(len);
         file.pos = next;
         if !plibnewposition.is_null() {
             unsafe { *plibnewposition = next };
@@ -705,10 +916,11 @@ impl IStream_Impl for VaultStream_Impl {
         if pstatstg.is_null() {
             return Err(E_POINTER.into());
         }
+        let len = self.this.plain.len.load(Ordering::Acquire);
         unsafe {
             *pstatstg = STATSTG {
                 r#type: STGTY_STREAM.0 as u32,
-                cbSize: self.this.len,
+                cbSize: len,
                 ..STATSTG::default()
             };
         }
@@ -723,6 +935,42 @@ impl IStream_Impl for VaultStream_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_prefix_stops_at_startup_window() {
+        let mut data = vec![0u8; (OPEN_BYTES as usize) * 3];
+        data[4..8].copy_from_slice(b"ftyp");
+        data[8..12].copy_from_slice(b"isom");
+        let cancel = AtomicBool::new(false);
+        let mut cursor = Cursor::new(data);
+        let catalog = (OPEN_BYTES * 3) as u64;
+        let out = read_prefix(&mut cursor, catalog, OPEN_BYTES, *b"hvc1", &cancel)
+            .expect("prefix");
+        assert_eq!(out.len() as u64, OPEN_BYTES, "must not ingest the whole object");
+        assert_eq!(
+            cursor.position(),
+            OPEN_BYTES,
+            "reader must stay parked for refill"
+        );
+    }
+
+    #[test]
+    fn read_prefix_keeps_available_short_object() {
+        let mut data = vec![0u8; 64 * 1024];
+        data[4..8].copy_from_slice(b"ftyp");
+        data[8..12].copy_from_slice(b"isom");
+        let cancel = AtomicBool::new(false);
+        let out = read_prefix(
+            &mut Cursor::new(data.clone()),
+            data.len() as u64,
+            OPEN_BYTES,
+            *b"hvc1",
+            &cancel,
+        )
+        .expect("short");
+        assert_eq!(out.len(), data.len());
+    }
 
     #[test]
     fn media_foundation_decodes_h264_fixture_in_memory() {
@@ -731,7 +979,7 @@ mod tests {
         let bytes = include_bytes!("../testdata_tiny.mp4");
         let cancel = Arc::new(AtomicBool::new(false));
         let mut player = Backend::open(
-            std::io::Cursor::new(&bytes[..]),
+            Cursor::new(&bytes[..]),
             bytes.len() as u64,
             *b"avc1",
             cancel,
@@ -745,5 +993,81 @@ mod tests {
             frame.image.width as usize * frame.image.height as usize * 4
         );
         assert!(frame.image.pixels.iter().any(|b| *b != 0));
+    }
+
+    #[test]
+    fn media_foundation_refills_after_startup_window() {
+        // Force a tiny open window so the demo fixture must refill to finish.
+        let bytes = include_bytes!("../testdata_demo.mp4");
+        assert!(
+            (bytes.len() as u64) > 64 * 1024,
+            "demo fixture must exceed the test window"
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = Cursor::new(&bytes[..]);
+        let prefix = read_prefix(&mut reader, bytes.len() as u64, 64 * 1024, *b"avc1", &cancel)
+            .expect("prefix");
+        assert_eq!(prefix.len(), 64 * 1024);
+
+        let lock = MF_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let session = startup(*b"avc1").expect("mf");
+        let last_error = Arc::new(Mutex::new(None));
+        let plain = Arc::new(SharedPlain {
+            file: Mutex::new(MemFile {
+                bytes: prefix,
+                pos: 0,
+            }),
+            len: AtomicU64::new(64 * 1024),
+        });
+        let istream: IStream = VaultStream {
+            plain: Arc::clone(&plain),
+            cancel: Arc::clone(&cancel),
+            last_error: Arc::clone(&last_error),
+        }
+        .into();
+        let (source, mf_stream, width, height, duration_ms) =
+            unsafe { open_reader(&istream, *b"avc1") }.expect("reader");
+        let mut backend = Backend {
+            source,
+            _mf_stream: mf_stream,
+            istream,
+            plain,
+            tail: Some(reader),
+            catalog_size: bytes.len() as u64,
+            session,
+            last_error,
+            cancel,
+            fourcc: *b"avc1",
+            duration_ms,
+            width,
+            height,
+            last_pts_ms: 0,
+            primed: None,
+            _lock: lock,
+        };
+        let first = backend
+            .read_one_until(Instant::now() + FIRST_SAMPLE_WAIT)
+            .expect("first")
+            .expect("frame");
+        backend.last_pts_ms = first.pts_ms;
+        backend.primed = Some(first);
+
+        let mut frames = 0u32;
+        let mut saw_refill = false;
+        let start_len = backend.plain_len();
+        while let Ok(Some(_)) = backend.next_frame() {
+            frames += 1;
+            if backend.plain_len() > start_len {
+                saw_refill = true;
+            }
+            if frames > 120 {
+                break;
+            }
+        }
+        assert!(frames >= 2, "expected continued decode, got {frames}");
+        assert!(
+            saw_refill || backend.plain_len() >= bytes.len() as u64,
+            "prefix must grow via refill while playing"
+        );
     }
 }

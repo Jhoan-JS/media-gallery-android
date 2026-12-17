@@ -3,10 +3,22 @@
 //! Windows: Media Foundation over an in-memory `IStream` (no temp file, no sockets).
 //! Linux: GStreamer `appsrc` over a RAM copy (the streaming thread cannot borrow the vault).
 //! H.264 never enters this module.
+//!
+//! Open only decrypts a startup window (Android's initial playback lookahead) so the
+//! first frame is not blocked on the rest of a long clip. Later windows are pulled
+//! while playing so prefetch / connector redial can keep filling the vault.
 
 use std::io::{Read, Seek};
 
 use crate::error::VaultError;
+use crate::CHUNK_BYTES;
+
+/// Android `(playbackBatch * playbackReaders)` chunks — enough for a faststart
+/// open without waiting on the remaining object.
+pub(super) const OPEN_CHUNKS: u32 = 32;
+pub(super) const OPEN_BYTES: u64 = OPEN_CHUNKS as u64 * CHUNK_BYTES as u64;
+/// Pull another lookahead window when the in-memory prefix runs out.
+pub(super) const REFILL_BYTES: u64 = OPEN_BYTES;
 
 #[cfg(target_os = "linux")]
 #[path = "gst.rs"]
