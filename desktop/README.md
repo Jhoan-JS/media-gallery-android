@@ -189,7 +189,7 @@ Requires a real 256-byte AuthKey from a signed-in Tato/Potato desktop session.
    cargo run -p gallery-ui
    ```
 
-   Unlock vault → **Sources** → **Connect Tato (IPC)** → Library grid shows thumbs →
+   Unlock vault → **Sources** → **Connect Tato** → Library grid shows thumbs →
    open an item for decrypt-in-RAM playback. Or use `--mock` instead of `--serve`
    when no AuthKey is available (see below).
 
@@ -221,11 +221,11 @@ cargo run -p gallery-ui
 1. Create vault with a PIN (optionally enable strict passphrase ≥20 chars on create).
 2. Wide window: **rail** shows Library / Saved / Downloads / Sources (selected = `#303A29`); titles 24 sp.
 3. **Settings** → lock on minimize / idle → **Save lock options** (optional strict enable).
-4. **Sources** → **Connect Tato (IPC)** (auto secret; UI stays interactive while sync runs).
-5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbs load async (no permanent “…”).
+4. **Sources** → **Connect Tato** (auto secret; UI stays interactive while sync runs).
+5. Library: mock shows **demo.jpg**, **demo.png**, and **demo-stream.mp4**; thumbnails load asynchronously. Search for `demo`, select **Filters → Videos only → Done**, then clear the filter to see images again.
 6. Open **demo.png** → viewer shows the decoded image.
-7. Open **demo-stream.mp4** → first decoded frame appears quickly; vault has only the chunks touched so far (`*.gcm`). Use **Play** / scrubber / **Restart**; **← Back** cancels decode. Confirm motion (not a still poster-only stub).
-8. **Save offline** on a tile → Downloads shows `N queued` matching the list.
+7. Open **demo-stream.mp4** → first decoded frame appears quickly; vault has only the chunks touched so far (`*.gcm`). Use **Play** / scrubber / **Restart**; **Back** or **Esc** cancels decode and restores the grid. Confirm motion (not a still poster-only stub).
+8. **Save offline** in the viewer → Downloads shows the queue, progress and controls.
 9. Confirm `chunks\` under the vault contains only `*.gcm` / `*.part` (no plaintext `.mp4`).
 10. Minimize or click **Lock** → vault key cleared; unlock again (PIN or strict passphrase).
 11. (Admin, optional) `.\scripts\isolate-gallery-windows.ps1 -GalleryExe path\to\gallery.exe`.
@@ -234,7 +234,7 @@ cargo run -p gallery-ui
 
 Same two-terminal setup as above (keep connector running; secret stays auto-paired).
 
-1. **Sources** → **Connect Tato (IPC)** → open a Library tile.
+1. **Sources** → **Connect Tato** → open a Library tile.
 2. In the viewer click **Save offline** → rail **Downloads** shows the queue row with % / size.
 3. **Pause** / **Resume** (or **Pause all** / **Resume all**); progress stays on a 128 KiB boundary.
 4. Optional: **Cancel** discards partial `*.gcm` for that item; completed items leave the queue and stay offline in the vault.
