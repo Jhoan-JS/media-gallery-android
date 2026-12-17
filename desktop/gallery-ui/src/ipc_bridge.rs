@@ -112,10 +112,15 @@ impl IpcRemote {
     ///
     /// Only `image/*` and `video/*` rows are upserted (Lite gallery catalogue).
     /// Thumbs are **not** prefetched — the Library grid loads them on demand.
+    ///
+    /// `on_progress` runs after each committed page (and once after the channel
+    /// list is bound) so the UI can refresh the grid without waiting for Done —
+    /// same idea as Android `SyncService` → `SYNC_CHANGED` → `MainActivity.refresh`.
     pub fn sync_catalog(
         &mut self,
         vault: &VaultSession,
         cancel: &AtomicBool,
+        mut on_progress: impl FnMut(SyncProgress),
     ) -> CoreResult<(usize, usize)> {
         check_cancel(cancel)?;
         let catalog = vault.catalog();
@@ -126,6 +131,10 @@ impl IpcRemote {
             .map_err(connector_error)?;
         let mut media_count = 0usize;
         let mut channel_count = 0usize;
+        on_progress(SyncProgress {
+            channels: channels.len(),
+            media: 0,
+        });
 
         for ch in channels {
             check_cancel(cancel)?;
@@ -150,6 +159,10 @@ impl IpcRemote {
                     ingest_page(catalog_id, &page).map_err(VaultError::Catalog)?;
                 media_count += items.len();
                 let done = catalog.commit_page(catalog_id, &mut scan, &items, next, page_newest)?;
+                on_progress(SyncProgress {
+                    channels: channel_count,
+                    media: media_count,
+                });
                 if done {
                     break;
                 }
@@ -157,6 +170,13 @@ impl IpcRemote {
         }
         Ok((channel_count, media_count))
     }
+}
+
+/// Snapshot after catalogue pages land in the vault DB (Android `sync_progress`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncProgress {
+    pub channels: usize,
+    pub media: usize,
 }
 
 impl RemoteBytes for IpcRemote {

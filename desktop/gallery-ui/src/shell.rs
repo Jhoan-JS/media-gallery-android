@@ -23,11 +23,21 @@ use crate::ipc_bridge::IpcRemote;
 use crate::media_jobs::{DownloadCommand, MediaJobs, ViewerOutcome, ViewerResult};
 use crate::viewport_state::LocalViewports;
 
-/// Result of a background Connect Tato / catalog sync job.
-struct ConnectOutcome {
-    requested_from: SourceKind,
-    result: gallery_core::Result<(usize, usize)>,
+/// Background Connect Tato / catalog sync events (Android `SYNC_CHANGED` parity).
+enum ConnectEvent {
+    /// Pages committed to the vault — UI may refresh the grid now.
+    Progress {
+        channels: usize,
+        media: usize,
+    },
+    Done {
+        requested_from: SourceKind,
+        result: gallery_core::Result<(usize, usize)>,
+    },
 }
+
+/// Debounce Library refresh while pages land (Android MainActivity ~250 ms).
+const SYNC_UI_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Approximate DESIGN.md rail breakpoint (600 dp wide, 340 dp high) in egui points.
 const RAIL_MIN_WIDTH: f32 = 600.0;
@@ -118,7 +128,9 @@ pub struct GalleryApp {
     video_volume: f32,
     media_jobs: MediaJobs,
     /// Background Connect Tato job (keeps the egui thread responsive).
-    connect_rx: Option<Receiver<ConnectOutcome>>,
+    connect_rx: Option<Receiver<ConnectEvent>>,
+    /// Last time the Library grid was refreshed for an in-flight sync.
+    sync_ui_at: Option<Instant>,
     /// Spawns `gallery-connector` on Connect when none is listening; owns child lifetime.
     connector: Arc<Mutex<ConnectorSupervisor>>,
     lock_prefs: SessionLockPrefs,
@@ -186,6 +198,7 @@ impl GalleryApp {
             video_volume: 1.0,
             media_jobs: MediaJobs::new(),
             connect_rx: None,
+            sync_ui_at: None,
             connector: Arc::new(Mutex::new(ConnectorSupervisor::new())),
             lock_prefs: lock_prefs.clone(),
             last_activity: Instant::now(),
@@ -993,8 +1006,15 @@ impl GalleryApp {
         let view = self.viewports.view(self.source, Destination::Library);
         if count == 0 && view.search.trim().is_empty() && !view.videos_only {
             if self.connect_rx.is_some() {
-                ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(48.);
                     ui.spinner();
+                    ui.add_space(12.);
+                    ui.label(
+                        RichText::new("Updating library…")
+                            .size(14.)
+                            .color(color(theme::MUTED)),
+                    );
                 });
                 return;
             }
@@ -1876,6 +1896,7 @@ impl GalleryApp {
         self.persist_active_viewport();
         self.media_jobs = MediaJobs::new();
         self.connect_rx = None;
+        self.sync_ui_at = None;
         self.import_rx = None;
         self.source = kind;
         let _ = next.set_active_source(kind);
@@ -1947,24 +1968,44 @@ impl GalleryApp {
         if self.connect_rx.is_some() {
             return;
         }
+        let Some(_) = self.session.as_ref() else {
+            self.toast = "Unlock the vault first.".into();
+            return;
+        };
+        // Switch to Tato Library before paging so committed rows are visible
+        // immediately (Android stays on the source while SyncService writes).
+        let requested_from = self.source;
+        if self.source != SourceKind::Tato {
+            self.select_source(SourceKind::Tato);
+            if self.source != SourceKind::Tato {
+                return;
+            }
+            self.destination = Destination::Library;
+        }
         let Some(session) = self.session.as_ref() else {
             self.toast = "Unlock the vault first.".into();
             return;
         };
         let access = session.worker_access();
-        let requested_from = self.source;
         let (tx, rx) = mpsc::channel();
         self.connect_rx = Some(rx);
-        self.toast = "Syncing Tato catalogue…".into();
+        self.sync_ui_at = None;
+        self.toast = "Connecting to Tato and updating the library…".into();
         let connector = Arc::clone(&self.connector);
         let cancel = self.media_jobs.background_cancel();
         thread::spawn(move || {
+            let progress_tx = tx.clone();
             let result = access.open().and_then(|session| {
                 let tato = session.for_source(SourceKind::Tato)?;
                 let mut remote = IpcRemote::connect(&connector, Arc::clone(&cancel))?;
-                remote.sync_catalog(&tato, &cancel)
+                remote.sync_catalog(&tato, &cancel, |progress| {
+                    let _ = progress_tx.send(ConnectEvent::Progress {
+                        channels: progress.channels,
+                        media: progress.media,
+                    });
+                })
             });
-            let _ = tx.send(ConnectOutcome {
+            let _ = tx.send(ConnectEvent::Done {
                 requested_from,
                 result,
             });
@@ -1975,37 +2016,71 @@ impl GalleryApp {
         let Some(rx) = self.connect_rx.as_ref() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(outcome) => {
-                self.connect_rx = None;
-                match outcome.result {
-                    Ok((channels, media)) => {
-                        if outcome.requested_from == self.source
-                            && self.source != SourceKind::Tato
-                            && !matches!(self.overlay, Overlay::Viewer)
-                        {
-                            self.select_source(SourceKind::Tato);
-                            self.destination = Destination::Library;
-                        }
-                        self.grid = None;
-                        self.thumb_miss.clear();
-                        self.thumb_retry.clear();
-                        self.refresh_counts();
-                        self.toast =
-                            format!("Synced {media} photos/videos across {channels} channels.");
-                    }
-                    Err(error) => self.toast = format!("Sync failed: {error}"),
+        let events: Vec<ConnectEvent> = rx.try_iter().collect();
+        if events.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+
+        let mut saw_progress = false;
+        let mut last_progress = (0usize, 0usize);
+        let mut done: Option<(SourceKind, gallery_core::Result<(usize, usize)>)> = None;
+        for event in events {
+            match event {
+                ConnectEvent::Progress { channels, media } => {
+                    saw_progress = true;
+                    last_progress = (channels, media);
                 }
-                ctx.request_repaint();
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.connect_rx = None;
-                self.toast = "Connect job ended unexpectedly.".into();
+                ConnectEvent::Done {
+                    requested_from,
+                    result,
+                } => {
+                    done = Some((requested_from, result));
+                }
             }
         }
+
+        if saw_progress {
+            let (channels, media) = last_progress;
+            self.toast =
+                format!("Updating… {media} photos/videos across {channels} channels.");
+            let due = self
+                .sync_ui_at
+                .map(|at| at.elapsed() >= SYNC_UI_DEBOUNCE)
+                .unwrap_or(true);
+            if due || done.is_some() {
+                self.grid = None;
+                self.refresh_counts();
+                self.sync_ui_at = Some(Instant::now());
+            }
+        }
+
+        if let Some((requested_from, result)) = done {
+            self.connect_rx = None;
+            self.sync_ui_at = None;
+            match result {
+                Ok((channels, media)) => {
+                    if requested_from == self.source
+                        && self.source != SourceKind::Tato
+                        && !matches!(self.overlay, Overlay::Viewer)
+                    {
+                        self.select_source(SourceKind::Tato);
+                        self.destination = Destination::Library;
+                    }
+                    self.grid = None;
+                    self.thumb_miss.clear();
+                    self.thumb_retry.clear();
+                    self.refresh_counts();
+                    self.toast =
+                        format!("Synced {media} photos/videos across {channels} channels.");
+                }
+                Err(error) => self.toast = format!("Sync failed: {error}"),
+            }
+            ctx.request_repaint();
+            return;
+        }
+
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
     fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
@@ -2271,6 +2346,7 @@ impl GalleryApp {
         self.save_playback();
         self.persist_active_viewport();
         self.connect_rx = None;
+        self.sync_ui_at = None;
         self.import_rx = None;
         if let Some(session) = self.session.take() {
             session.revoke();
