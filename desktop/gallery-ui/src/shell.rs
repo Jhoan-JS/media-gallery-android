@@ -1,6 +1,6 @@
 use crate::connector_spawn::ConnectorSupervisor;
 use crate::icons::{draw, Icon};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,10 @@ enum ConnectEvent {
 
 /// Debounce Library refresh while pages land (Android MainActivity ~250 ms).
 const SYNC_UI_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+/// GPU thumb textures kept while scrolling (Android keeps ~16 MiB decoded bitmaps).
+const THUMB_TEXTURE_CAP: usize = 768;
+/// Prefetch rows below the viewport when idle (Android `PagedAdapter.viewport` +6).
+const THUMB_PREFETCH_ROWS: usize = 2;
 
 /// Approximate DESIGN.md rail breakpoint (600 dp wide, 340 dp high) in egui points.
 const RAIL_MIN_WIDTH: f32 = 600.0;
@@ -142,6 +146,8 @@ pub struct GalleryApp {
     idle_mins_buf: String,
     thumb_retry: HashMap<String, (u8, Instant)>,
     thumb_order: VecDeque<String>,
+    /// Cache keys currently painted — never evict these from GPU textures.
+    thumb_retain: HashSet<String>,
     playback_checkpoint: Instant,
 }
 
@@ -208,6 +214,7 @@ impl GalleryApp {
             idle_mins_buf: idle_mins_string(lock_prefs.idle_lock_secs),
             thumb_retry: HashMap::new(),
             thumb_order: VecDeque::new(),
+            thumb_retain: HashSet::new(),
             playback_checkpoint: Instant::now(),
         }
     }
@@ -1094,7 +1101,9 @@ impl GalleryApp {
             grid.tile_pitch = pitch;
         }
         let mut open = None;
-        let mut next_thumb = None;
+        let mut needed_thumbs: Vec<MediaItem> = Vec::new();
+        let mut visible_keys = HashSet::new();
+        let mut painted_end = 0usize;
         let mut query_error = None;
         ui.spacing_mut().item_spacing = Vec2::splat(gap);
         let output = egui::ScrollArea::vertical()
@@ -1107,6 +1116,7 @@ impl GalleryApp {
                 if start >= end {
                     return;
                 }
+                painted_end = end;
                 if start < grid.first || end > grid.first + grid.items.len() {
                     let first = start / 128 * 128;
                     let limit = (end - first).max(128);
@@ -1146,15 +1156,22 @@ impl GalleryApp {
                                 )
                             });
                             let key = item.cache_key();
-                            if next_thumb.is_none()
-                                && !self.thumb_miss.contains_key(&key)
-                                && !self.thumb_textures.contains_key(&key)
+                            visible_keys.insert(key.clone());
+                            if self.thumb_textures.contains_key(&key) {
+                                // Touch LRU via fields only — avoid &mut self while grid is borrowed.
+                                if let Some(pos) = self.thumb_order.iter().position(|k| k == &key)
+                                {
+                                    self.thumb_order.remove(pos);
+                                    self.thumb_order.push_back(key.clone());
+                                }
+                            } else if !self.thumb_miss.contains_key(&key)
                                 && self
                                     .thumb_retry
                                     .get(&key)
                                     .is_none_or(|(_, after)| Instant::now() >= *after)
+                                && !self.media_jobs.thumb_inflight(&key)
                             {
-                                next_thumb = Some(item.clone());
+                                needed_thumbs.push(item.clone());
                             }
                             let p = ui.painter();
                             p.rect_filled(rect, 8., color(theme::SURFACE_RAISED));
@@ -1280,10 +1297,30 @@ impl GalleryApp {
         if let Some(error) = query_error {
             self.toast = format!("Library query failed: {error}");
         }
+        // Prefetch a couple of rows below the viewport (Android idle +6 items).
+        if let Some(grid) = self.grid.as_ref() {
+            let ahead_end = (painted_end + cols * THUMB_PREFETCH_ROWS)
+                .min(grid.first + grid.items.len())
+                .min(total);
+            if painted_end < ahead_end {
+                let from = painted_end.saturating_sub(grid.first);
+                let to = ahead_end.saturating_sub(grid.first).min(grid.items.len());
+                for item in &grid.items[from..to] {
+                    let key = item.cache_key();
+                    if self.thumb_wanted(&key)
+                        && !self.media_jobs.thumb_inflight(&key)
+                        && !needed_thumbs.iter().any(|i| i.cache_key() == key)
+                    {
+                        needed_thumbs.push(item.clone());
+                    }
+                }
+            }
+        }
+        self.thumb_retain = visible_keys;
         if let Some(item) = open {
             self.open_viewer(ui.ctx(), item);
         } else {
-            self.prefetch_one_thumb(next_thumb);
+            self.prefetch_thumbs(needed_thumbs);
         }
     }
 
@@ -1907,6 +1944,7 @@ impl GalleryApp {
         self.thumb_miss.clear();
         self.thumb_retry.clear();
         self.thumb_order.clear();
+        self.thumb_retain.clear();
         self.download_notice.clear();
         self.download_transfer = None;
         self.download_running = false;
@@ -1952,15 +1990,64 @@ impl GalleryApp {
         }
     }
 
-    fn prefetch_one_thumb(&mut self, visible: Option<MediaItem>) {
-        if !self.media_jobs.thumb_busy() && !self.media_jobs.viewer_busy() {
-            if let (Some(item), Some(session)) = (visible, self.session.as_ref()) {
-                self.media_jobs.start_thumb(
-                    session.worker_access(),
-                    Arc::clone(&self.connector),
-                    item,
-                );
+    fn thumb_wanted(&self, key: &str) -> bool {
+        !self.thumb_miss.contains_key(key)
+            && !self.thumb_textures.contains_key(key)
+            && self
+                .thumb_retry
+                .get(key)
+                .is_none_or(|(_, after)| Instant::now() >= *after)
+    }
+
+    fn remember_thumb_texture(
+        &mut self,
+        key: String,
+        texture: TextureHandle,
+        retain: &HashSet<String>,
+    ) {
+        if let Some(pos) = self.thumb_order.iter().position(|k| k == &key) {
+            self.thumb_order.remove(pos);
+        }
+        self.thumb_order.push_back(key.clone());
+        self.thumb_textures.insert(key, texture);
+        while self.thumb_order.len() > THUMB_TEXTURE_CAP {
+            let Some(oldest) = self.thumb_order.front().cloned() else {
+                break;
+            };
+            if retain.contains(&oldest) {
+                // Keep visible tiles; rotate so we can still drop far-off ones.
+                if self.thumb_order.iter().all(|k| retain.contains(k)) {
+                    break;
+                }
+                self.thumb_order.pop_front();
+                self.thumb_order.push_back(oldest);
+                continue;
             }
+            self.thumb_order.pop_front();
+            self.thumb_textures.remove(&oldest);
+        }
+    }
+
+    /// Fill the Android-sized grid preview pool as catalogue tiles appear.
+    fn prefetch_thumbs(&mut self, needed: Vec<MediaItem>) {
+        if self.media_jobs.viewer_busy() {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let access = session.worker_access();
+        let connector = Arc::clone(&self.connector);
+        for item in needed {
+            if self.media_jobs.thumb_slots_free() == 0 {
+                break;
+            }
+            let key = item.cache_key();
+            if !self.thumb_wanted(&key) || self.media_jobs.thumb_inflight(&key) {
+                continue;
+            }
+            self.media_jobs
+                .start_thumb(access.clone(), Arc::clone(&connector), item);
         }
     }
 
@@ -2049,8 +2136,8 @@ impl GalleryApp {
                 .map(|at| at.elapsed() >= SYNC_UI_DEBOUNCE)
                 .unwrap_or(true);
             if due || done.is_some() {
-                self.grid = None;
-                self.refresh_counts();
+                // Grow total in place so visible thumbs stay painted (Android refreshCount).
+                self.refresh_library_after_sync_progress();
                 self.sync_ui_at = Some(Instant::now());
             }
         }
@@ -2187,20 +2274,44 @@ impl GalleryApp {
         // The grid reads its per-source scroll offset when the viewer closes.
     }
 
+    fn refresh_library_after_sync_progress(&mut self) {
+        self.refresh_counts();
+        let view = self.viewports.view(self.source, Destination::Library);
+        let Some(session) = self.session.as_ref() else {
+            self.grid = None;
+            return;
+        };
+        let Ok(total) = session
+            .catalog()
+            .count_media(MediaScope::Library, &view.search, view.videos_only)
+        else {
+            self.grid = None;
+            return;
+        };
+        let total = total.max(0) as usize;
+        if let Some(grid) = self.grid.as_mut() {
+            if grid.scope == MediaScope::Library
+                && grid.query == view.search
+                && grid.videos_only == view.videos_only
+            {
+                grid.total = total;
+                return;
+            }
+        }
+        self.grid = None;
+    }
+
     fn poll_media_jobs(&mut self, ctx: &egui::Context) {
-        if let Some(out) = self.media_jobs.poll_thumb() {
+        let mut got_thumb = false;
+        while let Some(out) = self.media_jobs.poll_thumb() {
+            got_thumb = true;
             let key = out.cache_key;
             match out.image {
                 Ok(Some(img)) => {
                     self.thumb_retry.remove(&key);
                     if let Some(texture) = texture_from_rgba(ctx, "grid-thumbnail", &img) {
-                        self.thumb_order.push_back(key.clone());
-                        self.thumb_textures.insert(key, texture);
-                        if self.thumb_order.len() > 256 {
-                            if let Some(oldest) = self.thumb_order.pop_front() {
-                                self.thumb_textures.remove(&oldest);
-                            }
-                        }
+                        let retain = self.thumb_retain.clone();
+                        self.remember_thumb_texture(key, texture, &retain);
                     }
                 }
                 Err(VaultError::Connector {
@@ -2224,6 +2335,8 @@ impl GalleryApp {
                     self.thumb_miss.insert(key, ());
                 }
             }
+        }
+        if got_thumb {
             ctx.request_repaint();
         }
 
@@ -2372,6 +2485,7 @@ impl GalleryApp {
         self.thumb_miss.clear();
         self.thumb_order.clear();
         self.thumb_retry.clear();
+        self.thumb_retain.clear();
         self.media_jobs = MediaJobs::new();
         self.viewer_item = None;
         self.viewer_texture = None;
