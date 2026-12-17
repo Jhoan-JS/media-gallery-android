@@ -82,6 +82,7 @@ fn time_open(session: &VaultSession, item: &MediaItem) {
         &mut remote,
         item,
         Arc::clone(&cancel),
+        true,
         |source| {
             let open_at = Instant::now();
             let mut player = open_source(source, Arc::clone(&cancel))?;

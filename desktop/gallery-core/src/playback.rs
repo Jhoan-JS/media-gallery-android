@@ -47,6 +47,7 @@ struct ChunkBoard {
     inner: Mutex<BoardInner>,
     cv: Condvar,
     buffered: Arc<AtomicU32>,
+    prefetch: AtomicBool,
 }
 
 impl ChunkBoard {
@@ -61,6 +62,7 @@ impl ChunkBoard {
             }),
             cv: Condvar::new(),
             buffered: Arc::new(AtomicU32::new(0)),
+            prefetch: AtomicBool::new(true),
         }
     }
 
@@ -192,9 +194,34 @@ impl PlaybackRead {
         Arc::clone(&self.cancel)
     }
 
+    pub fn buffer(&self) -> PlaybackBuffer {
+        PlaybackBuffer {
+            board: Arc::clone(&self.board),
+        }
+    }
+
     /// Chunks published so far (vault hits and fresh fetches). Not cleared on eviction.
     pub fn buffered_counter(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.board.buffered)
+    }
+}
+
+#[derive(Clone)]
+pub struct PlaybackBuffer {
+    board: Arc<ChunkBoard>,
+}
+
+impl PlaybackBuffer {
+    pub fn enable_prefetch(&self) {
+        self.board.prefetch.store(true, Ordering::Release);
+        self.board.cv.notify_all();
+    }
+
+    pub fn progress(&self) -> (u32, u32) {
+        (
+            self.board.demand(),
+            self.board.buffered.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -239,6 +266,7 @@ pub fn drive_playback<S, R, F>(
     remote: &mut S,
     item: &MediaItem,
     cancel: Arc<AtomicBool>,
+    prefetch_immediately: bool,
     decode: F,
 ) -> R
 where
@@ -247,6 +275,9 @@ where
     R: Send,
 {
     let board = Arc::new(ChunkBoard::new());
+    board
+        .prefetch
+        .store(prefetch_immediately, Ordering::Release);
     thread::scope(|scope| {
         let board_dec = Arc::clone(&board);
         let cancel_dec = Arc::clone(&cancel);
@@ -278,7 +309,11 @@ fn io_prefetch<S: RemoteBytes>(
 ) {
     while !cancel.load(Ordering::Acquire) && !board.is_done() {
         let demand = board.demand();
-        let end = prefetch_end(demand, item.chunks());
+        let end = if board.prefetch.load(Ordering::Acquire) {
+            prefetch_end(demand, item.chunks())
+        } else {
+            item.chunks().min(demand.saturating_add(1))
+        };
         let mut published = false;
         for idx in demand..end {
             if cancel.load(Ordering::Acquire) || board.is_done() {
@@ -624,6 +659,7 @@ mod tests {
             &mut source,
             &item,
             cancel,
+            true,
             |mut read| {
                 let mut out = [0u8; 4];
                 read.read_at(0, &mut out).unwrap();
@@ -675,6 +711,7 @@ mod tests {
             &mut source,
             &item,
             cancel,
+            true,
             |mut read| {
                 let mut out = [0u8; 1];
                 for index in 0..4u32 {
@@ -689,6 +726,43 @@ mod tests {
         got.dedup();
         assert_eq!(got, vec![1, 3], "refetched a cached range: {got:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_reads_the_metadata_tail_before_speculative_chunks() {
+        let dir = vault_dir("open-demands");
+        let vault = VaultSession::create(&dir, b"4242", None).unwrap();
+        let item = video_item(u64::from(CHUNK_BYTES) * 40);
+        let fetched = Arc::new(Mutex::new(Vec::new()));
+        let mut source = MapSource {
+            chunks: [0, 39]
+                .into_iter()
+                .map(|index| (index, vec![0; CHUNK_BYTES as usize]))
+                .collect(),
+            fetched: Arc::clone(&fetched),
+            block_index: None,
+            entered: None,
+            release: None,
+        };
+        drive_playback(
+            &vault,
+            &mut MediaCache::new(),
+            &mut source,
+            &item,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            |mut read| {
+                assert_eq!(read.read_at(0, &mut [0]).unwrap(), 1);
+                assert_eq!(
+                    read.read_at(39 * u64::from(CHUNK_BYTES), &mut [0]).unwrap(),
+                    1
+                );
+                assert_eq!(read.buffer().progress(), (39, 2));
+            },
+        );
+        assert_eq!(*fetched.lock().unwrap(), [0, 39]);
+        drop(vault);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -718,6 +792,7 @@ mod tests {
             &mut source,
             &item,
             cancel,
+            true,
             |mut read| {
                 let level = read.buffered_counter();
                 let start = Instant::now();
@@ -761,6 +836,7 @@ mod tests {
             &mut source,
             &item,
             cancel,
+            true,
             |mut read| {
                 let mut out = [0u8; 4];
                 read.read_at(0, &mut out).unwrap();

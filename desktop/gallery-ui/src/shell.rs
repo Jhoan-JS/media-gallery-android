@@ -1584,9 +1584,11 @@ impl GalleryApp {
                     .color(color(theme::MUTED)),
             );
         }
-        let h = (ui.available_height() - if is_video { 62. } else { 0. }).max(1.);
-        let (stage, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+        let (bounds, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.), ui.available_height().max(1.)),
+            Sense::hover(),
+        );
+        let (stage, controls) = viewer_rects(bounds, is_video);
         if let Some(tex) = &self.viewer_texture {
             let size = tex.size_vec2();
             let scale = (stage.width() / size.x)
@@ -1597,28 +1599,36 @@ impl GalleryApp {
         }
         let failed = self.viewer_note.starts_with("Playback failed");
         if failed || (self.viewer_texture.is_none() && self.viewer_note == "Vault locked.") {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(stage.shrink(16.)), |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(&self.viewer_note).color(color(theme::TEXT)));
-                        if failed && ui.button("Retry").clicked() {
-                            if let Some(item) = self.viewer_item.clone() {
-                                let position = self.video_pts_ms;
-                                self.open_viewer(ui.ctx(), item);
-                                if position > 0 {
-                                    self.request_video_seek_ms(position);
-                                }
+            let mut overlay = ui.new_child(egui::UiBuilder::new().max_rect(stage.shrink(16.)));
+            overlay.set_clip_rect(ui.clip_rect().intersect(stage));
+            overlay.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(&self.viewer_note).color(color(theme::TEXT)));
+                    if failed && ui.button("Retry").clicked() {
+                        if let Some(item) = self.viewer_item.clone() {
+                            let position = self.video_pts_ms;
+                            self.open_viewer(ui.ctx(), item);
+                            if position > 0 {
+                                self.request_video_seek_ms(position);
                             }
                         }
-                    });
+                    }
                 });
             });
         } else if self.viewer_texture.is_none() || (is_video && self.video_buffering) {
             let spinner = egui::Rect::from_center_size(stage.center(), egui::vec2(28., 28.));
-            ui.put(spinner, egui::Spinner::new());
+            let mut overlay = ui.new_child(egui::UiBuilder::new().max_rect(spinner));
+            overlay.set_clip_rect(ui.clip_rect().intersect(stage));
+            overlay.put(spinner, egui::Spinner::new());
         }
-        if is_video {
-            ui.horizontal(|ui| {
+        if let Some(controls) = controls {
+            let mut bar = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(controls)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            bar.set_clip_rect(ui.clip_rect().intersect(controls));
+            bar.horizontal(|ui| {
                 let (icon, label) = if self.video_playing {
                     (Icon::Pause, "Pause")
                 } else {
@@ -1661,7 +1671,8 @@ impl GalleryApp {
                     )
                     .size()
                     .x;
-                ui.spacing_mut().slider_width = (ui.available_width() - label_width - 10.).max(80.);
+                let remaining_width = ui.available_width();
+                ui.spacing_mut().slider_width = (remaining_width - label_width - 22.).max(12.);
                 let scrub = ui.add_enabled(
                     self.video_duration_ms > 0,
                     egui::Slider::new(&mut value, 0..=duration)
@@ -2572,6 +2583,19 @@ fn texture_from_rgba(ctx: &egui::Context, name: &str, img: &RgbaImage) -> Option
     rgba_color_image(img).map(|color| ctx.load_texture(name, color, TextureOptions::LINEAR))
 }
 
+fn viewer_rects(bounds: egui::Rect, is_video: bool) -> (egui::Rect, Option<egui::Rect>) {
+    if !is_video {
+        return (bounds, None);
+    }
+    let top = (bounds.bottom() - TOUCH).max(bounds.top());
+    let controls = egui::Rect::from_min_max(egui::pos2(bounds.left(), top), bounds.max);
+    let stage = egui::Rect::from_min_max(
+        bounds.min,
+        egui::pos2(bounds.right(), (top - 8.).max(bounds.top())),
+    );
+    (stage, Some(controls))
+}
+
 fn rgba_color_image(img: &RgbaImage) -> Option<ColorImage> {
     let w = img.width as usize;
     let h = img.height as usize;
@@ -2951,6 +2975,17 @@ fn dirs_next_data() -> PathBuf {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+
+    #[test]
+    fn viewer_controls_are_anchored_below_the_video_area() {
+        let bounds = egui::Rect::from_min_size(egui::pos2(35., 80.), egui::vec2(1000., 500.));
+        let (stage, controls) = viewer_rects(bounds, true);
+        let controls = controls.unwrap();
+        assert_eq!(controls.bottom(), bounds.bottom());
+        assert_eq!(controls.height(), TOUCH);
+        assert!(stage.bottom() < controls.top());
+        assert_eq!(stage.top(), bounds.top());
+    }
 
     #[test]
     fn searchable_gallery_grid_loads_a_page_and_restores_anchor() {

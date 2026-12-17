@@ -562,6 +562,7 @@ fn run_viewer_job(
                 &mut remote,
                 &item,
                 Arc::clone(&cancel),
+                false,
                 |source| play_video(generation, &video, source),
             )
             .map(|()| ViewerResult::Stopped)
@@ -586,6 +587,7 @@ fn play_video(
     source: gallery_core::playback::PlaybackRead,
 ) -> gallery_core::Result<()> {
     let cancel = source.cancel_flag();
+    let buffer = source.buffer();
     let mut player = gallery_core::video::open_playback(source, Arc::clone(&cancel))?;
     let mut requested_seek = None;
     let mut applied_playing = false;
@@ -594,19 +596,17 @@ fn play_video(
     let opened_at = std::time::Instant::now();
     let mut saw_frame = false;
     while !cancel.load(Ordering::Acquire) {
-        let (mut playing, volume, seek) = {
+        let (playing, volume, seek) = {
             let mut mailbox = mailbox.lock().expect("video mailbox");
             (mailbox.playing, mailbox.volume, mailbox.seek.take())
         };
         requested_seek = seek.or(requested_seek);
         let duration_ms = player.duration_ms();
-        if duration_ms > 0 {
+        if duration_ms > 0 && saw_frame {
             if let Some(target) = requested_seek.take() {
                 player.seek_ms(target.min(duration_ms.saturating_sub(1)))?;
                 ended = false;
             }
-        } else if requested_seek.is_some() {
-            playing = false;
         }
         if applied_volume != volume {
             player.set_volume(volume)?;
@@ -618,12 +618,22 @@ fn play_video(
         }
 
         let frame = player.poll_frame()?;
-        saw_frame |= frame.is_some();
-        if !saw_frame && opened_at.elapsed() >= Duration::from_secs(30) {
-            return Err(VaultError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out waiting for the first video frame",
-            )));
+        if !saw_frame {
+            if frame.is_some() {
+                saw_frame = true;
+                buffer.enable_prefetch();
+            } else if playing && opened_at.elapsed() >= Duration::from_secs(30) {
+                let (requested_block, blocks_read) = buffer.progress();
+                let state = if duration_ms == 0 {
+                    "metadata pending"
+                } else {
+                    "metadata ready"
+                };
+                return Err(VaultError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("first frame timed out ({state}, block {requested_block}, {blocks_read} blocks ready)"),
+                )));
+            }
         }
         let mut mailbox = mailbox.lock().expect("video mailbox");
         let seeking = requested_seek.is_some() || mailbox.seek.is_some() || player.is_seeking();
@@ -879,10 +889,10 @@ mod tests {
         jobs.set_video_playing(true);
         wait_video(&mut jobs, |u| u.position_ms > still_paused + 100);
         jobs.seek_video(7_500);
-        wait_video(&mut jobs, |u| u.ended);
+        wait_video_for(&mut jobs, "end of stream", |u| u.ended);
         jobs.seek_video(0);
         jobs.set_video_playing(true);
-        wait_video(&mut jobs, |u| {
+        wait_video_for(&mut jobs, "replay", |u| {
             !u.ended && !u.buffering && (100..1_500).contains(&u.position_ms)
         });
         jobs.cancel_viewer();
@@ -897,7 +907,16 @@ mod tests {
     }
 
     fn wait_video(jobs: &mut MediaJobs, condition: impl Fn(&VideoUpdate) -> bool) -> VideoUpdate {
+        wait_video_for(jobs, "play or seek", condition)
+    }
+
+    fn wait_video_for(
+        jobs: &mut MediaJobs,
+        stage: &str,
+        condition: impl Fn(&VideoUpdate) -> bool,
+    ) -> VideoUpdate {
         let deadline = Instant::now() + Duration::from_secs(8);
+        let mut last = None;
         while Instant::now() < deadline {
             match jobs.poll_viewer() {
                 Some(ViewerOutcome::Video(update)) if condition(&update) => return update,
@@ -905,10 +924,21 @@ mod tests {
                     result: ViewerResult::Failed(error),
                     ..
                 }) => panic!("video failed: {error}"),
+                Some(ViewerOutcome::Video(update)) => {
+                    last = Some((
+                        update.position_ms,
+                        update.duration_ms,
+                        update.buffering,
+                        update.ended,
+                    ));
+                    thread::sleep(Duration::from_millis(10));
+                }
                 _ => thread::sleep(Duration::from_millis(10)),
             }
         }
-        panic!("video never reached the requested state");
+        panic!(
+            "video never reached {stage}; last (position, duration, buffering, ended): {last:?}"
+        );
     }
 
     #[test]
