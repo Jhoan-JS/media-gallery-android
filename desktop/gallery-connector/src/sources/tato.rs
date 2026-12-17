@@ -1,6 +1,6 @@
 //! Live Tato handler: AuthKey → MTProto via embedded tatotalk-cli → gallery-ipc ops.
 
-use crate::media_loc::{extract_media_location, fetch_range};
+use crate::sources::media_loc::{extract_media_location, fetch_range};
 use gallery_ipc::{
     max_ipc_binary_bytes, validate_account, validate_channel_id, Capabilities, ChannelInfo,
     ConnectorHandler, Identity, IpcError, MediaRow, PageResult, Request, Response, Result,

@@ -1,8 +1,9 @@
 # OS-level network isolation for the gallery process
 
-The gallery binary is designed never to dial out. Connectors (`connector-tato`,
-later Telegram) are the only networked processes. Prefer OS isolation as a
-hard backstop in addition to the Cargo `check-gallery-no-network` CI gate.
+The gallery binary is designed never to dial out. `gallery-connector` (Tato
+today; Telegram later inside the same process) is the only networked binary.
+Prefer OS isolation as a hard backstop in addition to the Cargo
+`check-gallery-no-network` CI gate.
 
 ## Linux — PrivateNetwork / network namespace
 
@@ -47,7 +48,9 @@ only). The connector must run as a **separate** unit **without**
 ```
 
 The script runs `unshare -n -- …` so the gallery process has no routing table.
-Start `connector-tato` in a normal shell (with network) first.
+Start `gallery-connector` in a normal shell (with network) **before** the
+isolated gallery. Children inherit the empty netns, so gallery auto-spawn would
+not give the connector Internet under `unshare -n` / `PrivateNetwork=yes`.
 
 ### Optional Landlock / AppArmor
 
@@ -57,8 +60,8 @@ is the baseline for v1.
 
 ## Windows — firewall outbound block
 
-Block outbound Internet for `gallery.exe` while leaving `connector-tato.exe`
-unrestricted.
+Block outbound Internet for `gallery.exe` while leaving `gallery-connector.exe`
+unrestricted (spawned children use a different image path, so they stay allowed).
 
 ### PowerShell (admin)
 
@@ -87,7 +90,7 @@ Remove with:
 - WFP callout drivers are out of scope for v1; Windows Filtering Platform
   firewall rules are enough for a daily-driver backstop.
 - Confirm with Resource Monitor / `Get-NetTCPConnection` that `gallery.exe`
-  has no remote endpoints while `connector-tato.exe` may.
+  has no remote endpoints while `gallery-connector.exe` may.
 
 ## Verify build-time offline gallery crates
 

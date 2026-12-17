@@ -4,7 +4,7 @@
 
 **Audience.** Codex / Astra / Cursor agents picking up visual polish or later connectors. Read this before changing UI or architecture.
 
-**Owner preference (Azbryn Marte, 2026-12-17).** Plan continues. Next code priority is **visual polish** (Codex/Astra). **Telegram / more connectors stay deferred** until visual work is accepted. After that: same IPC contract, per-source DB/vault isolation; optional phone favorites sync stays deferred.
+**Owner preference (Azbryn Marte, 2026-12-17).** After lock/strict + visual polish: **daily UX** — `gallery` alone starts `gallery-connector` with default IPC/secret. Rename `connector-tato` → `gallery-connector` is done. **Telegram stays deferred** (TED-17) until daily path is solid; plug Telegram into `gallery-connector/src/sources/` later. Gallery never gains network crates.
 
 ---
 
@@ -15,7 +15,7 @@ Native **Windows + Linux** Gallery Lite inside `media-gallery-android/desktop/` 
 | Hard rule | Detail |
 | --- | --- |
 | Gallery offline | `gallery` / `gallery-core` / `gallery-ui` never dial out; no MTProto/HTTP in gallery crates |
-| Connectors separate | Network only in `connector-*` processes over IPC |
+| Connector separate | Network only in `gallery-connector` (may be **spawned** by gallery; never embedded/linked into gallery) |
 | Crypto | SQLCipher catalog + AES-256-GCM 128 KiB chunks; decrypt in RAM; **no plaintext temp files** |
 | Toolkit | egui + eframe |
 | Packaging | Portable zip first; MSIX/firewall later |
@@ -26,19 +26,23 @@ Native **Windows + Linux** Gallery Lite inside `media-gallery-android/desktop/` 
 
 ```
 desktop/
-  gallery-core/     # vault, catalog, MediaCache, video decode, theme tokens
-  gallery-ui/       # egui shell → binary `gallery`
-  gallery-ipc/      # framed UDS / named-pipe IPC + mutual auth
-  connector-tato/   # embeds tatotalk-cli; AuthKey + MTProto only here
-  packaging/        # windows-portable, network-isolation
-  scripts/          # check-gallery-no-network, isolate-gallery-*
-  README.md         # Windows/Linux smoke steps
-  AGENTS.md         # this handoff (in-repo)
+  gallery-core/        # vault, catalog, MediaCache, video decode, theme tokens
+  gallery-ui/          # egui shell → binary `gallery` (+ connector_spawn)
+  gallery-ipc/         # framed UDS / named-pipe IPC + mutual auth
+  gallery-connector/   # networked process; sources/tato today; telegram later
+  packaging/           # windows-portable, network-isolation
+  scripts/             # check-gallery-no-network, isolate-gallery-*
+  README.md            # Daily use (Windows) + manual mock/CI
+  AGENTS.md            # this handoff (in-repo)
 ```
+
+**Rename mapping:** `connector-tato` → `gallery-connector` (crate + binary / `.exe`). Old name removed (no alias).
 
 Windows vault default: `%LOCALAPPDATA%\GalleryLite\vault`  
 Linux: `~/.local/share/gallery-lite/vault`  
 Override: `GALLERY_VAULT`
+
+Default IPC (when `GALLERY_IPC_ENDPOINT` unset): Windows `\\.\pipe\gallery-lite` · Linux `/tmp/gallery-lite.sock`
 
 ---
 
@@ -57,10 +61,11 @@ Phases landed as PRs **#5–#15** on `media-gallery-android`. Summary:
 | Downloads | Resumable offline queue; vault-only writes |
 | Lock / strict | Idle/minimize lock; strict passphrase; OS isolation docs/scripts |
 | Video + light UI | Progressive **H.264** (OpenH264) Play/Pause/scrub/Restart; full-bleed viewer; rail selected `#303A29`; Videos filter |
+| Daily launcher | `gallery-connector` rename; gallery spawns `--serve` on Connect when needed |
 
-**Known UX debt (why visual polish is next).** Functionally OK after video PR; Azbryn still finds the UI too rough / “muy fea”. Do **not** invent a new brand. Tighten egui to match Android DESIGN.md density, hierarchy, empty states, grid, viewer chrome, and spacing. Prefer polish over new features.
+**Known UX debt.** Functionally OK after video PR; visual polish (Codex/Astra) may still refine DESIGN.md density. Prefer polish over new features; do **not** invent a new brand.
 
-**Out of scope until asked.** Telegram connector, web/local import connectors, phone↔PC favorites sync, macOS, Gallery Full AI, cloud sync, telemetry.
+**Out of scope until asked.** Telegram source plugin, web/local import, phone↔PC favorites sync, macOS, Gallery Full AI, cloud sync, telemetry.
 
 ---
 
@@ -84,10 +89,16 @@ Primary UI code: `desktop/gallery-ui/src/` (especially `shell.rs`, theme, viewer
 ## Architecture (do not break)
 
 ```
-gallery (offline)  ◄── IPC UDS/pipe + mutual auth ──►  connector-tato (network)
-  SQLCipher + vault                                         embeds tatotalk-cli
-  MediaCache / video decode                                 AuthKey only here
+gallery (offline)  ──may spawn──►  gallery-connector (network)
+       ▲                                    │
+       └──── IPC UDS/pipe + mutual auth ────┘
+  SQLCipher + vault                    sources/tato (AuthKey)
+  MediaCache / video decode            sources/telegram later
 ```
+
+- **Daily:** run `gallery` only; **Sources → Connect Tato** reuses a listening connector or spawns `gallery-connector --serve`. Child lifetime owned by gallery; external connectors are never killed.
+- **CI/mock:** start `gallery-connector --mock` yourself (two-process).
+- Discover binary: next to `gallery` → `PATH` → `GALLERY_CONNECTOR`.
 
 Logical IPC ops (Android Source parity): `identity`, `capabilities`, `channels`, `page`, `thumb`, `range` / `range_blocks`. Protocol ≥2; **`max_range` = 128 KiB** (`rpc_block`). Hex framing: larger ranges blew `MAX_FRAME_BYTES` and crashed the connector — keep one chunk per frame.
 
@@ -101,6 +112,7 @@ Per-source isolation (like Android): `library.db` / `library-{key}.db`, `vault` 
 2. **UI freeze** — Connect / sync / thumbs / decode off the egui thread.
 3. **Wait-for-whole-file** — progressive `read_at` into decoder; Save offline is the only full walk.
 4. **Manual `GALLERY_IPC_SECRET`** — auto load-or-create `%LOCALAPPDATA%\GalleryLite\ipc.secret` (or Linux XDG path); env only for CI override.
+5. **Manual two-terminal daily path** — gallery spawns connector with defaults; mock stays for CI.
 
 ---
 
@@ -109,60 +121,37 @@ Per-source isolation (like Android): `library.db` / `library-{key}.db`, `vault` 
 ```sh
 cd desktop
 cargo test --workspace
-cargo build -p gallery-ui -p connector-tato
+cargo build -p gallery-ui -p gallery-connector
 ./scripts/check-gallery-no-network.sh   # must pass
 ```
 
 Video path needs **nasm** + C++ (OpenH264). SQLCipher needs C/CMake/Perl.
 
-Windows smoke (mock, no AuthKey):
+Windows daily:
 
 ```powershell
-cd desktop
-$env:GALLERY_IPC_ENDPOINT = "\\.\pipe\gallery-lite-thumbs"
-# Terminal 1
-cargo run -p connector-tato -- --mock
-# Terminal 2
-cargo run -p gallery-ui
+cd C:\Users\jmarte\Desktop\media-gallery-android\desktop
+cargo build -p gallery-ui -p gallery-connector
+.\target\debug\gallery.exe
+# Unlock → Sources → Connect Tato
 ```
 
-Expect: unlock → Connect Tato → demo.jpg/png/mp4 → Play/scrub on mp4 → vault only `*.gcm`/`*.part`. Full steps in `desktop/README.md`.
+Windows mock (CI):
+
+```powershell
+cargo run -p gallery-connector -- --mock   # terminal 1
+cargo run -p gallery-ui                    # terminal 2
+```
 
 CI: desktop workflow. Note: Android **Recovery** job on main can fail (`sdkmanager` missing) — unrelated to desktop; do not “fix” unless asked.
 
 ---
 
-## Visual polish assignment (current)
-
-**Goal.** Make the egui shell look and feel like Android Gallery Lite per DESIGN.md — hierarchy, spacing, rail, library grid, empty states, source picker, downloads list, viewer chrome — without changing product architecture.
-
-**Do**
-
-- Work in `desktop/gallery-ui` (and theme tokens in `gallery-core` if needed)
-- Match DESIGN.md / `colors.xml` exactly; no new palette or “AI default” look
-- Improve density, alignment, typography scale, selected states, empty/error CTAs, media grid tiles, viewer controls
-- Keep Play/scrub/progressive decode working
-- Keep `check-gallery-no-network.sh` green; `cargo test --workspace` green
-- Open a focused PR; document Windows smoke deltas in `desktop/README.md` if UX steps change
-
-**Don’t**
-
-- Add Telegram / web / local-import connectors
-- Link network crates into gallery
-- Write plaintext media temps
-- Redesign IA (destination order, rail destinations, source model)
-- Touch Android Gradle / Recovery CI unless required for desktop publication paths
-
-**Done when.** Azbryn can run gallery + mock connector on Windows and the shell no longer feels like a rough scaffold; visually recognizably DESIGN.md.
-
----
-
 ## Later (queued — not this pass)
 
-`more-connectors`: Telegram (then web/local import) behind the **same** IPC contract; per-source DB/vault isolation; optional favorites sync with phone **deferred**. Start only after explicit go-ahead.
+`more-connectors`: Telegram (then web/local import) inside **`gallery-connector/src/sources/`** behind the same IPC contract; per-source DB/vault isolation; optional favorites sync with phone **deferred**. Start only after explicit go-ahead.
 
-Plan file (Project Library): `/cursor/stores/self/plans/native-desktop-gallery.plan.md`  
-Phase notes: `/cursor/stores/self/internal/phase*.md`, `video-decode-ui-polish.md`
+Plan file (Project Library): `/cursor/stores/self/plans/native-desktop-gallery.plan.md`
 
 ---
 
@@ -172,7 +161,7 @@ Phase notes: `/cursor/stores/self/internal/phase*.md`, `video-decode-ui-polish.m
 | --- | --- |
 | Design contract | `DESIGN.md` (repo root) |
 | Colors | `app/src/main/res/values/colors.xml` |
-| Desktop smoke / AuthKey | `desktop/README.md` |
+| Daily use / AuthKey / mock | `desktop/README.md` |
 | No-network gate | `desktop/scripts/check-gallery-no-network.sh` |
 | Isolation | `desktop/packaging/network-isolation.md` |
 | Tato Android contract (logical) | `connectors/tato/README.md` |

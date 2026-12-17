@@ -1,14 +1,14 @@
 [package]
-name = "connector-tato"
+name = "gallery-connector"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Tato connector process: embeds tatotalk-cli; serves gallery-ipc (gallery never links MTProto)"
+description = "Gallery Lite connector process: Tato (and later Telegram) over gallery-ipc; embeds tatotalk-cli for Tato only"
 publish = false
 
 [[bin]]
-name = "connector-tato"
+name = "gallery-connector"
 path = "src/main.rs"
 
 [dependencies]

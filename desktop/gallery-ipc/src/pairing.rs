@@ -1,6 +1,6 @@
 //! Auto-managed per-install IPC secret.
 //!
-//! Gallery and `connector-tato` share the same secret without requiring a manual
+//! Gallery and `gallery-connector` share the same secret without requiring a manual
 //! `$env:GALLERY_IPC_SECRET` / `export`. Resolution order:
 //!
 //! 1. `GALLERY_IPC_SECRET` (64 hex chars) — CI / explicit override

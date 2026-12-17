@@ -1,7 +1,9 @@
+use crate::connector_spawn::ConnectorSupervisor;
 use crate::icons::{draw, Icon};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -103,6 +105,8 @@ pub struct GalleryApp {
     media_jobs: MediaJobs,
     /// Background Connect Tato job (keeps the egui thread responsive).
     connect_rx: Option<Receiver<ConnectOutcome>>,
+    /// Spawns `gallery-connector` on Connect when none is listening; owns child lifetime.
+    connector: Arc<Mutex<ConnectorSupervisor>>,
     lock_prefs: SessionLockPrefs,
     last_activity: Instant,
     was_minimized: bool,
@@ -156,6 +160,7 @@ impl GalleryApp {
             video_buffered: 0,
             media_jobs: MediaJobs::new(),
             connect_rx: None,
+            connector: Arc::new(Mutex::new(ConnectorSupervisor::new())),
             lock_prefs: lock_prefs.clone(),
             last_activity: Instant::now(),
             was_minimized: false,
@@ -184,6 +189,9 @@ impl eframe::App for GalleryApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_active_viewport();
+        if let Ok(mut supervisor) = self.connector.lock() {
+            supervisor.shutdown_owned();
+        }
     }
 }
 
@@ -1267,7 +1275,7 @@ impl GalleryApp {
             );
             ui.label(
                 RichText::new(
-                    "Open the connector on this PC, then connect to refresh your library.",
+                    "Connect starts gallery-connector next to gallery if needed (default IPC + auto secret). Or keep your own connector running.",
                 )
                 .size(13.)
                 .color(color(theme::MUTED)),
@@ -1749,35 +1757,47 @@ impl GalleryApp {
         let (tx, rx) = mpsc::channel();
         self.connect_rx = Some(rx);
         self.toast = "Connecting to Tato…".into();
+        let connector = Arc::clone(&self.connector);
 
         thread::spawn(move || {
-            let outcome = match IpcRemote::connect_from_env() {
-                Ok(mut remote) => {
-                    let account = remote.account().to_string();
-                    match remote.sync_catalog(&session, &mut media_cache, 8) {
-                        Ok((channels, media)) => {
-                            let _ = session
-                                .catalog()
-                                .set_setting("active_source", SourceKind::Tato.key());
-                            ConnectOutcome {
-                                session,
-                                media_cache,
-                                result: Ok((account, channels, media)),
-                            }
-                        }
-                        Err(e) => ConnectOutcome {
-                            session,
-                            media_cache,
-                            result: Err(format!("Sync failed: {e}")),
-                        },
-                    }
-                }
+            let ensure = match connector.lock() {
+                Ok(mut supervisor) => supervisor.ensure_connector(),
+                Err(_) => Err("connector supervisor lock poisoned".into()),
+            };
+            let outcome = match ensure {
                 Err(e) => ConnectOutcome {
                     session,
                     media_cache,
-                    result: Err(format!(
-                        "Could not reach the Tato connector. Check that it is running. {e}"
-                    )),
+                    result: Err(e),
+                },
+                Ok(()) => match IpcRemote::connect_from_env() {
+                    Ok(mut remote) => {
+                        let account = remote.account().to_string();
+                        match remote.sync_catalog(&session, &mut media_cache, 8) {
+                            Ok((channels, media)) => {
+                                let _ = session
+                                    .catalog()
+                                    .set_setting("active_source", SourceKind::Tato.key());
+                                ConnectOutcome {
+                                    session,
+                                    media_cache,
+                                    result: Ok((account, channels, media)),
+                                }
+                            }
+                            Err(e) => ConnectOutcome {
+                                session,
+                                media_cache,
+                                result: Err(format!("Sync failed: {e}")),
+                            },
+                        }
+                    }
+                    Err(e) => ConnectOutcome {
+                        session,
+                        media_cache,
+                        result: Err(format!(
+                            "Could not reach gallery-connector after spawn/reuse. {e}"
+                        )),
+                    },
                 },
             };
             let _ = tx.send(outcome);

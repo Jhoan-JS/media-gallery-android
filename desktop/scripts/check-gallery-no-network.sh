@@ -44,7 +44,7 @@ for crate_dir in gallery-core gallery-ui gallery-ipc; do
 done
 
 if [[ "$failed" -ne 0 ]]; then
-  echo "Gallery crates must stay offline. Put networking only in connector-* binaries."
+  echo "Gallery crates must stay offline. Put networking only in gallery-connector."
   exit 1
 fi
 

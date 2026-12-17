@@ -5,14 +5,18 @@
 use crate::error::Result;
 use std::env;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
 
-/// Default endpoint path / pipe name for gallery ↔ connector-tato.
+/// Default endpoint when `GALLERY_IPC_ENDPOINT` is unset.
+///
+/// - Windows: `\\.\pipe\gallery-lite`
+/// - Linux / Unix: `/tmp/gallery-lite.sock`
+///
+/// Daily use should not require setting the env var. CI / smoke may override.
 pub fn default_endpoint() -> String {
     if let Ok(ep) = env::var("GALLERY_IPC_ENDPOINT") {
         if !ep.is_empty() {
@@ -21,28 +25,12 @@ pub fn default_endpoint() -> String {
     }
     #[cfg(unix)]
     {
-        let base = env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let mut p = env::temp_dir();
-                p.push(format!("gallery-lite-{}", whoami_fallback()));
-                p
-            });
-        let mut path = base;
-        path.push("gallery-lite");
-        let _ = std::fs::create_dir_all(&path);
-        path.push("connector.sock");
-        path.to_string_lossy().into_owned()
+        "/tmp/gallery-lite.sock".to_string()
     }
     #[cfg(windows)]
     {
-        r"\\.\pipe\gallery-lite-connector".to_string()
+        r"\\.\pipe\gallery-lite".to_string()
     }
-}
-
-#[cfg(unix)]
-fn whoami_fallback() -> String {
-    env::var("USER").unwrap_or_else(|_| "user".into())
 }
 
 /// Bidirectional byte stream over the platform local IPC.
@@ -146,6 +134,27 @@ pub fn resolve_endpoint(endpoint: Option<&str>) -> String {
     match endpoint {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => default_endpoint(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_endpoint_is_stable_daily_path() {
+        // Ensure CI does not inherit a leftover override from the parent process.
+        let prev = env::var("GALLERY_IPC_ENDPOINT").ok();
+        env::remove_var("GALLERY_IPC_ENDPOINT");
+        let ep = default_endpoint();
+        #[cfg(unix)]
+        assert_eq!(ep, "/tmp/gallery-lite.sock");
+        #[cfg(windows)]
+        assert_eq!(ep, r"\\.\pipe\gallery-lite");
+        match prev {
+            Some(v) => env::set_var("GALLERY_IPC_ENDPOINT", v),
+            None => env::remove_var("GALLERY_IPC_ENDPOINT"),
+        }
     }
 }
 
