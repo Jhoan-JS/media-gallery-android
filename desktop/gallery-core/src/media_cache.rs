@@ -211,6 +211,59 @@ impl MediaCache {
         Ok(())
     }
 
+    /// RAM / vault thumb bytes only. Does not dial the connector.
+    pub fn cached_preview(
+        &mut self,
+        vault: &VaultSession,
+        item: &MediaItem,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = item.cache_key();
+        if let Some(bytes) = self.previews.get(&key) {
+            return Ok(Some(bytes));
+        }
+        if self.memory_only {
+            return Ok(None);
+        }
+        let id = item.thumb_chunk_id();
+        match vault.get_chunk(&id) {
+            Ok(Some(bytes)) if !bytes.is_empty() => {
+                self.previews.put(key, bytes.clone());
+                Ok(Some(bytes))
+            }
+            Ok(Some(_)) | Ok(None) => Ok(None),
+            Err(VaultError::InvalidChunk(_)) | Err(VaultError::Crypto(_)) => {
+                let _ = vault.remove_chunk(&id);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Persist a decoded still (JPEG/PNG). Rejects empty and oversize blobs.
+    pub fn store_thumbnail(
+        &mut self,
+        vault: &VaultSession,
+        item: &MediaItem,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if bytes.is_empty() || bytes.len() > CHUNK_BYTES as usize {
+            return Err(VaultError::InvalidChunk("thumbnail size"));
+        }
+        let id = item.thumb_chunk_id();
+        self.write_cache(vault, &id, bytes)?;
+        self.previews.put(item.cache_key(), bytes.to_vec());
+        Ok(())
+    }
+
+    /// Drop a thumb that is not a decodable image (for example an MP4 prefix).
+    pub fn discard_thumbnail(&mut self, vault: &VaultSession, item: &MediaItem) -> Result<()> {
+        self.previews.remove_key(&item.cache_key());
+        if !self.memory_only {
+            let _ = vault.remove_chunk(&item.thumb_chunk_id());
+        }
+        Ok(())
+    }
+
     /// Thumbnail bytes (JPEG/PNG from connector). Cached under `thumb/{cacheKey}`.
     pub fn thumbnail<S: RemoteBytes>(
         &mut self,

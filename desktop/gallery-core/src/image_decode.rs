@@ -103,6 +103,72 @@ fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
     })
 }
 
+/// Android `PREVIEW_EDGE`: grid stills are small JPEGs there; we emit PNG
+/// (no JPEG encoder in this crate) and shrink until the blob fits one chunk.
+const PREVIEW_EDGE: u32 = 384;
+
+/// Scale to at most 384 px on the long edge and encode an RGBA PNG ≤ 128 KiB.
+pub fn encode_preview_png(image: &RgbaImage) -> Result<Vec<u8>> {
+    if image.width == 0 || image.height == 0 {
+        return Err(VaultError::Catalog("empty video still".into()));
+    }
+    let mut edge = PREVIEW_EDGE.min(image.width.max(image.height));
+    loop {
+        let scaled = scale_max_edge(image, edge.max(1));
+        let png = encode_png(&scaled)?;
+        if png.len() <= crate::CHUNK_BYTES as usize {
+            return Ok(png);
+        }
+        if edge <= 32 {
+            return Err(VaultError::InvalidChunk("thumbnail size"));
+        }
+        edge /= 2;
+    }
+}
+
+fn scale_max_edge(src: &RgbaImage, edge: u32) -> RgbaImage {
+    let max_dim = src.width.max(src.height).max(1);
+    if max_dim <= edge {
+        return src.clone();
+    }
+    let w = (u64::from(src.width) * u64::from(edge) / u64::from(max_dim)).max(1) as u32;
+    let h = (u64::from(src.height) * u64::from(edge) / u64::from(max_dim)).max(1) as u32;
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        let sy = ((u64::from(y) * u64::from(src.height)) / u64::from(h)) as u32;
+        let sy = sy.min(src.height.saturating_sub(1));
+        for x in 0..w {
+            let sx = ((u64::from(x) * u64::from(src.width)) / u64::from(w)) as u32;
+            let sx = sx.min(src.width.saturating_sub(1));
+            let si = ((sy * src.width + sx) * 4) as usize;
+            let di = ((y * w + x) * 4) as usize;
+            pixels[di..di + 4].copy_from_slice(&src.pixels[si..si + 4]);
+        }
+    }
+    RgbaImage {
+        width: w,
+        height: h,
+        pixels,
+    }
+}
+
+fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| VaultError::Catalog(format!("png encode: {e}")))?;
+    writer
+        .write_image_data(&image.pixels)
+        .map_err(|e| VaultError::Catalog(format!("png encode: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| VaultError::Catalog(format!("png encode: {e}")))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +192,20 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         assert!(decode_rgba(b"not-an-image").is_err());
+    }
+
+    #[test]
+    fn preview_png_roundtrip_fits_one_chunk() {
+        let image = RgbaImage {
+            width: 800,
+            height: 200,
+            pixels: vec![40u8; 800 * 200 * 4],
+        };
+        let png = encode_preview_png(&image).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        assert!(png.len() <= crate::CHUNK_BYTES as usize);
+        let back = decode_rgba(&png).unwrap();
+        assert!(back.width <= 384 && back.height <= 384);
+        assert_eq!(back.width.max(back.height), 384);
     }
 }
