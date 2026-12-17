@@ -22,10 +22,10 @@ pub(super) const REFILL_BYTES: u64 = OPEN_BYTES;
 
 #[cfg(target_os = "linux")]
 #[path = "gst.rs"]
-mod gst;
+pub(super) mod gst;
 #[cfg(windows)]
 #[path = "mf.rs"]
-mod mf;
+pub(super) mod mf;
 
 pub(super) fn label(fourcc: [u8; 4]) -> String {
     if fourcc.iter().all(|b| b.is_ascii_graphic()) {

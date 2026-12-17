@@ -10,10 +10,16 @@
 //! - Daily spawn uses live `--serve` (AuthKey). `--mock` stays manual / CI.
 
 use std::env;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gallery_ipc::{default_endpoint, resolve_install_secret, GalleryClient};
 
@@ -34,68 +40,67 @@ impl ConnectorSupervisor {
         Self { child: None }
     }
 
-    /// True if we still have a live child we spawned.
-    pub fn has_live_child(&mut self) -> bool {
-        match self.child.as_mut() {
-            None => false,
-            Some(child) => match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(_)) => {
-                    self.child = None;
-                    false
-                }
-                Err(_) => {
-                    self.child = None;
-                    false
-                }
-            },
-        }
-    }
-
-    /// Ensure a connector is accepting IPC: reuse an existing peer if possible,
-    /// otherwise spawn `--serve` once and wait for it to listen.
-    pub fn ensure_connector(&mut self) -> Result<(), String> {
-        if probe_connector().is_ok() {
-            return Ok(());
-        }
-
-        if !self.has_live_child() {
-            let bin = resolve_connector_binary()?;
-            let mut cmd = Command::new(&bin);
-            cmd.arg("--serve")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            // Inherit endpoint/secret env so child matches gallery defaults.
-            let child = cmd.spawn().map_err(|e| {
-                format!(
-                    "failed to start {}: {e}. Build gallery-connector next to gallery, \
-                     put it on PATH, or set GALLERY_CONNECTOR.",
-                    bin.display()
-                )
-            })?;
-            self.child = Some(child);
-        }
-
-        // Live `--serve` dials MTProto before binding IPC (timeout ~25s).
-        for _ in 0..150 {
-            if probe_connector().is_ok() {
-                return Ok(());
+    pub fn ensure_connector_until(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(), String> {
+        let endpoint = default_endpoint();
+        let secret = resolve_install_secret().map_err(|error| error.to_string())?;
+        let mut spawned = false;
+        loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err("IPC operation cancelled".into());
             }
-            if !self.has_live_child() {
-                return Err(
-                    "gallery-connector exited before IPC was ready (missing AuthKey? \
-                     run gallery-connector --authkey-check, or start --mock manually for CI)"
-                        .into(),
-                );
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "gallery-connector did not become ready at {endpoint}"
+                ));
             }
-            thread::sleep(Duration::from_millis(200));
-        }
+            let probe_end = (now + Duration::from_millis(400)).min(deadline);
+            match GalleryClient::connect_until(Some(&endpoint), &secret, probe_end, cancel.clone())
+            {
+                Ok(_) => return Ok(()),
+                Err(error) if error.is_retryable_transport() => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait().map_err(|err| err.to_string())? {
+                    Some(status) => {
+                        self.child = None;
+                        if spawned {
+                            return Err(startup_error(status));
+                        }
+                    }
+                    None => {}
+                }
+            }
 
-        Err(format!(
-            "gallery-connector did not become ready at {} within timeout",
-            default_endpoint()
-        ))
+            if self.child.is_none() && Instant::now() < deadline {
+                let bin = resolve_connector_binary()?;
+                let mut cmd = Command::new(&bin);
+                cmd.arg("--serve")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                let child = cmd
+                    .spawn()
+                    .map_err(|error| format!("failed to start {}: {error}", bin.display()))?;
+                self.child = Some(child);
+                spawned = true;
+            }
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+        }
     }
 
     /// Kill only a child we spawned. Never touches an externally started connector.
@@ -113,12 +118,15 @@ impl Drop for ConnectorSupervisor {
     }
 }
 
-/// Quick mutual-auth connect/drop to see if something is already listening.
-fn probe_connector() -> Result<(), String> {
-    let secret = resolve_install_secret().map_err(|e| e.to_string())?;
-    let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
-    let _client = GalleryClient::connect(endpoint.as_deref(), &secret).map_err(|e| e.to_string())?;
-    Ok(())
+/// Startup exit codes from gallery-connector, without forwarding private remote diagnostics.
+fn startup_error(status: ExitStatus) -> String {
+    match status.code() {
+        Some(20) => "gallery-connector could not load its IPC pairing secret".into(),
+        Some(21) => "gallery-connector could not find the Tato AuthKey".into(),
+        Some(22) => "gallery-connector could not connect to Tato or identify the account".into(),
+        Some(23) => "gallery-connector could not open the local IPC endpoint".into(),
+        _ => format!("gallery-connector exited before IPC was ready ({status})"),
+    }
 }
 
 /// Resolve `gallery-connector` binary path.

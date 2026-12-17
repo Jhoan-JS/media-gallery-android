@@ -80,25 +80,13 @@ fn auth_and_channels_roundtrip() {
     assert_eq!(page.items[2].mime, "video/mp4");
 
     let thumb = client
-        .thumb(
-            &id.account,
-            "ch-demo-1",
-            "1001",
-            "rev-demo-1001",
-        )
+        .thumb(&id.account, "ch-demo-1", "1001", "rev-demo-1001")
         .unwrap();
     assert_eq!(thumb, gallery_ipc::DEMO_JPEG);
 
     let length = page.items[0].size as u32;
     let range = client
-        .range(
-            &id.account,
-            "ch-demo-1",
-            "1001",
-            "rev-demo-1001",
-            0,
-            length,
-        )
+        .range(&id.account, "ch-demo-1", "1001", "rev-demo-1001", 0, length)
         .unwrap();
     assert_eq!(range, gallery_ipc::DEMO_JPEG);
 
@@ -248,7 +236,8 @@ fn oversized_range_returns_error_without_killing_session() {
             inner: SmokeHandler::demo(),
         };
         // Must complete cleanly (Ok) when the client disconnects — not FrameTooLarge.
-        srv.serve_one(&mut handler).expect("session must survive oversized response");
+        srv.serve_one(&mut handler)
+            .expect("session must survive oversized response");
     });
 
     barrier.wait();
@@ -296,4 +285,119 @@ fn encode_frame_len_rejects_over_max() {
         gallery_ipc::encode_frame_len(MAX_FRAME_BYTES + 1),
         Err(IpcError::FrameTooLarge)
     ));
+}
+
+#[test]
+fn authentication_counts_against_connection_deadline() {
+    let endpoint = test_endpoint();
+    let mut listener = gallery_ipc::IpcListener::bind(&endpoint).unwrap();
+    let (keep_open, until_cleanup) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let _stream = listener.accept().unwrap();
+        until_cleanup.recv().unwrap();
+    });
+    let secret = InstallSecret::generate();
+    let start = std::time::Instant::now();
+    let result = GalleryClient::connect_until(
+        Some(&endpoint),
+        &secret,
+        start + Duration::from_millis(250),
+        None,
+    );
+    keep_open.send(()).unwrap();
+    server.join().unwrap();
+    assert!(matches!(result, Err(IpcError::Io(ref error))
+        if error.kind() == std::io::ErrorKind::TimedOut));
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn cancel_interrupts_a_handshake_waiting_for_a_response() {
+    let endpoint = test_endpoint();
+    let mut listener = gallery_ipc::IpcListener::bind(&endpoint).unwrap();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_cancel = Arc::clone(&cancel);
+    let (keep_open, until_cleanup) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = listener.accept().unwrap();
+        gallery_ipc::read_frame(&mut stream).unwrap(); // The gallery is awaiting HelloAck.
+        server_cancel.store(true, std::sync::atomic::Ordering::Release);
+        until_cleanup.recv().unwrap();
+    });
+    let start = std::time::Instant::now();
+    let result = GalleryClient::connect_until(
+        Some(&endpoint),
+        &InstallSecret::generate(),
+        start + Duration::from_secs(5),
+        Some(cancel),
+    );
+    keep_open.send(()).unwrap();
+    server.join().unwrap();
+    assert!(matches!(result, Err(IpcError::Io(ref error))
+        if error.to_string() == "IPC operation cancelled"));
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn connecting_to_missing_endpoint_observes_cancellation() {
+    let secret = InstallSecret::generate();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let result = GalleryClient::connect_until(
+        Some(&test_endpoint()),
+        &secret,
+        std::time::Instant::now() + Duration::from_secs(3),
+        Some(cancel),
+    );
+    assert!(matches!(result, Err(IpcError::Io(ref error))
+        if error.to_string() == "IPC operation cancelled"));
+    assert!(!result.err().unwrap().is_retryable_transport());
+}
+
+#[test]
+fn thumbnail_absence_and_remote_disconnect_have_distinct_retry_policy() {
+    struct MissingMedia;
+
+    impl ConnectorHandler for MissingMedia {
+        fn identity(&mut self) -> Result<Identity> {
+            Ok(Identity {
+                account: "missing-media-account".into(),
+            })
+        }
+
+        fn capabilities(&mut self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn channels(&mut self, _account: &str) -> Result<Vec<ChannelInfo>> {
+            Ok(Vec::new())
+        }
+
+        fn thumb(&mut self, _req: &Request) -> Result<Response> {
+            Err(IpcError::ThumbnailUnavailable)
+        }
+
+        fn range(&mut self, _req: &Request) -> Result<Response> {
+            Err(IpcError::SourceUnavailable)
+        }
+    }
+
+    let endpoint = test_endpoint();
+    let secret = InstallSecret::generate();
+    let server_secret = InstallSecret::from_bytes(*secret.as_bytes());
+    let mut server = ConnectorServer::bind(Some(&endpoint), server_secret).unwrap();
+    let server = thread::spawn(move || server.serve_one(&mut MissingMedia).unwrap());
+    let mut client = GalleryClient::connect(Some(&endpoint), &secret).unwrap();
+    let account = client.identity().unwrap().account;
+    let thumb_error = client.thumb(&account, "channel-1", "42", "r1").unwrap_err();
+    assert!(matches!(thumb_error, IpcError::ThumbnailUnavailable));
+    assert!(!thumb_error.is_retryable_transport());
+
+    let range_error = client
+        .range(&account, "channel-1", "42", "r1", 0, 16)
+        .unwrap_err();
+    assert!(matches!(range_error, IpcError::SourceUnavailable));
+    assert!(range_error.is_retryable_transport());
+
+    drop(client);
+    server.join().unwrap();
 }

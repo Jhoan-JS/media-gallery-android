@@ -23,6 +23,10 @@ pub enum VaultError {
     Catalog(String),
     #[error("invalid vault metadata: {0}")]
     Metadata(String),
+    #[error("thumbnail unavailable")]
+    ThumbnailUnavailable,
+    #[error("connector error: {message}")]
+    Connector { message: String, retryable: bool },
 }
 
 impl VaultError {

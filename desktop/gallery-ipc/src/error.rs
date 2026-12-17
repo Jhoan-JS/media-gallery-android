@@ -36,6 +36,12 @@ pub enum IpcError {
     #[error("not authenticated")]
     NotAuthenticated,
 
+    #[error("thumbnail unavailable")]
+    ThumbnailUnavailable,
+
+    #[error("connector source unavailable")]
+    SourceUnavailable,
+
     #[error("unexpected envelope: {0}")]
     UnexpectedMessage(String),
 
@@ -47,6 +53,28 @@ pub enum IpcError {
 
     #[error("{0}")]
     Other(String),
+}
+
+impl IpcError {
+    /// Errors for which reconnecting to the same endpoint can recover.
+    pub fn is_retryable_transport(&self) -> bool {
+        use std::io::ErrorKind::*;
+        match self {
+            Self::Incomplete | Self::SourceUnavailable => true,
+            Self::Io(error) => matches!(
+                error.kind(),
+                BrokenPipe
+                    | ConnectionAborted
+                    | ConnectionRefused
+                    | ConnectionReset
+                    | NotConnected
+                    | NotFound
+                    | TimedOut
+                    | UnexpectedEof
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, IpcError>;

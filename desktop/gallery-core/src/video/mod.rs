@@ -2,10 +2,16 @@
 //!
 //! H.264 is demuxed with `mp4` and decoded with OpenH264. HEVC (`hvc1` / `hev1` / …)
 //! goes to the OS decoder: Media Foundation on Windows, GStreamer on Linux.
-//! Plaintext stays in RAM. Audio is ignored in v1 — picture frames drive the viewer.
+//! The viewer uses the native audiovisual engine. Frame extraction keeps its
+//! separate decoder so making a still never opens an audio device.
 
 mod avcc;
 mod hevc;
+#[cfg(any(windows, target_os = "linux"))]
+mod native;
+
+#[cfg(any(windows, target_os = "linux"))]
+pub use native::{open_playback, PlaybackPlayer};
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,18 +213,12 @@ impl<R: Read + Seek> H264Player<R> {
             target_ms.saturating_mul(u64::from(self.timescale)) / 1000
         };
 
-        let mut start_sample = 1u32;
-        for i in 1..=self.sample_count {
-            let Ok(Some(sample)) = self.mp4.read_sample(self.track_id, i) else {
-                continue;
-            };
-            if sample.start_time > target_tick {
-                break;
-            }
-            if sample.is_sync {
-                start_sample = i;
-            }
-        }
+        let track = self
+            .mp4
+            .tracks()
+            .get(&self.track_id)
+            .ok_or_else(|| VaultError::Catalog("missing video track".into()))?;
+        let start_sample = sync_sample_at(track, target_tick);
 
         self.decoder =
             Decoder::new().map_err(|e| VaultError::Catalog(format!("openh264 reset: {e}")))?;
@@ -236,10 +236,10 @@ impl<R: Read + Seek> H264Player<R> {
         // Decode forward until we reach/pass the target PTS (or first frame after key).
         let mut last = None;
         while let Some(frame) = self.next_frame()? {
-            last = Some(frame.clone());
             if frame.pts_ms >= target_ms {
                 return Ok(Some(frame));
             }
+            last = Some(frame);
         }
         Ok(last)
     }
@@ -251,6 +251,42 @@ impl<R: Read + Seek> H264Player<R> {
             start_time.saturating_mul(1000) / u64::from(self.timescale)
         }
     }
+}
+
+/// Index by decode time, using the same time axis as mp4's sample reader.
+fn sync_sample_at(track: &mp4::Mp4Track, tick: u64) -> u32 {
+    let sample_count = track.sample_count().max(1);
+    if !track.trafs.is_empty() {
+        if track.default_sample_duration == 0 {
+            return 1;
+        }
+        let sample = (tick / u64::from(track.default_sample_duration))
+            .saturating_add(1)
+            .min(u64::from(sample_count)) as u32;
+        // Match the fragment start convention of mp4 0.14's sample reader.
+        let samples_per_fragment = (sample_count / track.trafs.len() as u32).max(1);
+        return (sample / samples_per_fragment * samples_per_fragment).max(1);
+    }
+
+    let tables = &track.trak.mdia.minf.stbl;
+    let mut sample = 1u32;
+    let mut elapsed = 0u64;
+    for entry in &tables.stts.entries {
+        let step = u64::from(entry.sample_delta);
+        let end = elapsed.saturating_add(u64::from(entry.sample_count) * step);
+        if tick < end {
+            sample = sample.saturating_add(((tick - elapsed) / step) as u32);
+            break;
+        }
+        elapsed = end;
+        sample = sample.saturating_add(entry.sample_count);
+    }
+    sample = sample.min(sample_count);
+
+    tables.stss.as_ref().map_or(sample, |keys| {
+        let index = keys.entries.partition_point(|&key| key <= sample);
+        index.checked_sub(1).map_or(1, |i| keys.entries[i].max(1))
+    })
 }
 
 fn is_hevc(fourcc: [u8; 4]) -> bool {
@@ -569,6 +605,51 @@ mod tests {
         assert!(frame.image.width >= 160);
         // Allow a little slack around the target.
         assert!(frame.pts_ms + 1500 >= mid || mid.saturating_sub(frame.pts_ms) < 1500);
+    }
+
+    #[test]
+    fn seek_reads_samples_near_the_target_keyframe() {
+        // Synthetic 4-second 64x64 fixture. GOPs start at 0, 1, 2 and 3 seconds.
+        static CLIP: &[u8] = include_bytes!("seek_test.mp4");
+        struct SeekTrace {
+            reject_before: Arc<std::sync::atomic::AtomicU64>,
+            early_reads: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl ByteSource for SeekTrace {
+            fn len(&self) -> u64 {
+                CLIP.len() as u64
+            }
+
+            fn read_at(&mut self, position: u64, out: &mut [u8]) -> Result<usize> {
+                if position < self.reject_before.load(Ordering::Relaxed) {
+                    self.early_reads.fetch_add(1, Ordering::Relaxed);
+                    return Err(VaultError::Catalog("seek reread an earlier GOP".into()));
+                }
+                let start = (position as usize).min(CLIP.len());
+                let count = out.len().min(CLIP.len() - start);
+                out[..count].copy_from_slice(&CLIP[start..start + count]);
+                Ok(count)
+            }
+        }
+
+        let reject_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let early_reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut player = open_source(
+            SeekTrace {
+                reject_before: Arc::clone(&reject_before),
+                early_reads: Arc::clone(&early_reads),
+            },
+            cancel,
+        )
+        .unwrap();
+        // GOP 3 starts after byte 8000. Earlier payloads must never be requested
+        // while locating the indexed keyframe.
+        reject_before.store(8000, Ordering::Relaxed);
+        let frame = player.seek_ms(3250).unwrap().expect("seek frame");
+        assert_eq!(frame.pts_ms, 3250);
+        assert_eq!(early_reads.load(Ordering::Relaxed), 0);
     }
 
     #[test]

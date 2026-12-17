@@ -1,19 +1,37 @@
 //! SQLCipher catalog (subset of Android Lite `Library` schema).
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 
 use crate::crypto::MasterKey;
 use crate::download::{enqueue_now_ms, DownloadRow, DownloadStatus};
 use crate::error::{Result, VaultError};
-use crate::media::MediaItem;
+use crate::media::{local_mime, MediaItem};
+use crate::source::SourceKind;
 use crate::viewport::{desktop_key, Viewport};
 
 /// Open SQLCipher database holding channels / media / downloads / viewport state.
 pub struct Catalog {
     conn: Connection,
+    source: Option<SourceKind>,
+    revoked: Option<Arc<AtomicBool>>,
+}
+
+/// A gallery collection within the currently open source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaScope {
+    Library,
+    Saved,
+    Offline,
 }
 
 /// Channel row used by the Sources / Library headers.
@@ -42,34 +60,91 @@ impl Catalog {
         if let Some(parent) = path.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path.as_ref()).map_err(VaultError::catalog)?;
-        apply_key(&conn, master)?;
-        let catalog = Self { conn };
+        Self::initialize(path.as_ref(), master, true)
+    }
+
+    pub fn open(path: impl AsRef<Path>, master: &MasterKey) -> Result<Self> {
+        Self::initialize(path.as_ref(), master, false)
+    }
+
+    fn initialize(path: &Path, master: &MasterKey, create: bool) -> Result<Self> {
+        let catalog = Self::open_connection(path, master, create, None)?;
+        catalog
+            .conn
+            .pragma_update(None, "journal_mode", "WAL")
+            .map_err(VaultError::catalog)?;
         catalog.migrate()?;
         Ok(catalog)
     }
 
-    pub fn open(path: impl AsRef<Path>, master: &MasterKey) -> Result<Self> {
-        if !path.as_ref().is_file() {
+    pub(crate) fn reopen(path: &Path, master: &MasterKey, source: SourceKind) -> Result<Self> {
+        Self::open_connection(path, master, false, Some(source))
+    }
+
+    fn open_connection(
+        path: &Path,
+        master: &MasterKey,
+        create: bool,
+        source: Option<SourceKind>,
+    ) -> Result<Self> {
+        if !create && !path.is_file() {
             return Err(VaultError::NotInitialized);
         }
-        let conn = Connection::open(path.as_ref()).map_err(VaultError::catalog)?;
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if create {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let conn = Connection::open_with_flags(path, flags).map_err(VaultError::catalog)?;
+        conn.busy_timeout(Duration::from_millis(1_500))
+            .map_err(VaultError::catalog)?;
         apply_key(&conn, master)?;
-        // Verify the key actually works.
-        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-            .map_err(|_| VaultError::WrongCredentials)?;
-        let catalog = Self { conn };
-        catalog.migrate()?;
-        Ok(catalog)
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(|error| match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase) => VaultError::WrongCredentials,
+            _ => VaultError::catalog(error),
+        })?;
+        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;")
+            .map_err(VaultError::catalog)?;
+        conn.create_scalar_function(
+            "gallery_contains",
+            2,
+            FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| {
+                let value = ctx.get::<String>(0)?;
+                let lowercase_query = ctx.get::<String>(1)?;
+                Ok(value.to_lowercase().contains(&lowercase_query))
+            },
+        )
+        .map_err(VaultError::catalog)?;
+        Ok(Self {
+            conn,
+            source,
+            revoked: None,
+        })
+    }
+
+    pub(crate) fn bind_scope(&mut self, source: SourceKind, revoked: Arc<AtomicBool>) {
+        self.source = Some(source);
+        self.revoked = Some(revoked);
+    }
+
+    fn check_unlocked(&self) -> Result<()> {
+        if self
+            .revoked
+            .as_ref()
+            .is_some_and(|revoked| revoked.load(Ordering::Acquire))
+        {
+            return Err(VaultError::Locked);
+        }
+        Ok(())
     }
 
     fn migrate(&self) -> Result<()> {
         self.conn
             .execute_batch(
                 "
-                PRAGMA temp_store=MEMORY;
-                PRAGMA foreign_keys=ON;
-
                 CREATE TABLE IF NOT EXISTS local_settings(
                     name TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -108,6 +183,7 @@ impl Catalog {
                 );
 
                 CREATE INDEX IF NOT EXISTS media_order ON media(channel, date DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS media_date_order ON media(date DESC, id DESC, channel DESC);
                 CREATE INDEX IF NOT EXISTS media_offline ON media(offline, channel, date DESC, id DESC);
 
                 CREATE TABLE IF NOT EXISTS downloads(
@@ -137,6 +213,14 @@ impl Catalog {
                     updated INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(channel, id)
                 );
+
+                CREATE INDEX IF NOT EXISTS media_favorites
+                    ON media_state(favorite, channel, id);
+                CREATE TRIGGER IF NOT EXISTS delete_media_state AFTER DELETE ON media
+                    BEGIN DELETE FROM media_state WHERE channel=old.channel AND id=old.id; END;
+                CREATE TRIGGER IF NOT EXISTS reset_media_state AFTER UPDATE OF revision ON media
+                    WHEN old.revision<>new.revision
+                    BEGIN DELETE FROM media_state WHERE channel=old.channel AND id=old.id; END;
 
                 CREATE TABLE IF NOT EXISTS viewports(
                     query_key TEXT PRIMARY KEY,
@@ -171,14 +255,13 @@ impl Catalog {
         }
         if !found {
             let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {decl}");
-            self.conn
-                .execute(&sql, [])
-                .map_err(VaultError::catalog)?;
+            self.conn.execute(&sql, []).map_err(VaultError::catalog)?;
         }
         Ok(())
     }
 
     pub fn set_setting(&self, name: &str, value: &str) -> Result<()> {
+        self.check_unlocked()?;
         if name.len() > 64 || value.len() > 16_384 {
             return Err(VaultError::Catalog("setting too large".into()));
         }
@@ -193,6 +276,7 @@ impl Catalog {
     }
 
     pub fn setting(&self, name: &str) -> Result<Option<String>> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
             .prepare("SELECT value FROM local_settings WHERE name=?1")
@@ -205,6 +289,7 @@ impl Catalog {
     }
 
     pub fn upsert_channel(&self, id: i64, title: &str, remote_key: &str) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute(
                 "INSERT INTO channels(id, title, remote_key) VALUES (?1, ?2, ?3)
@@ -217,18 +302,28 @@ impl Catalog {
     }
 
     pub fn channel_count(&self) -> Result<i64> {
+        self.check_unlocked()?;
         self.conn
-            .query_row("SELECT count(*) FROM channels", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM channels WHERE NOT ?1 OR remote_key<>'local'",
+                [self.source == Some(SourceKind::Tato)],
+                |r| r.get(0),
+            )
             .map_err(VaultError::catalog)
     }
 
     pub fn list_channels(&self) -> Result<Vec<ChannelRow>> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, remote_key FROM channels ORDER BY title COLLATE NOCASE, id")
+            .prepare(
+                "SELECT id, title, remote_key FROM channels
+                       WHERE NOT ?1 OR remote_key<>'local'
+                       ORDER BY title COLLATE NOCASE, id",
+            )
             .map_err(VaultError::catalog)?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([self.source == Some(SourceKind::Tato)], |row| {
                 Ok(ChannelRow {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -236,94 +331,338 @@ impl Catalog {
                 })
             })
             .map_err(VaultError::catalog)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(VaultError::catalog)?);
-        }
-        Ok(out)
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(VaultError::catalog)
+    }
+
+    fn tato_media_filter() -> &'static str {
+        "(NOT ?1 OR (
+            NOT EXISTS(SELECT 1 FROM channels c WHERE c.id=m.channel AND c.remote_key='local')
+            AND NOT (m.revision='' AND m.content_key LIKE 'import-%')
+        ))"
     }
 
     pub fn media_count(&self) -> Result<i64> {
+        self.check_unlocked()?;
+        let sql = format!(
+            "SELECT count(*) FROM media m WHERE {}",
+            Self::tato_media_filter()
+        );
         self.conn
-            .query_row("SELECT count(*) FROM media", [], |r| r.get(0))
+            .query_row(&sql, [self.source == Some(SourceKind::Tato)], |r| r.get(0))
             .map_err(VaultError::catalog)
     }
 
     pub fn download_count(&self) -> Result<i64> {
+        self.check_unlocked()?;
         self.conn
             .query_row("SELECT count(*) FROM downloads", [], |r| r.get(0))
             .map_err(VaultError::catalog)
     }
 
+    fn scope_filter(scope: MediaScope) -> &'static str {
+        match scope {
+            MediaScope::Library => "1",
+            MediaScope::Saved => {
+                "EXISTS(SELECT 1 FROM media_state s WHERE
+                s.channel=m.channel AND s.id=m.id AND s.revision=m.revision AND s.favorite=1)"
+            }
+            MediaScope::Offline => "m.offline=1",
+        }
+    }
+
+    fn count_scope(&self, scope: MediaScope) -> Result<i64> {
+        let sql = format!(
+            "SELECT count(*) FROM media m WHERE {} AND {}",
+            Self::scope_filter(scope),
+            Self::tato_media_filter()
+        );
+        self.conn
+            .query_row(&sql, [self.source == Some(SourceKind::Tato)], |r| r.get(0))
+            .map_err(VaultError::catalog)
+    }
+
     pub fn favorite_count(&self) -> Result<i64> {
+        self.check_unlocked()?;
+        self.count_scope(MediaScope::Saved)
+    }
+
+    pub fn offline_count(&self) -> Result<i64> {
+        self.check_unlocked()?;
+        self.count_scope(MediaScope::Offline)
+    }
+
+    fn collection_filter(scope: MediaScope) -> String {
+        format!(
+            "{} AND {}
+             AND (m.mime LIKE 'video/%' OR (NOT ?2 AND m.mime LIKE 'image/%'))
+             AND (?3='' OR gallery_contains(m.name, ?3))",
+            Self::tato_media_filter(),
+            Self::scope_filter(scope),
+        )
+    }
+
+    pub fn count_media(&self, scope: MediaScope, query: &str, videos_only: bool) -> Result<i64> {
+        self.check_unlocked()?;
+        let sql = format!(
+            "SELECT count(*) FROM media m WHERE {}",
+            Self::collection_filter(scope)
+        );
         self.conn
             .query_row(
-                "SELECT count(*) FROM media_state WHERE favorite=1",
-                [],
-                |r| r.get(0),
+                &sql,
+                params![
+                    self.source == Some(SourceKind::Tato),
+                    videos_only,
+                    query.trim().to_lowercase()
+                ],
+                |row| row.get(0),
             )
             .map_err(VaultError::catalog)
     }
 
-    /// Stub media row for local import.
-    pub fn insert_media_stub(
+    pub fn media_position(
         &self,
+        scope: MediaScope,
+        query: &str,
+        videos_only: bool,
         channel: i64,
-        content_key: &str,
-        name: &str,
-        size: i64,
-    ) -> Result<()> {
-        let now = now_ms() / 1000;
-        let next_id: i64 = self
-            .conn
+        id: i64,
+    ) -> Result<Option<i64>> {
+        self.check_unlocked()?;
+        let sql = format!(
+            "WITH matching AS (SELECT m.date,m.id,m.channel FROM media m WHERE {})
+             SELECT (SELECT count(*) FROM matching WHERE (date,id,channel) > (target.date,target.id,target.channel))
+             FROM matching target WHERE target.channel=?4 AND target.id=?5",
+            Self::collection_filter(scope),
+        );
+        self.conn
             .query_row(
-                "SELECT COALESCE(MAX(id), 0) + 1 FROM media WHERE channel=?1",
-                params![channel],
-                |r| r.get(0),
+                &sql,
+                params![
+                    self.source == Some(SourceKind::Tato),
+                    videos_only,
+                    query.trim().to_lowercase(),
+                    channel,
+                    id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(VaultError::catalog)
+    }
+
+    /// Filter the full collection in SQL and return an ordered page.
+    pub fn query_media(
+        &self,
+        scope: MediaScope,
+        query: &str,
+        videos_only: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MediaItem>> {
+        self.check_unlocked()?;
+        if limit <= 0 || offset < 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT m.id,m.channel,m.name,m.mime,m.size,m.date,m.width,m.height,m.duration,m.revision,m.content_key
+             FROM media m
+             WHERE {}
+             ORDER BY m.date DESC, m.id DESC, m.channel DESC LIMIT ?4 OFFSET ?5",
+            Self::collection_filter(scope),
+        );
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql)
+            .map_err(VaultError::catalog)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    self.source == Some(SourceKind::Tato),
+                    videos_only,
+                    query.trim().to_lowercase(),
+                    limit,
+                    offset
+                ],
+                map_media_row,
             )
             .map_err(VaultError::catalog)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(VaultError::catalog)
+    }
+
+    pub fn favorite(&self, item: &MediaItem) -> Result<bool> {
+        self.check_unlocked()?;
+        self.conn
+            .query_row(
+                "SELECT favorite FROM media_state WHERE channel=?1 AND id=?2 AND revision=?3",
+                params![item.channel, item.id, item.revision],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|flag| flag.unwrap_or(false))
+            .map_err(VaultError::catalog)
+    }
+
+    pub fn set_favorite(&self, item: &MediaItem, favorite: bool) -> Result<()> {
+        self.check_unlocked()?;
+        self.conn.execute(
+            "INSERT INTO media_state(channel,id,revision,favorite,updated)
+             SELECT channel,id,revision,?4,?5 FROM media WHERE channel=?1 AND id=?2 AND revision=?3
+             ON CONFLICT(channel,id) DO UPDATE SET revision=excluded.revision, favorite=excluded.favorite,
+                 position_ms=CASE WHEN media_state.revision=excluded.revision THEN media_state.position_ms ELSE 0 END,
+                 updated=excluded.updated",
+            params![item.channel, item.id, item.revision, favorite, now_ms()],
+        ).map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn playback_position(&self, item: &MediaItem) -> Result<Option<u64>> {
+        self.check_unlocked()?;
+        self.conn.query_row(
+            "SELECT position_ms FROM media_state WHERE channel=?1 AND id=?2 AND revision=?3 AND position_ms>0",
+            params![item.channel, item.id, item.revision], |row| row.get::<_, u64>(0)
+        ).optional().map_err(VaultError::catalog)
+    }
+
+    pub fn save_playback_position(&self, item: &MediaItem, position: Option<u64>) -> Result<()> {
+        self.check_unlocked()?;
+        self.conn.execute(
+            "INSERT INTO media_state(channel,id,revision,position_ms,updated)
+             SELECT channel,id,revision,?4,?5 FROM media WHERE channel=?1 AND id=?2 AND revision=?3
+             ON CONFLICT(channel,id) DO UPDATE SET revision=excluded.revision, position_ms=excluded.position_ms,
+                 favorite=CASE WHEN media_state.revision=excluded.revision THEN media_state.favorite ELSE 0 END,
+                 updated=excluded.updated",
+            params![item.channel, item.id, item.revision, position.unwrap_or(0).min(i64::MAX as u64) as i64, now_ms()],
+        ).map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    /// The display identity is stored locally and checked before using an existing library.
+    pub fn verify_tato_account(&self, account: &str) -> Result<()> {
+        self.check_unlocked()?;
+        match self.setting("tato_account")? {
+            Some(current) if !account.is_empty() && current == account => Ok(()),
+            Some(_) => Err(VaultError::Catalog(
+                "Tato account differs from the account bound to this library".into(),
+            )),
+            None => Err(VaultError::Catalog(
+                "This Tato library has no verified account".into(),
+            )),
+        }
+    }
+
+    pub fn bind_tato_account(&self, account: &str) -> Result<()> {
+        self.check_unlocked()?;
+        if self.source == Some(SourceKind::Local) || account.is_empty() {
+            return Err(VaultError::Catalog(
+                "Cannot bind a Tato account to this library".into(),
+            ));
+        }
         self.conn
             .execute(
-                "INSERT INTO media(id, channel, name, mime, size, date, content_key, offline)
-                 VALUES (?1, ?2, ?3, 'application/octet-stream', ?4, ?5, ?6, 1)
-                 ON CONFLICT(channel, id) DO UPDATE SET
-                   name=excluded.name,
-                   size=excluded.size,
-                   content_key=excluded.content_key,
-                   offline=1",
-                params![next_id, channel, name, size, now, content_key],
+                "INSERT INTO local_settings(name,value)
+             SELECT 'tato_account', ?1
+             WHERE NOT EXISTS(SELECT 1 FROM channels WHERE remote_key<>'local')
+               AND NOT EXISTS(SELECT 1 FROM media WHERE revision<>'' OR content_key NOT LIKE 'import-%')
+             ON CONFLICT(name) DO NOTHING",
+                [account],
             )
             .map_err(VaultError::catalog)?;
-        Ok(())
+        self.verify_tato_account(account)
     }
 
     /// Ensure a channel exists for an IPC remote key; returns the integer catalog id.
     pub fn ensure_channel(&self, remote_key: &str, title: &str) -> Result<i64> {
+        self.check_unlocked()?;
         if remote_key.is_empty() {
             return Err(VaultError::Catalog("remote_key required".into()));
         }
-        if let Some(id) = self.channel_id_for_remote(remote_key)? {
-            self.upsert_channel(id, title, remote_key)?;
-            return Ok(id);
-        }
-        let next_id: i64 = self
-            .conn
+        self.conn
             .query_row(
-                "SELECT COALESCE(MAX(id), 0) + 1 FROM channels",
+                "INSERT INTO channels(title,remote_key) VALUES (?2,?1)
+             ON CONFLICT(remote_key) WHERE remote_key<>'' DO UPDATE SET title=excluded.title
+             RETURNING id",
+                params![remote_key, title],
+                |row| row.get(0),
+            )
+            .map_err(VaultError::catalog)
+    }
+
+    pub(crate) fn insert_local_media(&self, item: &MediaItem) -> Result<i64> {
+        self.check_unlocked()?;
+        self.conn
+            .query_row(
+                "INSERT INTO media(id,channel,name,mime,size,date,revision,content_key,offline)
+             SELECT COALESCE(MAX(id),0)+1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1
+             FROM media WHERE channel=?1 RETURNING id",
+                params![
+                    item.channel,
+                    item.name,
+                    item.mime,
+                    item.size as i64,
+                    item.date,
+                    item.revision,
+                    item.content_key
+                ],
+                |row| row.get(0),
+            )
+            .map_err(VaultError::catalog)
+    }
+
+    /// Copy the original desktop import rows once. Ciphertext remains readable
+    /// from its original path so activating the new scope doesn't rewrite albums.
+    pub(crate) fn migrate_legacy_local(&self, legacy: &Self) -> Result<()> {
+        self.check_unlocked()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(VaultError::catalog)?;
+        let done = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_settings WHERE name='legacy_local_migrated')",
                 [],
-                |r| r.get(0),
+                |row| row.get::<_, bool>(0),
             )
             .map_err(VaultError::catalog)?;
-        self.upsert_channel(next_id, title, remote_key)?;
-        Ok(next_id)
+        if !done {
+            let mut stmt = legacy.conn.prepare(
+                "SELECT id,channel,name,mime,size,date,width,height,duration,revision,content_key
+                 FROM media WHERE revision='' AND content_key LIKE 'import-%' ORDER BY channel,id",
+            ).map_err(VaultError::catalog)?;
+            let items = stmt
+                .query_map([], map_media_row)
+                .map_err(VaultError::catalog)?;
+            for item in items {
+                let item = item.map_err(VaultError::catalog)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO channels(id,title,remote_key) VALUES (?1,'On this device',?2)",
+                    params![item.channel, format!("local-legacy-{}", item.channel)],
+                ).map_err(VaultError::catalog)?;
+                let mime = local_mime(&item.name).unwrap_or("application/octet-stream");
+                tx.execute(
+                    "INSERT OR IGNORE INTO media(id,channel,name,mime,size,date,revision,content_key,offline)
+                     VALUES (?1,?2,?3,?4,?5,?6,'',?7,1)",
+                    params![item.id,item.channel,item.name,mime,item.size as i64,item.date,item.content_key],
+                ).map_err(VaultError::catalog)?;
+            }
+            tx.execute(
+                "INSERT INTO local_settings(name,value) VALUES ('legacy_local_migrated','1')",
+                [],
+            )
+            .map_err(VaultError::catalog)?;
+        }
+        tx.commit().map_err(VaultError::catalog)
     }
 
     pub fn channel_id_for_remote(&self, remote_key: &str) -> Result<Option<i64>> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
             .prepare("SELECT id FROM channels WHERE remote_key=?1 LIMIT 1")
             .map_err(VaultError::catalog)?;
-        let mut rows = stmt.query(params![remote_key]).map_err(VaultError::catalog)?;
+        let mut rows = stmt
+            .query(params![remote_key])
+            .map_err(VaultError::catalog)?;
         match rows.next().map_err(VaultError::catalog)? {
             Some(row) => Ok(Some(row.get(0).map_err(VaultError::catalog)?)),
             None => Ok(None),
@@ -331,6 +670,7 @@ impl Catalog {
     }
 
     pub fn upsert_media(&self, item: &MediaItem) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute(
                 "INSERT INTO media(id, channel, name, mime, size, date, width, height, duration, revision, content_key, offline)
@@ -343,6 +683,7 @@ impl Catalog {
                    width=excluded.width,
                    height=excluded.height,
                    duration=excluded.duration,
+                   offline=CASE WHEN media.revision=excluded.revision THEN media.offline ELSE 0 END,
                    revision=excluded.revision,
                    content_key=excluded.content_key",
                 params![
@@ -368,6 +709,7 @@ impl Catalog {
     /// Incomplete history resumes from `cursor`. Completed channels start (or
     /// resume) an incremental scan from the newest edge down to `floor`.
     pub fn begin_sync(&self, channel: i64) -> Result<SyncCursor> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
             .prepare(
@@ -429,14 +771,14 @@ impl Catalog {
         next: Option<i64>,
         page_newest: i64,
     ) -> Result<bool> {
+        self.check_unlocked()?;
         let next_id = next.unwrap_or(-1);
         if next_id == 0 || (scan.cursor > 0 && next_id >= scan.cursor) {
             return Err(VaultError::Catalog(
                 "catalogue cursor did not advance; sync again".into(),
             ));
         }
-        let done = next_id < 0
-            || (scan.incremental && scan.floor > 0 && next_id <= scan.floor);
+        let done = next_id < 0 || (scan.incremental && scan.floor > 0 && next_id <= scan.floor);
         let top = scan.top.max(page_newest);
         self.conn
             .execute("BEGIN IMMEDIATE", [])
@@ -496,6 +838,7 @@ impl Catalog {
     }
 
     pub fn list_media(&self, channel: Option<i64>, limit: i64) -> Result<Vec<MediaItem>> {
+        self.check_unlocked()?;
         let limit = limit.clamp(1, 10_000);
         let mut out = Vec::new();
         if let Some(ch) = channel {
@@ -533,6 +876,7 @@ impl Catalog {
     }
 
     pub fn get_media(&self, channel: i64, id: i64) -> Result<Option<MediaItem>> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
             .prepare(
@@ -550,11 +894,10 @@ impl Catalog {
     }
 
     pub fn is_offline(&self, item: &MediaItem) -> Result<bool> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT offline FROM media WHERE channel=?1 AND id=?2 AND revision=?3",
-            )
+            .prepare("SELECT offline FROM media WHERE channel=?1 AND id=?2 AND revision=?3")
             .map_err(VaultError::catalog)?;
         let mut rows = stmt
             .query(params![item.channel, item.id, item.revision])
@@ -566,6 +909,7 @@ impl Catalog {
     }
 
     pub fn set_offline(&self, item: &MediaItem, value: bool) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute(
                 "UPDATE media SET offline=?1 WHERE channel=?2 AND id=?3 AND revision=?4",
@@ -577,11 +921,18 @@ impl Catalog {
 
     /// Enqueue items for offline download (Android `Library.enqueueSelection`, limit 1000).
     pub fn enqueue_downloads(&self, items: &[MediaItem]) -> Result<usize> {
+        self.check_unlocked()?;
         const LIMIT: i64 = 1000;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(VaultError::catalog)?;
         let total: i64 = self.download_count()?;
         let mut current = Vec::new();
+        let mut selected_ids = std::collections::HashSet::new();
         let mut added_new = 0i64;
         for selected in items {
+            if selected_ids.contains(&(selected.channel, selected.id)) {
+                continue;
+            }
             let Some(item) = self.get_media(selected.channel, selected.id)? else {
                 continue;
             };
@@ -591,6 +942,7 @@ impl Catalog {
             if self.get_download(item.channel, item.id)?.is_none() {
                 added_new += 1;
             }
+            selected_ids.insert((item.channel, item.id));
             current.push(item);
         }
         if total + added_new > LIMIT {
@@ -600,23 +952,24 @@ impl Catalog {
         }
         let mut now = enqueue_now_ms();
         for item in &current {
-            self.conn
-                .execute(
-                    "INSERT INTO downloads(channel, id, added, revision, status, progress, error)
+            tx.execute(
+                "INSERT INTO downloads(channel, id, added, revision, status, progress, error)
                      VALUES (?1, ?2, ?3, ?4, 'queued', 0, '')
                      ON CONFLICT(channel, id) DO UPDATE SET
                        status=CASE WHEN downloads.status='running' THEN 'running' ELSE 'queued' END,
-                       error='',
-                       revision=excluded.revision",
-                    params![item.channel, item.id, now, item.revision],
-                )
-                .map_err(VaultError::catalog)?;
+                       error=''",
+                params![item.channel, item.id, now, item.revision],
+            )
+            .map_err(VaultError::catalog)?;
             now += 1;
         }
+        self.check_unlocked()?;
+        tx.commit().map_err(VaultError::catalog)?;
         Ok(current.len())
     }
 
     pub fn get_download(&self, channel: i64, id: i64) -> Result<Option<DownloadRow>> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
             .prepare(
@@ -637,6 +990,7 @@ impl Catalog {
     }
 
     pub fn list_downloads(&self, limit: i64, offset: i64) -> Result<Vec<DownloadRow>> {
+        self.check_unlocked()?;
         let limit = limit.clamp(1, 1000);
         let offset = offset.max(0);
         let mut stmt = self
@@ -666,6 +1020,7 @@ impl Catalog {
     }
 
     pub fn download_summary(&self) -> Result<(i64, i64, u64)> {
+        self.check_unlocked()?;
         self.conn
             .query_row(
                 "SELECT count(*),
@@ -679,6 +1034,7 @@ impl Catalog {
     }
 
     pub fn next_download(&self) -> Result<Option<DownloadRow>> {
+        self.check_unlocked()?;
         let mut stmt = self
             .conn
             .prepare(
@@ -699,6 +1055,7 @@ impl Catalog {
     }
 
     pub fn reset_running_downloads(&self) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute(
                 "UPDATE downloads SET status='queued' WHERE status='running'",
@@ -714,11 +1071,8 @@ impl Catalog {
         to: DownloadStatus,
         _clear_error: &str,
     ) -> Result<()> {
-        let placeholders = from
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
+        self.check_unlocked()?;
+        let placeholders = from.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         // Resume clears errors; pause leaves prior error text alone only for error→paused N/A.
         let sql = format!(
             "UPDATE downloads SET status=?1, error=CASE WHEN ?1='queued' THEN '' ELSE error END
@@ -742,6 +1096,7 @@ impl Catalog {
         error: Option<&str>,
         progress: Option<u64>,
     ) -> Result<()> {
+        self.check_unlocked()?;
         match (error, progress) {
             (Some(err), Some(prog)) => {
                 self.conn
@@ -781,6 +1136,7 @@ impl Catalog {
     }
 
     pub fn set_download_revision(&self, channel: i64, id: i64, revision: &str) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute(
                 "UPDATE downloads SET revision=?1 WHERE channel=?2 AND id=?3",
@@ -798,6 +1154,7 @@ impl Catalog {
         revision: &str,
         progress: u64,
     ) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute(
                 "UPDATE downloads SET progress=?1
@@ -809,6 +1166,7 @@ impl Catalog {
     }
 
     pub fn delete_download(&self, channel: i64, id: i64) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute(
                 "DELETE FROM downloads WHERE channel=?1 AND id=?2",
@@ -818,17 +1176,33 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn delete_download_added(&self, channel: i64, id: i64, added: i64) -> Result<()> {
-        self.conn
+    pub(crate) fn finish_download(&self, item: &MediaItem, added: i64) -> Result<bool> {
+        self.check_unlocked()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(VaultError::catalog)?;
+        let updated = tx
             .execute(
-                "DELETE FROM downloads WHERE channel=?1 AND id=?2 AND added=?3",
-                params![channel, id, added],
+                "UPDATE media SET offline=1 WHERE channel=?1 AND id=?2 AND revision=?3
+             AND EXISTS(SELECT 1 FROM downloads WHERE channel=?1 AND id=?2 AND revision=?3
+                        AND added=?4 AND status='running' AND progress>=media.size)",
+                params![item.channel, item.id, item.revision, added],
             )
             .map_err(VaultError::catalog)?;
-        Ok(())
+        if updated == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM downloads WHERE channel=?1 AND id=?2 AND revision=?3 AND added=?4",
+            params![item.channel, item.id, item.revision, added],
+        )
+        .map_err(VaultError::catalog)?;
+        self.check_unlocked()?;
+        tx.commit().map_err(VaultError::catalog)?;
+        Ok(true)
     }
 
     pub fn clear_downloads(&self) -> Result<()> {
+        self.check_unlocked()?;
         self.conn
             .execute("DELETE FROM downloads", [])
             .map_err(VaultError::catalog)?;
@@ -837,6 +1211,7 @@ impl Catalog {
 
     /// Move one row to the front of the priority order (Android `prioritizeDownload`).
     pub fn prioritize_download(&self, channel: i64, id: i64) -> Result<bool> {
+        self.check_unlocked()?;
         let exists: bool = self
             .conn
             .query_row(
@@ -900,6 +1275,7 @@ impl Catalog {
         position: i64,
         top: i64,
     ) -> Result<()> {
+        self.check_unlocked()?;
         if query_key.is_empty() || position < 0 {
             return Ok(());
         }
@@ -934,6 +1310,7 @@ impl Catalog {
     }
 
     pub fn viewport(&self, query_key: &str) -> Result<Option<Viewport>> {
+        self.check_unlocked()?;
         let scoped = desktop_key(query_key);
         let mut stmt = self
             .conn
@@ -963,7 +1340,7 @@ fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
         channel: row.get(1)?,
         name: row.get(2)?,
         mime: row.get(3)?,
-        size: row.get::<_, i64>(4)? as u64,
+        size: row.get::<_, i64>(4)?.max(0) as u64,
         date: row.get(5)?,
         width: row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0) as u32,
         height: row.get::<_, Option<i64>>(7)?.unwrap_or(0).max(0) as u32,
@@ -1002,7 +1379,123 @@ fn apply_key(conn: &Connection, master: &MasterKey) -> Result<()> {
     let hex = master.sqlcipher_hex();
     let pragma = format!("PRAGMA key = \"x'{hex}'\"");
     conn.execute_batch(&pragma).map_err(VaultError::catalog)?;
-    // Prefer WAL when the VFS supports it; ignore failure on exotic setups.
-    let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
     Ok(())
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    fn temporary_catalog() -> Catalog {
+        let conn = Connection::open_in_memory().unwrap();
+        let catalog = Catalog {
+            conn,
+            source: Some(SourceKind::Tato),
+            revoked: None,
+        };
+        catalog
+            .conn
+            .create_scalar_function(
+                "gallery_contains",
+                2,
+                FunctionFlags::SQLITE_DETERMINISTIC,
+                |ctx| {
+                    let value = ctx.get::<String>(0)?;
+                    let query = ctx.get::<String>(1)?;
+                    Ok(value.to_lowercase().contains(&query))
+                },
+            )
+            .unwrap();
+        catalog.migrate().unwrap();
+        catalog
+    }
+
+    #[test]
+    fn catalogue_pages_filter_before_limit_and_preserve_revision_state() {
+        let catalog = temporary_catalog();
+        catalog.bind_tato_account("account-a").unwrap();
+        let channel = catalog.ensure_channel("tato9", "Channel 9").unwrap();
+        let mut sought = MediaItem {
+            id: 1,
+            channel,
+            name: "VÍDEO Único.mp4".into(),
+            mime: "video/mp4".into(),
+            size: 128,
+            date: 1,
+            width: 320,
+            height: 240,
+            duration: 8,
+            revision: "revision-1".into(),
+            content_key: String::new(),
+        };
+        catalog.upsert_media(&sought).unwrap();
+        let latest_image = MediaItem {
+            id: 2,
+            name: "other.jpg".into(),
+            mime: "image/jpeg".into(),
+            date: 2,
+            ..sought.clone()
+        };
+        catalog.upsert_media(&latest_image).unwrap();
+        assert_eq!(
+            catalog.count_media(MediaScope::Library, "", false).unwrap(),
+            2
+        );
+        assert_eq!(
+            catalog
+                .query_media(MediaScope::Library, "", false, 1, 0)
+                .unwrap(),
+            vec![latest_image]
+        );
+        assert_eq!(
+            catalog
+                .query_media(MediaScope::Library, " VÍDEO úNICO ", true, 1, 0)
+                .unwrap(),
+            vec![sought.clone()]
+        );
+        assert_eq!(
+            catalog
+                .media_position(MediaScope::Library, "", false, channel, 1)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            catalog
+                .media_position(MediaScope::Library, "", true, channel, 1)
+                .unwrap(),
+            Some(0)
+        );
+
+        catalog.set_favorite(&sought, true).unwrap();
+        catalog.save_playback_position(&sought, Some(1500)).unwrap();
+        catalog.set_offline(&sought, true).unwrap();
+        assert_eq!(
+            catalog
+                .query_media(MediaScope::Saved, "", false, 5, 0)
+                .unwrap(),
+            vec![sought.clone()]
+        );
+        assert_eq!(catalog.playback_position(&sought).unwrap(), Some(1500));
+        let stale = sought.clone();
+        sought.revision = "revision-2".into();
+        catalog.upsert_media(&sought).unwrap();
+        catalog.set_favorite(&stale, true).unwrap();
+        assert!(!catalog.favorite(&sought).unwrap());
+        assert!(!catalog.is_offline(&sought).unwrap());
+        assert_eq!(catalog.playback_position(&sought).unwrap(), None);
+        assert_eq!(catalog.offline_count().unwrap(), 0);
+        assert_eq!(catalog.favorite_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn catalogue_binding_rejects_switches_and_unverified_legacy_channels() {
+        let catalog = temporary_catalog();
+        catalog.bind_tato_account("account-a").unwrap();
+        assert!(catalog.bind_tato_account("account-b").is_err());
+        assert!(catalog.verify_tato_account("account-a").is_ok());
+
+        let no_identity = temporary_catalog();
+        no_identity.ensure_channel("tato9", "Channel 9").unwrap();
+        assert!(no_identity.bind_tato_account("account-a").is_err());
+    }
 }

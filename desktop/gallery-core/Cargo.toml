@@ -27,12 +27,14 @@ png = { workspace = true }
 openh264 = { workspace = true }
 mp4 = { workspace = true }
 
-# OS HEVC only. These crates do not open sockets; Media Foundation is started
-# with MFSTARTUP_NOSOCKET and GStreamer is fed from an in-memory appsrc.
+# Native A/V playback and HEVC frame extraction. Media Foundation starts with
+# MFSTARTUP_NOSOCKET and GStreamer receives bytes from an in-memory appsrc.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "implement",
     "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
 ] }

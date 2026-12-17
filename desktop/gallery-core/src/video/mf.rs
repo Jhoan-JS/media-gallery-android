@@ -13,7 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
 use windows::Win32::Foundation::{
@@ -119,7 +119,7 @@ impl<R: Read + Seek> Backend<R> {
             len: AtomicU64::new(len),
         });
         let istream: IStream = VaultStream {
-            plain: Arc::clone(&plain),
+            input: StreamInput::Prefix(Arc::clone(&plain)),
             cancel: Arc::clone(&cancel),
             last_error: Arc::clone(&last_error),
         }
@@ -446,10 +446,7 @@ fn startup(fourcc: [u8; 4]) -> Result<MfSession> {
             }
             return Err(map_mf(fourcc, err));
         }
-        Ok(MfSession {
-            started: true,
-            com,
-        })
+        Ok(MfSession { started: true, com })
     }
 }
 
@@ -784,9 +781,29 @@ impl Drop for MemFile {
 /// Decrypted MP4 kept in RAM. Media Foundation may read it from a worker thread.
 #[implement(IStream)]
 struct VaultStream {
-    plain: Arc<SharedPlain>,
+    input: StreamInput,
     cancel: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+}
+
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+enum StreamInput {
+    Prefix(Arc<SharedPlain>),
+    Source {
+        reader: Mutex<Box<dyn ReadSeek>>,
+        length: u64,
+    },
+}
+
+impl StreamInput {
+    fn length(&self) -> u64 {
+        match self {
+            Self::Prefix(plain) => plain.len.load(Ordering::Acquire),
+            Self::Source { length, .. } => *length,
+        }
+    }
 }
 
 impl VaultStream {
@@ -807,31 +824,67 @@ impl ISequentialStream_Impl for VaultStream_Impl {
         if pv.is_null() {
             return E_POINTER;
         }
-        let Ok(mut file) = stream.plain.file.lock() else {
-            return stream.fail("decrypted clip lock was poisoned".into());
-        };
-        let len = stream.plain.len.load(Ordering::Acquire);
-        let pos = file.pos;
-        if pos >= len || cb == 0 {
+        if cb == 0 {
             if !pcbread.is_null() {
                 unsafe { *pcbread = 0 };
             }
-            return S_FALSE;
+            return S_OK;
         }
-        let want = u64::from(cb).min(len - pos) as usize;
-        let start = pos as usize;
-        let end = start + want;
-        if end > file.bytes.len() {
-            return stream.fail("read past the decrypted clip".into());
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(file.bytes[start..end].as_ptr(), pv as *mut u8, want);
-        }
-        file.pos = pos + want as u64;
+        let requested = cb as usize;
+        let count = match &stream.input {
+            StreamInput::Prefix(plain) => {
+                let Ok(mut file) = plain.file.lock() else {
+                    return stream.fail("decrypted clip lock was poisoned".into());
+                };
+                let len = stream.input.length().min(file.bytes.len() as u64);
+                let start = file.pos.min(len) as usize;
+                let want = requested.min(len as usize - start);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(file.bytes[start..].as_ptr(), pv.cast(), want)
+                };
+                file.pos += want as u64;
+                want
+            }
+            StreamInput::Source { reader, .. } => {
+                let Ok(mut reader) = reader.lock() else {
+                    return stream.fail("media reader lock was poisoned".into());
+                };
+                // IStream's destination can be uninitialized COM memory. Read into
+                // an initialized buffer, then copy only the bytes that arrived.
+                let mut scratch =
+                    Zeroizing::new(vec![0; requested.min(crate::CHUNK_BYTES as usize)]);
+                let mut count = 0;
+                while count < requested && !stream.cancel.load(Ordering::Acquire) {
+                    let want = scratch.len().min(requested - count);
+                    match reader.read(&mut scratch[..want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    scratch.as_ptr(),
+                                    pv.cast::<u8>().add(count),
+                                    n,
+                                )
+                            };
+                            count += n;
+                        }
+                        Err(err) => return stream.fail(err.to_string()),
+                    }
+                }
+                if stream.cancel.load(Ordering::Acquire) {
+                    return stream.fail("viewer closed".into());
+                }
+                count
+            }
+        };
         if !pcbread.is_null() {
-            unsafe { *pcbread = want as u32 };
+            unsafe { *pcbread = count as u32 };
         }
-        S_OK
+        if count == requested {
+            S_OK
+        } else {
+            S_FALSE
+        }
     }
 
     fn Write(&self, _pv: *const core::ffi::c_void, _cb: u32, _pcbwritten: *mut u32) -> HRESULT {
@@ -847,25 +900,48 @@ impl IStream_Impl for VaultStream_Impl {
         plibnewposition: *mut u64,
     ) -> windows::core::Result<()> {
         let stream = &self.this;
-        let Ok(mut file) = stream.plain.file.lock() else {
-            return Err(E_FAIL.into());
+        let next = match &stream.input {
+            StreamInput::Prefix(plain) => {
+                let Ok(mut file) = plain.file.lock() else {
+                    return Err(E_FAIL.into());
+                };
+                let len = stream.input.length();
+                let base = if dworigin == STREAM_SEEK_SET {
+                    0
+                } else if dworigin == STREAM_SEEK_CUR {
+                    i128::from(file.pos)
+                } else if dworigin == STREAM_SEEK_END {
+                    i128::from(len)
+                } else {
+                    return Err(E_INVALIDARG.into());
+                };
+                let next = u64::try_from(base + i128::from(dlibmove))
+                    .map_err(|_| windows::core::Error::from(E_INVALIDARG))?
+                    .min(len);
+                file.pos = next;
+                next
+            }
+            StreamInput::Source { reader, .. } => {
+                let from = if dworigin == STREAM_SEEK_SET {
+                    SeekFrom::Start(
+                        u64::try_from(dlibmove)
+                            .map_err(|_| windows::core::Error::from(E_INVALIDARG))?,
+                    )
+                } else if dworigin == STREAM_SEEK_CUR {
+                    SeekFrom::Current(dlibmove)
+                } else if dworigin == STREAM_SEEK_END {
+                    SeekFrom::End(dlibmove)
+                } else {
+                    return Err(E_INVALIDARG.into());
+                };
+                let mut reader = reader
+                    .lock()
+                    .map_err(|_| windows::core::Error::from(E_FAIL))?;
+                reader
+                    .seek(from)
+                    .map_err(|err| windows::core::Error::from(stream.fail(err.to_string())))?
+            }
         };
-        let len = stream.plain.len.load(Ordering::Acquire);
-        let base = if dworigin == STREAM_SEEK_SET {
-            0i128
-        } else if dworigin == STREAM_SEEK_CUR {
-            file.pos as i128
-        } else if dworigin == STREAM_SEEK_END {
-            len as i128
-        } else {
-            return Err(E_INVALIDARG.into());
-        };
-        let next = base.saturating_add(dlibmove as i128);
-        if next < 0 {
-            return Err(E_INVALIDARG.into());
-        }
-        let next = (next as u64).min(len);
-        file.pos = next;
         if !plibnewposition.is_null() {
             unsafe { *plibnewposition = next };
         }
@@ -916,7 +992,7 @@ impl IStream_Impl for VaultStream_Impl {
         if pstatstg.is_null() {
             return Err(E_POINTER.into());
         }
-        let len = self.this.plain.len.load(Ordering::Acquire);
+        let len = self.this.input.length();
         unsafe {
             *pstatstg = STATSTG {
                 r#type: STGTY_STREAM.0 as u32,
@@ -931,6 +1007,10 @@ impl IStream_Impl for VaultStream_Impl {
         Err(E_NOTIMPL.into())
     }
 }
+
+#[path = "mf_playback.rs"]
+mod playback;
+pub(in crate::video) use playback::Native;
 
 #[cfg(test)]
 mod tests {
@@ -1020,7 +1100,7 @@ mod tests {
             len: AtomicU64::new(64 * 1024),
         });
         let istream: IStream = VaultStream {
-            plain: Arc::clone(&plain),
+            input: StreamInput::Prefix(Arc::clone(&plain)),
             cancel: Arc::clone(&cancel),
             last_error: Arc::clone(&last_error),
         }

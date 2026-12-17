@@ -305,9 +305,7 @@ impl DownloadQueue {
                     &next.revision,
                     next.progress,
                 )?;
-                vault
-                    .catalog()
-                    .delete_download(next.channel, next.id)?;
+                vault.catalog().delete_download(next.channel, next.id)?;
                 return Ok(StepOutcome::Continue);
             };
 
@@ -322,7 +320,7 @@ impl DownloadQueue {
                 )?;
             }
 
-            let complete = if item.revision == next.revision {
+            let mut complete = if item.revision == next.revision {
                 resume_bytes(next.progress, item.size)
             } else {
                 0
@@ -332,8 +330,14 @@ impl DownloadQueue {
             } else {
                 (complete / u64::from(CHUNK_BYTES)) as u32
             };
-            if vault.catalog().is_offline(&item)? {
+            if vault.verify_offline(&item)? {
                 next_chunk = item.chunks();
+                complete = item.size;
+            } else if let Some(missing) = (0..next_chunk)
+                .find(|&index| !vault.has_pinned_chunk(&vault.media_chunk_id(&item, index)))
+            {
+                next_chunk = missing;
+                complete = u64::from(missing) * u64::from(CHUNK_BYTES);
             }
 
             vault.catalog().set_download_status(
@@ -343,11 +347,9 @@ impl DownloadQueue {
                 Some(""),
                 Some(complete),
             )?;
-            vault.catalog().set_download_revision(
-                item.channel,
-                item.id,
-                &item.revision,
-            )?;
+            vault
+                .catalog()
+                .set_download_revision(item.channel, item.id, &item.revision)?;
 
             self.active = Some(Active {
                 channel: item.channel,
@@ -384,23 +386,30 @@ impl DownloadQueue {
                 self.fail_active(vault, ERROR_NO_SPACE)?;
                 return Ok(StepOutcome::Idle);
             }
-            match cache.chunk(vault, source, &item, next_chunk) {
-                Ok(_bytes) => {
+            match cache.download_chunk(vault, source, &item, next_chunk) {
+                Ok(()) => {
                     let next = next_chunk + 1;
                     let complete = item.size.min(u64::from(next) * u64::from(CHUNK_BYTES));
-                    vault.catalog().update_download_progress(
-                        channel,
-                        id,
-                        added,
-                        &revision,
-                        complete,
-                    )?;
+                    vault
+                        .catalog()
+                        .update_download_progress(channel, id, added, &revision, complete)?;
                     if let Some(a) = self.active.as_mut() {
                         a.next_chunk = next;
                     }
                     self.publish(&item, complete);
                 }
                 Err(e) => {
+                    if matches!(
+                        e,
+                        VaultError::Connector {
+                            retryable: true,
+                            ..
+                        }
+                    ) {
+                        // The next step reconnects without moving the persisted
+                        // progress or marking a temporary outage as a bad item.
+                        return Err(e);
+                    }
                     let msg = classify_error(&e);
                     self.fail_active(vault, &msg)?;
                     return Ok(StepOutcome::Idle);
@@ -408,16 +417,20 @@ impl DownloadQueue {
             }
         }
 
-        let next_chunk = self.active.as_ref().map(|a| a.next_chunk).unwrap_or(next_chunk);
+        let next_chunk = self
+            .active
+            .as_ref()
+            .map(|a| a.next_chunk)
+            .unwrap_or(next_chunk);
         if next_chunk >= item.chunks() {
             // Best-effort thumb pin (images); videos may lack a still — offline still marks.
-            let _ = cache.thumbnail(vault, source, &item);
-            vault.catalog().set_offline(&item, true)?;
-            if !vault.catalog().is_offline(&item)? {
-                self.fail_active(vault, ERROR_CHANGED)?;
-                return Ok(StepOutcome::Idle);
+            if let Ok(bytes) = cache.thumbnail(vault, source, &item) {
+                let _ = vault.put_chunk(&item.thumb_chunk_id(), &bytes);
             }
-            vault.catalog().delete_download_added(channel, id, added)?;
+            if !vault.catalog().finish_download(&item, added)? {
+                self.clear_active();
+                return Ok(StepOutcome::Continue);
+            }
             self.clear_active();
             return Ok(StepOutcome::Continue);
         }
@@ -432,11 +445,7 @@ impl DownloadQueue {
             .as_ref()
             .map(|a| a.started)
             .unwrap_or_else(Instant::now);
-        let start_bytes = self
-            .active
-            .as_ref()
-            .map(|a| a.start_bytes)
-            .unwrap_or(bytes);
+        let start_bytes = self.active.as_ref().map(|a| a.start_bytes).unwrap_or(bytes);
         self.transfer = Some(Transfer {
             channel: item.channel,
             id: item.id,
@@ -496,9 +505,7 @@ fn discard_partial(
         }
         return Ok(());
     }
-    let size = bytes
-        .min(i32::MAX as u64)
-        .max(0);
+    let size = bytes.min(i32::MAX as u64).max(0);
     let prefix = MediaItem {
         id,
         channel,
@@ -513,7 +520,7 @@ fn discard_partial(
         content_key: String::new(),
     };
     for n in 0..prefix.chunks() {
-        let _ = vault.remove_chunk(&prefix.media_chunk_id(n));
+        let _ = vault.remove_chunk(&vault.media_chunk_id(&prefix, n));
     }
     Ok(())
 }
@@ -546,10 +553,35 @@ fn available_bytes(path: &std::path::Path) -> Option<u64> {
     {
         available_bytes_unix(&dir)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory: *const u16,
+                available: *mut u64,
+                total: *mut u64,
+                free: *mut u64,
+            ) -> i32;
+        }
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut available = 0;
+        // The path is NUL-terminated and only the first out parameter is used.
+        let result = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (result != 0).then_some(available)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
-        // Windows free-space probe lands with packaging/firewall work; IO StorageFull still maps.
         None
     }
 }
@@ -688,16 +720,16 @@ mod tests {
         let item = sample(CHUNK_BYTES as u64 + 40);
         vault.catalog().upsert_channel(3, "Ch", "remote-3").unwrap();
         vault.catalog().upsert_media(&item).unwrap();
-        assert_eq!(vault.catalog().enqueue_downloads(&[item.clone()]).unwrap(), 1);
+        assert_eq!(
+            vault.catalog().enqueue_downloads(&[item.clone()]).unwrap(),
+            1
+        );
 
         let mut c0 = vec![1u8; CHUNK_BYTES as usize];
         c0[0] = 7;
         let c1 = vec![2u8; 40];
         let mut source = MockSource {
-            chunks: HashMap::from([
-                ((item.cache_key(), 0), c0),
-                ((item.cache_key(), 1), c1),
-            ]),
+            chunks: HashMap::from([((item.cache_key(), 0), c0), ((item.cache_key(), 1), c1)]),
             thumbs: HashMap::from([(item.cache_key(), b"TH".to_vec())]),
             max_range: 1_048_576,
             fail_after: None,
@@ -836,5 +868,4 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

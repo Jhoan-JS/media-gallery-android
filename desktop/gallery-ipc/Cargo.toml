@@ -18,6 +18,9 @@ rand = { workspace = true }
 hex = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -26,6 +29,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
 ] }
 
 [[example]]

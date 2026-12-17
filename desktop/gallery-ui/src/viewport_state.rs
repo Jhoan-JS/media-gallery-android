@@ -11,12 +11,22 @@ use gallery_core::{query_key_for, Destination, SourceKind, VaultSession};
 #[derive(Debug, Clone, Default)]
 pub struct DestinationView {
     pub search: String,
-    /// Stub filter: videos-only toggle (UI only until catalog filter lands).
     pub videos_only: bool,
     pub scroll_offset: f32,
+    pub anchor_offset: f32,
     pub anchor_channel: i64,
     pub anchor_id: i64,
     pub list_position: i64,
+}
+
+impl DestinationView {
+    pub fn reset_position(&mut self) {
+        self.scroll_offset = 0.;
+        self.anchor_offset = 0.;
+        self.anchor_channel = 0;
+        self.anchor_id = 0;
+        self.list_position = 0;
+    }
 }
 
 /// Per-destination local state keyed by source (PC-only).
@@ -42,21 +52,39 @@ impl LocalViewports {
             .unwrap_or_default()
     }
 
-    /// Load saved scroll stubs from the vault catalog into memory.
+    /// Restore the filter and an anchor within its saved collection.
     pub fn hydrate_from_session(&mut self, source: SourceKind, session: &VaultSession) {
         for dest in Destination::ALL {
-            let key = query_key_for(source.key(), dest_slug(dest), "");
-            if let Ok(Some(vp)) = session.catalog().viewport(&key) {
-                let slot = self.view_mut(source, dest);
+            let catalog = session.catalog();
+            let slot = self.view_mut(source, dest);
+            let search_key = format!("desktop:{}:{}:search", source.key(), dest_slug(dest));
+            let filter_key = format!("desktop:{}:{}:videos", source.key(), dest_slug(dest));
+            slot.search = catalog
+                .setting(&search_key)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            slot.videos_only = catalog.setting(&filter_key).ok().flatten().as_deref() == Some("1");
+            let key = viewport_key(source, dest, slot);
+            let legacy = query_key_for(source.key(), dest_slug(dest), "");
+            let saved = catalog
+                .viewport(&key)
+                .ok()
+                .flatten()
+                .or_else(|| catalog.viewport(&legacy).ok().flatten());
+            if let Some(vp) = saved {
                 slot.list_position = vp.position;
-                slot.scroll_offset = vp.top as f32;
                 slot.anchor_channel = vp.channel;
                 slot.anchor_id = vp.id;
+                if vp.id > 0 {
+                    slot.anchor_offset = vp.top as f32;
+                } else {
+                    slot.scroll_offset = vp.top as f32;
+                }
             }
         }
     }
 
-    /// Persist the active destination viewport into the catalog.
     pub fn persist(
         &self,
         source: SourceKind,
@@ -64,15 +92,32 @@ impl LocalViewports {
         session: &VaultSession,
     ) -> gallery_core::Result<()> {
         let view = self.view(source, dest);
-        let key = query_key_for(source.key(), dest_slug(dest), view.search.trim());
-        session.catalog().save_viewport(
-            &key,
+        let catalog = session.catalog();
+        let search_key = format!("desktop:{}:{}:search", source.key(), dest_slug(dest));
+        let filter_key = format!("desktop:{}:{}:videos", source.key(), dest_slug(dest));
+        catalog.set_setting(&search_key, &view.search)?;
+        catalog.set_setting(&filter_key, if view.videos_only { "1" } else { "0" })?;
+        catalog.save_viewport(
+            &viewport_key(source, dest, &view),
             view.anchor_channel,
             view.anchor_id,
             view.list_position.max(0),
-            view.scroll_offset as i64,
+            if view.anchor_id > 0 {
+                view.anchor_offset
+            } else {
+                view.scroll_offset
+            } as i64,
         )
     }
+}
+
+fn viewport_key(source: SourceKind, dest: Destination, view: &DestinationView) -> String {
+    let filter = if view.videos_only { "videos" } else { "all" };
+    query_key_for(
+        source.key(),
+        dest_slug(dest),
+        &format!("{filter}:{}", view.search.trim()),
+    )
 }
 
 fn dest_slug(dest: Destination) -> &'static str {
@@ -89,9 +134,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restores_search_filter_and_anchor_after_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "gallery-viewport-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let session = VaultSession::create(&root, b"4242", None).unwrap();
+        let mut saved = LocalViewports::default();
+        let view = saved.view_mut(SourceKind::Tato, Destination::Library);
+        view.search = "vídeo".into();
+        view.videos_only = true;
+        view.anchor_channel = 2;
+        view.anchor_id = 3;
+        view.anchor_offset = 25.;
+        view.list_position = 512;
+        saved
+            .persist(SourceKind::Tato, Destination::Library, &session)
+            .unwrap();
+        let mut reopened = LocalViewports::default();
+        reopened.hydrate_from_session(SourceKind::Tato, &session);
+        let view = reopened.view(SourceKind::Tato, Destination::Library);
+        assert_eq!(view.search, "vídeo");
+        assert!(view.videos_only);
+        assert_eq!(
+            (view.anchor_channel, view.anchor_id, view.list_position),
+            (2, 3, 512)
+        );
+        assert_eq!(view.anchor_offset, 25.);
+        drop(session);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn views_are_independent_per_source() {
         let mut state = LocalViewports::default();
-        state.view_mut(SourceKind::Local, Destination::Library).search = "cats".into();
+        state
+            .view_mut(SourceKind::Local, Destination::Library)
+            .search = "cats".into();
         assert!(state
             .view(SourceKind::Tato, Destination::Library)
             .search

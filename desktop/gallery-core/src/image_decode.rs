@@ -2,6 +2,9 @@
 
 use crate::error::{Result, VaultError};
 
+const VIEWER_EDGE: u32 = 2560;
+const MAX_PNG_PIXELS: u32 = 32 * 1024 * 1024;
+
 /// Decoded RGBA8 bitmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaImage {
@@ -33,6 +36,21 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<RgbaImage> {
 
 fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_max_decoding_buffer_size(64 * 1024 * 1024);
+    decoder
+        .read_info()
+        .map_err(|e| VaultError::Catalog(format!("jpeg header: {e}")))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| VaultError::Catalog("jpeg missing info".into()))?;
+    let longest = u32::from(info.width.max(info.height));
+    if longest > VIEWER_EDGE {
+        let width = ((u32::from(info.width) * VIEWER_EDGE / longest).max(1)) as u16;
+        let height = ((u32::from(info.height) * VIEWER_EDGE / longest).max(1)) as u16;
+        decoder
+            .scale(width, height)
+            .map_err(|e| VaultError::Catalog(format!("jpeg scale: {e}")))?;
+    }
     let pixels = decoder
         .decode()
         .map_err(|e| VaultError::Catalog(format!("jpeg decode: {e}")))?;
@@ -57,18 +75,31 @@ fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
     if rgba.len() != (width as usize) * (height as usize) * 4 {
         return Err(VaultError::Catalog("jpeg rgba size mismatch".into()));
     }
-    Ok(RgbaImage {
-        width,
-        height,
-        pixels: rgba,
-    })
+    Ok(scale_max_edge(
+        &RgbaImage {
+            width,
+            height,
+            pixels: rgba,
+        },
+        VIEWER_EDGE,
+    ))
 }
 
 fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|e| VaultError::Catalog(format!("png header: {e}")))?;
+    let (width, height) = reader.info().size();
+    if width
+        .checked_mul(height)
+        .is_none_or(|pixels| pixels > MAX_PNG_PIXELS)
+    {
+        return Err(VaultError::Catalog(
+            "PNG exceeds the decoded pixel budget".into(),
+        ));
+    }
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader
         .next_frame(&mut buf)
@@ -96,11 +127,14 @@ fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
     if rgba.len() != (width as usize) * (height as usize) * 4 {
         return Err(VaultError::Catalog("png rgba size mismatch".into()));
     }
-    Ok(RgbaImage {
-        width,
-        height,
-        pixels: rgba,
-    })
+    Ok(scale_max_edge(
+        &RgbaImage {
+            width,
+            height,
+            pixels: rgba,
+        },
+        VIEWER_EDGE,
+    ))
 }
 
 /// Android `MediaCache.PREVIEW_EDGE`.
@@ -187,6 +221,21 @@ fn encode_jpeg(image: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_indexed_png_with_transparency() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_palette(vec![12, 34, 56]);
+        encoder.set_trns(vec![128]);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0]).unwrap();
+        writer.finish().unwrap();
+        let img = decode_rgba(&bytes).unwrap();
+        assert_eq!(img.pixels, [12, 34, 56, 128]);
+    }
 
     #[test]
     fn decodes_jpeg() {

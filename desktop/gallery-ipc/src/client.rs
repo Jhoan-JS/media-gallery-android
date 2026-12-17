@@ -1,15 +1,17 @@
 //! Gallery-side IPC client (no network crates — local transport only).
 
-use crate::auth::{
-    fresh_challenge, gallery_proof, verify_connector_proof, InstallSecret,
-};
+use crate::auth::{fresh_challenge, gallery_proof, verify_connector_proof, InstallSecret};
 use crate::codec::{recv_envelope, send_envelope};
 use crate::error::{IpcError, Result};
 use crate::proto::{
-    AuthMsg, Capabilities, ChannelInfo, ConnectorOp, Envelope, Hello, Identity, PeerRole,
-    PROTOCOL_VERSION, Request, Response,
+    AuthMsg, Capabilities, ChannelInfo, ConnectorOp, Envelope, Hello, Identity, PeerRole, Request,
+    Response, PROTOCOL_VERSION,
 };
-use crate::transport::{connect, resolve_endpoint, IpcStream};
+use crate::transport::{connect_until, resolve_endpoint, IpcStream, OPEN_TIMEOUT};
+use std::sync::{atomic::AtomicBool, Arc};
+use std::time::{Duration, Instant};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 use crate::validate::validate_response;
 
 /// Authenticated gallery client session.
@@ -22,8 +24,17 @@ pub struct GalleryClient {
 impl GalleryClient {
     /// Connect to `endpoint` (or default / `GALLERY_IPC_ENDPOINT`) and complete mutual auth.
     pub fn connect(endpoint: Option<&str>, secret: &InstallSecret) -> Result<Self> {
+        Self::connect_until(endpoint, secret, Instant::now() + OPEN_TIMEOUT, None)
+    }
+
+    pub fn connect_until(
+        endpoint: Option<&str>,
+        secret: &InstallSecret,
+        deadline: Instant,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
         let ep = resolve_endpoint(endpoint);
-        let mut stream = connect(&ep)?;
+        let mut stream = connect_until(&ep, deadline, cancel)?;
         let capabilities = handshake_as_gallery(&mut stream, secret)?;
         Ok(Self {
             stream,
@@ -37,18 +48,25 @@ impl GalleryClient {
     }
 
     pub fn identity(&mut self) -> Result<Identity> {
-        let resp = self.call(Request {
-            id: 0,
-            op: ConnectorOp::Identity,
-            account: None,
-            channel: None,
-            message_id: None,
-            cursor: None,
-            limit: None,
-            offset: None,
-            length: None,
-            revision: None,
-        })?;
+        self.identity_until(Instant::now() + RPC_TIMEOUT)
+    }
+
+    pub fn identity_until(&mut self, deadline: Instant) -> Result<Identity> {
+        let resp = self.call_until(
+            deadline,
+            Request {
+                id: 0,
+                op: ConnectorOp::Identity,
+                account: None,
+                channel: None,
+                message_id: None,
+                cursor: None,
+                limit: None,
+                offset: None,
+                length: None,
+                revision: None,
+            },
+        )?;
         resp.identity
             .ok_or_else(|| IpcError::BadPayload("missing identity".into()))
     }
@@ -155,17 +173,36 @@ impl GalleryClient {
         decode_data_hex(resp.data_hex.as_deref())
     }
 
-    fn call(&mut self, mut req: Request) -> Result<Response> {
+    fn call(&mut self, req: Request) -> Result<Response> {
+        self.call_until(Instant::now() + RPC_TIMEOUT, req)
+    }
+
+    fn call_until(&mut self, deadline: Instant, mut req: Request) -> Result<Response> {
+        self.stream.set_deadline(deadline);
         req.id = self.next_id;
         self.next_id += 1;
+        let expected_id = req.id;
+        let is_thumbnail = matches!(req.op, ConnectorOp::Thumb);
         send_envelope(&mut self.stream, &Envelope::Request(req))?;
         match recv_envelope(&mut self.stream)? {
             Envelope::Response(resp) => {
+                if resp.id != expected_id {
+                    return Err(IpcError::UnexpectedMessage(
+                        "response id does not match request".into(),
+                    ));
+                }
                 validate_response(&resp, &self.capabilities)?;
                 if !resp.ok {
-                    return Err(IpcError::Other(
-                        resp.error.unwrap_or_else(|| "remote error".into()),
-                    ));
+                    let message = resp.error.unwrap_or_else(|| "remote error".into());
+                    return Err(
+                        if is_thumbnail && message == IpcError::ThumbnailUnavailable.to_string() {
+                            IpcError::ThumbnailUnavailable
+                        } else if message == IpcError::SourceUnavailable.to_string() {
+                            IpcError::SourceUnavailable
+                        } else {
+                            IpcError::Other(message)
+                        },
+                    );
                 }
                 Ok(resp)
             }
@@ -189,7 +226,10 @@ fn handshake_as_gallery(stream: &mut IpcStream, secret: &InstallSecret) -> Resul
     let ack = match recv_envelope(stream)? {
         Envelope::HelloAck(ack) => ack,
         Envelope::Error(e) => {
-            return Err(IpcError::Other(format!("auth error: {}: {}", e.code, e.detail)))
+            return Err(IpcError::Other(format!(
+                "auth error: {}: {}",
+                e.code, e.detail
+            )))
         }
         other => return Err(IpcError::UnexpectedMessage(other.type_name().into())),
     };

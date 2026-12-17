@@ -4,7 +4,12 @@
 
 use crate::error::Result;
 use std::env;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod unix;
@@ -33,31 +38,74 @@ pub fn default_endpoint() -> String {
     }
 }
 
+pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(crate) struct Operation {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Operation {
+    /// Limit waits to a short interval only when cancellation must be observed.
+    fn wait(&self) -> io::Result<Option<Duration>> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            // Interrupted would be retried by std::io::Read::read_exact.
+            return Err(io::Error::other("IPC operation cancelled"));
+        }
+        let remaining = self
+            .deadline
+            .map(|end| {
+                end.checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "IPC deadline expired"))
+            })
+            .transpose()?;
+        let poll = Duration::from_millis(50);
+        Ok(if self.cancel.is_some() {
+            Some(remaining.map_or(poll, |left| left.min(poll)))
+        } else {
+            remaining
+        })
+    }
+}
+
 /// Bidirectional byte stream over the platform local IPC.
 pub struct IpcStream {
+    operation: Operation,
     #[cfg(unix)]
     inner: unix::UnixIpcStream,
     #[cfg(windows)]
     inner: windows::PipeStream,
 }
 
+impl IpcStream {
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        self.operation.deadline = Some(deadline);
+    }
+}
+
 impl Read for IpcStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf)
+        self.inner.read(buf, &self.operation)
     }
 }
 
 impl Write for IpcStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
+        self.inner.write(buf, &self.operation)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        Ok(())
     }
 }
 
-/// Listener that accepts one gallery↔connector session at a time (smoke / v1).
+/// Listener that accepts local gallery↔connector sessions.
 pub struct IpcListener {
     #[cfg(unix)]
     inner: unix::UnixIpcListener,
@@ -93,40 +141,38 @@ impl IpcListener {
         {
             Ok(IpcStream {
                 inner: self.inner.accept()?,
+                operation: Operation::default(),
             })
         }
         #[cfg(windows)]
         {
             Ok(IpcStream {
                 inner: self.inner.accept()?,
+                operation: Operation::default(),
             })
-        }
-    }
-}
-
-impl Drop for IpcListener {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.endpoint);
         }
     }
 }
 
 /// Connect to a connector (gallery side) or reconnect after auth failure tests.
 pub fn connect(endpoint: &str) -> Result<IpcStream> {
+    connect_until(endpoint, Instant::now() + OPEN_TIMEOUT, None)
+}
+
+pub(crate) fn connect_until(
+    endpoint: &str,
+    deadline: Instant,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<IpcStream> {
+    let operation = Operation {
+        deadline: Some(deadline),
+        cancel,
+    };
     #[cfg(unix)]
-    {
-        Ok(IpcStream {
-            inner: unix::connect(endpoint)?,
-        })
-    }
+    let inner = unix::connect(endpoint, &operation)?;
     #[cfg(windows)]
-    {
-        Ok(IpcStream {
-            inner: windows::connect(endpoint)?,
-        })
-    }
+    let inner = windows::connect(endpoint, &operation)?;
+    Ok(IpcStream { inner, operation })
 }
 
 /// Resolve endpoint; empty string → default.
@@ -157,4 +203,3 @@ mod tests {
         }
     }
 }
-

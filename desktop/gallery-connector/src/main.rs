@@ -15,7 +15,7 @@ mod sources;
 
 use gallery_ipc::{
     default_endpoint, default_secret_path, resolve_install_secret, Capabilities, ConnectorServer,
-    InstallSecret, IpcError, SmokeHandler, PROTOCOL_VERSION,
+    InstallSecret, SmokeHandler, PROTOCOL_VERSION,
 };
 use std::env;
 use std::process::ExitCode;
@@ -66,7 +66,10 @@ fn print_help() {
     println!("                          Linux /tmp/gallery-lite.sock");
     println!("  TATOTALK_HOME           optional data dir containing authkey.bin");
     println!();
-    println!("Default endpoint (when GALLERY_IPC_ENDPOINT unset): {}", default_endpoint());
+    println!(
+        "Default endpoint (when GALLERY_IPC_ENDPOINT unset): {}",
+        default_endpoint()
+    );
     println!();
     println!("IPC secret (auto):");
     println!("  First run generates and stores a shared secret at:");
@@ -84,7 +87,7 @@ fn print_help() {
 fn require_secret() -> Result<InstallSecret, ExitCode> {
     resolve_install_secret().map_err(|e| {
         eprintln!("IPC secret: {e}");
-        ExitCode::FAILURE
+        ExitCode::from(20)
     })
 }
 
@@ -94,11 +97,11 @@ fn run_mock() -> ExitCode {
         Err(c) => return c,
     };
     let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
-    let mut server = match ConnectorServer::bind(endpoint.as_deref(), secret) {
+    let server = match ConnectorServer::bind(endpoint.as_deref(), secret) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("bind failed: {e}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(23);
         }
     };
 
@@ -107,19 +110,7 @@ fn run_mock() -> ExitCode {
     println!("  serving fixture identity/capabilities/channels/page/thumb/range (no network)");
     println!("  accepting sessions until killed (gallery may reconnect for thumbs/chunks)");
 
-    let mut handler = SmokeHandler::demo();
-    loop {
-        match server.serve_one(&mut handler) {
-            Ok(()) => println!("session closed; waiting for next gallery client"),
-            Err(e) if session_keep_listening(&e) => {
-                eprintln!("session warning: {e}; waiting for next gallery client");
-            }
-            Err(e) => {
-                eprintln!("session error: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
+    serve(server, SmokeHandler::demo())
 }
 
 fn run_serve() -> ExitCode {
@@ -129,29 +120,31 @@ fn run_serve() -> ExitCode {
     };
 
     if !sources::authkey::authkey_present() {
-        eprintln!("AuthKey not found ({})", sources::authkey::describe_search());
+        eprintln!(
+            "AuthKey not found ({})",
+            sources::authkey::describe_search()
+        );
         eprintln!("Extract on Windows: python scripts/extract-authkey.py --save");
         eprintln!("Or set TATOTALK_HOME to a directory with a 256-byte authkey.bin");
         eprintln!("For CI without secrets: gallery-connector --mock");
-        return ExitCode::FAILURE;
+        return ExitCode::from(21);
     }
 
     println!("connecting Tato with embedded tatotalk-cli…");
-    let mut handler = match sources::tato::TatoHandler::connect(25) {
+    let handler = match sources::tato::TatoHandler::connect(25) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("MTProto connect failed: {e}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(22);
         }
     };
-    println!("  identity.account = {}", handler.account());
 
     let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
-    let mut server = match ConnectorServer::bind(endpoint.as_deref(), secret) {
+    let server = match ConnectorServer::bind(endpoint.as_deref(), secret) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("bind failed: {e}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(23);
         }
     };
 
@@ -159,39 +152,19 @@ fn run_serve() -> ExitCode {
     println!("  endpoint: {}", server.endpoint());
     println!("  gallery talks over IPC only; AuthKey stays in this process");
 
-    // Serve sessions until a fatal bind/session error. Probe connect/drop,
-    // auth mismatches, and incomplete frames must not kill the process —
-    // gallery Connect / Update reconnects often.
-    loop {
-        match server.serve_one(&mut handler) {
-            Ok(()) => println!("session closed; waiting for next gallery client"),
-            Err(e) if session_keep_listening(&e) => {
-                eprintln!("session warning: {e}; waiting for next gallery client");
-            }
-            Err(e) => {
-                eprintln!("session error: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
+    serve(server, handler)
 }
 
-/// Gallery may probe (connect + drop), use a mismatched secret once, or tear
-/// down mid-handshake. Keep listening so Connect/Update can retry.
-fn session_keep_listening(err: &IpcError) -> bool {
-    match err {
-        IpcError::FrameTooLarge
-        | IpcError::Incomplete
-        | IpcError::AuthFailed
-        | IpcError::ProtocolMismatch { .. } => true,
-        IpcError::Io(e) => matches!(
-            e.kind(),
-            std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-        ),
-        _ => false,
+fn serve(
+    mut server: ConnectorServer,
+    handler: impl gallery_ipc::ConnectorHandler + Send + 'static,
+) -> ExitCode {
+    match server.serve(handler) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("IPC listener failed: {error}");
+            ExitCode::from(23)
+        }
     }
 }
 

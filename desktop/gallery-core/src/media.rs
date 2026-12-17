@@ -44,7 +44,21 @@ impl MediaItem {
     }
 
     pub fn media_chunk_id(&self, index: u32) -> String {
+        if self.is_local_import() {
+            return format!("import/{}/{index}", self.content_key);
+        }
+        self.remote_chunk_id(index)
+    }
+
+    pub(crate) fn remote_chunk_id(&self, index: u32) -> String {
         format!("media/{}/{}", self.cache_key(), index)
+    }
+
+    fn is_local_import(&self) -> bool {
+        (self.revision.is_empty() || self.revision == "local-import")
+            && self.content_key.strip_prefix("import-").is_some_and(|key| {
+                !key.is_empty() && key.len() <= 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
+            })
     }
 
     /// Number of 128 KiB blocks covering `size` (Android `Item.chunks()`).
@@ -52,7 +66,9 @@ impl MediaItem {
         if self.size == 0 {
             return 0;
         }
-        ((self.size + u64::from(CHUNK_BYTES) - 1) / u64::from(CHUNK_BYTES)) as u32
+        self.size
+            .div_ceil(u64::from(CHUNK_BYTES))
+            .min(u64::from(u32::MAX)) as u32
     }
 
     /// Expected plaintext length of chunk `index`.
@@ -61,7 +77,7 @@ impl MediaItem {
         if offset >= self.size {
             return None;
         }
-        Some(CHUNK_BYTES.min((self.size - offset) as u32))
+        Some((self.size - offset).min(u64::from(CHUNK_BYTES)) as u32)
     }
 
     pub fn is_video(&self) -> bool {
@@ -70,6 +86,17 @@ impl MediaItem {
 
     pub fn is_image(&self) -> bool {
         self.mime.starts_with("image/")
+    }
+}
+
+pub(crate) fn local_mime(name: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(name).extension()?.to_ascii_lowercase();
+    match ext.to_str()? {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        _ => None,
     }
 }
 

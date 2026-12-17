@@ -10,7 +10,7 @@
 //! framed connection). The decoder thread never dials the connector and never
 //! waits for chunks it has not asked to read yet. Plaintext stays in RAM.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -36,6 +36,7 @@ const VIDEO_PREVIEW_MILLIS: u64 = 5_000;
 
 struct BoardInner {
     chunks: HashMap<u32, Arc<Vec<u8>>>,
+    order: VecDeque<u32>,
     demand: u32,
     done: bool,
     /// I/O gave up at this index. Earlier published chunks stay playable.
@@ -53,6 +54,7 @@ impl ChunkBoard {
         Self {
             inner: Mutex::new(BoardInner {
                 chunks: HashMap::new(),
+                order: VecDeque::new(),
                 demand: 0,
                 done: false,
                 failed_at: None,
@@ -83,15 +85,25 @@ impl ChunkBoard {
         if g.chunks.insert(index, Arc::new(bytes)).is_none() {
             self.buffered.fetch_add(1, Ordering::Relaxed);
         }
+        g.order.retain(|cached| *cached != index);
+        g.order.push_back(index);
+        // Keep some recent demuxer reads around for audio and indices at
+        // distant offsets, while capping plaintext independently of file size.
+        let capacity = (PLAYBACK_BATCH * (PLAYBACK_READERS + 1)) as usize;
+        if g.order.len() > capacity {
+            if let Some(oldest) = g.order.pop_front() {
+                g.chunks.remove(&oldest);
+            }
+        }
         self.cv.notify_all();
     }
 
-    fn fail_at(&self, index: u32, message: String) {
+    fn fail_demand(&self, demand: u32, index: u32, message: String) {
         let mut g = self.inner.lock().expect("playback board");
-        if g.failed_at.is_none() {
+        if g.demand == demand && demand == index {
             g.failed_at = Some((index, message));
+            self.cv.notify_all();
         }
-        self.cv.notify_all();
     }
 
     fn mark_done(&self) {
@@ -111,19 +123,20 @@ impl ChunkBoard {
         g.demand = index;
         // A seek retries a chunk that previously failed.
         g.failed_at = None;
-        let keep = index.saturating_sub(1);
-        g.chunks.retain(|i, _| *i >= keep);
         self.cv.notify_all();
     }
 
     fn wait_chunk(&self, index: u32, cancel: &AtomicBool) -> Result<Arc<Vec<u8>>> {
         let mut g = self.inner.lock().expect("playback board");
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(VaultError::Catalog("viewer closed".into()));
             }
-            if let Some(bytes) = g.chunks.get(&index) {
-                return Ok(Arc::clone(bytes));
+            if let Some(bytes) = g.chunks.get(&index).cloned() {
+                g.order.retain(|cached| *cached != index);
+                g.order.push_back(index);
+                return Ok(bytes);
             }
             if let Some((at, msg)) = &g.failed_at {
                 if *at == index {
@@ -132,6 +145,12 @@ impl ChunkBoard {
             }
             if g.done {
                 return Err(VaultError::Catalog("viewer closed".into()));
+            }
+            if Instant::now() >= deadline {
+                return Err(VaultError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for the requested media block",
+                )));
             }
             let (next, _) = self
                 .cv
@@ -283,16 +302,14 @@ fn io_prefetch<S: RemoteBytes>(
                     if cancel.load(Ordering::Acquire) {
                         return;
                     }
-                    // Remember the hole but keep serving a seek back into cached
-                    // ranges. Android surfaces the error when that index is read,
-                    // not when a later prefetch fails.
-                    board.fail_at(idx, e.to_string());
-                    let stuck = board.demand();
+                    // A speculative failure can only stop its own window. A
+                    // changed demand must be served even if this RPC just failed.
+                    board.fail_demand(demand, idx, e.to_string());
                     while !cancel.load(Ordering::Acquire)
                         && !board.is_done()
-                        && board.demand() == stuck
+                        && board.demand() == demand
                     {
-                        board.wait_for_change(stuck);
+                        board.wait_for_change(demand);
                     }
                     published = true;
                     break;
@@ -541,6 +558,16 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn speculative_failure_does_not_mark_a_new_demand_failed() {
+        let board = ChunkBoard::new();
+        let cancel = AtomicBool::new(false);
+        board.set_demand(7);
+        board.fail_demand(0, 7, "speculative read failed".into());
+        board.publish(7, vec![42]);
+        assert_eq!(&*board.wait_chunk(7, &cancel).unwrap(), &[42]);
     }
 
     #[test]

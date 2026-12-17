@@ -4,121 +4,148 @@
 //! video playback prefetches the next 128 KiB chunks on an I/O thread while the
 //! decoder only waits for the chunk it is reading. Cancel on leave.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use gallery_core::download::Transfer;
+use gallery_core::vault::VaultAccess;
 use gallery_core::{
-    decode_rgba, drive_playback, open_source, video_still_png, BufferedMediaSource, DownloadQueue,
-    MediaCache, MediaItem, RemoteBytes, RgbaImage, StepOutcome, VaultSession, CHUNK_BYTES,
+    decode_rgba, drive_playback, video_still_png, DownloadQueue, MediaCache, MediaItem,
+    RemoteBytes, RgbaImage, SourceKind, StepOutcome, VaultError, VaultSession, CHUNK_BYTES,
 };
 
-use crate::ipc_bridge::IpcRemote;
+use crate::ipc_bridge::{check_cancel, IpcRemote, SharedConnector};
 
 /// Generation counter so stale jobs cannot clobber a newer viewer open.
 pub type JobGen = u64;
 
 pub struct MediaJobs {
     thumb_rx: Option<Receiver<ThumbOutcome>>,
-    thumb_busy: bool,
     viewer_rx: Option<Receiver<ViewerOutcome>>,
     viewer_cancel: Option<Arc<AtomicBool>>,
-    viewer_gen: Arc<AtomicU64>,
+    viewer_closed: Option<Arc<AtomicBool>>,
+    video: Option<Arc<Mutex<VideoMailbox>>>,
+    viewer_gen: JobGen,
     download_rx: Option<Receiver<DownloadOutcome>>,
-    download_busy: bool,
+    download_tx: Option<Sender<DownloadCommand>>,
+    background_cancel: Arc<AtomicBool>,
 }
 
 pub struct ThumbOutcome {
-    pub session: VaultSession,
-    pub media_cache: MediaCache,
     pub cache_key: String,
-    pub image: Option<RgbaImage>,
+    pub image: gallery_core::Result<Option<RgbaImage>>,
 }
 
 pub enum ViewerOutcome {
-    /// Session returned after a cancelled / finished job.
     Done {
         generation: JobGen,
-        session: VaultSession,
-        media_cache: MediaCache,
         result: ViewerResult,
     },
-    /// Progressive video status while the session stays on the worker.
-    VideoProgress {
-        generation: JobGen,
-        note: String,
-        buffered_chunks: u32,
-        pts_ms: u64,
-        duration_ms: u64,
-    },
-    /// Decoded RGBA frame (play / seek). Session stays on the worker until [`Done`].
-    VideoFrame {
-        generation: JobGen,
-        image: RgbaImage,
-        pts_ms: u64,
-        duration_ms: u64,
-        buffered_chunks: u32,
-    },
+    Video(VideoUpdate),
+}
+
+pub struct VideoUpdate {
+    pub generation: JobGen,
+    pub frame: Option<RgbaImage>,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub buffering: bool,
+    pub ended: bool,
+}
+
+struct VideoMailbox {
+    playing: bool,
+    seek: Option<u64>,
+    volume: f32,
+    update: Option<VideoUpdate>,
+}
+
+impl VideoMailbox {
+    fn set_update(&mut self, mut update: VideoUpdate) {
+        // Keep only the latest frame across egui paints. A clock update may
+        // arrive between receiving a frame and the next paint.
+        if update.frame.is_none() {
+            update.frame = self
+                .update
+                .as_mut()
+                .and_then(|previous| previous.frame.take());
+        }
+        self.update = Some(update);
+    }
 }
 
 pub enum ViewerResult {
     Image(RgbaImage),
-    /// Progressive H.264 decode primed (chunk-fed). Full file was **not** assembled.
-    Video {
-        frame: Option<RgbaImage>,
-        pts_ms: u64,
-        duration_ms: u64,
-        note: String,
-        buffered_chunks: u32,
-    },
+    Stopped,
     Failed(String),
 }
 
 pub struct DownloadOutcome {
-    pub session: VaultSession,
-    pub media_cache: MediaCache,
-    pub queue: DownloadQueue,
-    pub step: Result<StepOutcome, String>,
+    pub transfer: Option<Transfer>,
+    pub running: bool,
+    pub notice: Option<String>,
+}
+
+pub enum DownloadCommand {
+    Enqueue(MediaItem),
+    PauseAll,
+    ResumeAll,
+    CancelAll,
+    Pause(i64, i64),
+    Resume(i64, i64),
+    Cancel(i64, i64),
+    Prioritize(i64, i64),
+    RemoveOffline(MediaItem),
 }
 
 impl MediaJobs {
     pub fn new() -> Self {
         Self {
             thumb_rx: None,
-            thumb_busy: false,
             viewer_rx: None,
             viewer_cancel: None,
-            viewer_gen: Arc::new(AtomicU64::new(0)),
+            viewer_closed: None,
+            video: None,
+            viewer_gen: 0,
             download_rx: None,
-            download_busy: false,
+            download_tx: None,
+            background_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    pub fn background_cancel(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.background_cancel)
+    }
+
     pub fn thumb_busy(&self) -> bool {
-        self.thumb_busy
+        self.thumb_rx.is_some()
     }
 
     pub fn viewer_busy(&self) -> bool {
         self.viewer_rx.is_some()
     }
 
-    pub fn start_thumb(&mut self, session: VaultSession, media_cache: MediaCache, item: MediaItem) {
-        if self.thumb_busy {
-            // Caller keeps session; we only start when idle.
+    pub fn start_thumb(
+        &mut self,
+        access: VaultAccess,
+        connector: SharedConnector,
+        item: MediaItem,
+    ) {
+        if self.thumb_busy() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.thumb_rx = Some(rx);
-        self.thumb_busy = true;
-        let key = item.cache_key();
+        let cancel = self.background_cancel();
         thread::spawn(move || {
-            let mut cache = media_cache;
-            let image = fetch_thumb_rgba(&session, &mut cache, &item);
+            let key = item.cache_key();
+            let image = access.open().and_then(|session| {
+                fetch_thumb_rgba(&session, &mut MediaCache::new(), &item, connector, cancel)
+            });
             let _ = tx.send(ThumbOutcome {
-                session,
-                media_cache: cache,
                 cache_key: key,
                 image,
             });
@@ -126,17 +153,14 @@ impl MediaJobs {
     }
 
     pub fn poll_thumb(&mut self) -> Option<ThumbOutcome> {
-        let rx = self.thumb_rx.as_ref()?;
-        match rx.try_recv() {
+        match self.thumb_rx.as_ref()?.try_recv() {
             Ok(out) => {
                 self.thumb_rx = None;
-                self.thumb_busy = false;
                 Some(out)
             }
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.thumb_rx = None;
-                self.thumb_busy = false;
                 None
             }
         }
@@ -144,54 +168,63 @@ impl MediaJobs {
 
     pub fn open_viewer(
         &mut self,
-        session: VaultSession,
-        media_cache: MediaCache,
+        access: VaultAccess,
+        connector: SharedConnector,
         item: MediaItem,
+        initial_position_ms: u64,
+        playing: bool,
+        volume: f32,
     ) -> JobGen {
-        // Caller must wait until `!viewer_busy()` so the previous worker can
-        // reclaim VaultSession via Done. Soft-cancel only arms the cancel flag.
-        self.cancel_viewer();
-        debug_assert!(
-            self.viewer_rx.is_none(),
-            "open_viewer while a previous viewer job still holds the session"
-        );
-        let generation = self.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        debug_assert!(!self.viewer_busy());
+        self.viewer_gen += 1;
+        let generation = self.viewer_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.viewer_cancel = Some(Arc::clone(&cancel));
+        let closed = Arc::new(AtomicBool::new(false));
+        self.viewer_closed = Some(Arc::clone(&closed));
         let (tx, rx) = mpsc::channel();
         self.viewer_rx = Some(rx);
+        let video = item.is_video().then(|| {
+            Arc::new(Mutex::new(VideoMailbox {
+                playing,
+                seek: (initial_position_ms > 0).then_some(initial_position_ms),
+                volume,
+                update: None,
+            }))
+        });
+        self.video = video.clone();
         thread::spawn(move || {
-            run_viewer_job(generation, session, media_cache, item, cancel, tx);
+            run_viewer_job(
+                generation, access, connector, item, cancel, closed, tx, video,
+            );
         });
         generation
     }
 
-    /// Ask the viewer worker to stop. Keeps `viewer_rx` so [`ViewerOutcome::Done`]
-    /// can return `VaultSession` + `MediaCache` to the UI thread.
-    ///
-    /// Dropping the receiver here used to leak the session: the shell then saw
-    /// `session == None` while still unlocked and mis-labeled it "Vault locked."
     pub fn cancel_viewer(&mut self) {
-        if let Some(c) = &self.viewer_cancel {
-            c.store(true, Ordering::Release);
+        if let Some(closed) = &self.viewer_closed {
+            closed.store(true, Ordering::Release);
         }
-        self.viewer_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(cancel) = &self.viewer_cancel {
+            cancel.store(true, Ordering::Release);
+        }
     }
 
-    /// Drop the viewer receiver without reclaiming — only for real vault lock /
-    /// shutdown where the in-RAM key is discarded anyway.
-    pub fn discard_viewer(&mut self) {
-        if let Some(c) = self.viewer_cancel.take() {
-            c.store(true, Ordering::Release);
+    pub fn set_video_playing(&self, playing: bool) {
+        if let Some(video) = &self.video {
+            video.lock().expect("video mailbox").playing = playing;
         }
-        self.viewer_gen.fetch_add(1, Ordering::AcqRel);
-        self.viewer_rx = None;
     }
 
-    /// Soft-stop playback but keep the receiver so the worker can return the session.
-    pub fn signal_viewer_cancel(&mut self) {
-        if let Some(c) = &self.viewer_cancel {
-            c.store(true, Ordering::Release);
+    pub fn seek_video(&self, position_ms: u64) {
+        if let Some(video) = &self.video {
+            video.lock().expect("video mailbox").seek = Some(position_ms);
+        }
+    }
+
+    pub fn set_video_volume(&self, volume: f32) {
+        if let Some(video) = &self.video {
+            video.lock().expect("video mailbox").volume = volume;
         }
     }
 
@@ -199,106 +232,284 @@ impl MediaJobs {
         let rx = self.viewer_rx.as_ref()?;
         match rx.try_recv() {
             Ok(out) => {
-                if matches!(out, ViewerOutcome::Done { .. }) {
-                    self.viewer_rx = None;
-                    self.viewer_cancel = None;
-                }
+                self.viewer_rx = None;
+                self.viewer_cancel = None;
+                self.viewer_closed = None;
+                self.video = None;
                 Some(out)
             }
-            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Empty) => self
+                .video
+                .as_ref()
+                .and_then(|video| video.lock().expect("video mailbox").update.take())
+                .map(ViewerOutcome::Video),
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.viewer_rx = None;
                 self.viewer_cancel = None;
+                self.viewer_closed = None;
+                self.video = None;
                 None
             }
         }
     }
 
-    /// One download step on a worker thread (keeps Connect/Library responsive).
-    pub fn start_download_step(
+    pub fn start_downloads(
         &mut self,
-        session: VaultSession,
-        media_cache: MediaCache,
-        queue: DownloadQueue,
+        access: VaultAccess,
+        connector: SharedConnector,
+        ctx: eframe::egui::Context,
     ) {
-        if self.download_busy {
+        if self.download_tx.is_some() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, commands) = mpsc::channel();
+        let (outcomes, rx) = mpsc::channel();
+        self.download_tx = Some(tx);
         self.download_rx = Some(rx);
-        self.download_busy = true;
+        let cancel = self.background_cancel();
         thread::spawn(move || {
-            let mut cache = media_cache;
-            let mut queue = queue;
-            let step = match IpcRemote::connect_from_env() {
-                Ok(mut remote) => {
-                    let _ = remote.hydrate_channels_from_catalog(session.catalog());
-                    queue
-                        .step(&session, &mut cache, &mut remote)
-                        .map_err(|e| e.to_string())
-                }
-                Err(e) => Err(format!("connector IPC unavailable: {e}")),
+            let emit = |outcome| {
+                let sent = outcomes.send(outcome).is_ok();
+                ctx.request_repaint();
+                sent
             };
-            let _ = tx.send(DownloadOutcome {
-                session,
-                media_cache: cache,
-                queue,
-                step,
-            });
+            if let Err(error) = run_downloads(access, connector, cancel, commands, &emit) {
+                if matches!(error, VaultError::Locked) {
+                    return;
+                }
+                emit(DownloadOutcome {
+                    transfer: None,
+                    running: false,
+                    notice: Some(format!("Download error: {error}")),
+                });
+            }
         });
     }
 
+    pub fn download_command(&self, command: DownloadCommand) -> bool {
+        self.download_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(command).is_ok())
+    }
+
     pub fn poll_download(&mut self) -> Option<DownloadOutcome> {
-        let rx = self.download_rx.as_ref()?;
-        match rx.try_recv() {
-            Ok(out) => {
-                self.download_rx = None;
-                self.download_busy = false;
-                Some(out)
-            }
+        match self.download_rx.as_ref()?.try_recv() {
+            Ok(outcome) => Some(outcome),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.download_rx = None;
-                self.download_busy = false;
+                self.download_tx = None;
                 None
             }
         }
     }
+}
 
-    pub fn download_busy(&self) -> bool {
-        self.download_busy
+impl Drop for MediaJobs {
+    fn drop(&mut self) {
+        self.cancel_viewer();
+        self.background_cancel.store(true, Ordering::Release);
     }
+}
+
+fn run_downloads(
+    access: VaultAccess,
+    connector: SharedConnector,
+    cancel: Arc<AtomicBool>,
+    commands: Receiver<DownloadCommand>,
+    emit: impl Fn(DownloadOutcome) -> bool,
+) -> gallery_core::Result<()> {
+    let session = access.open()?;
+    let _guard = loop {
+        check_cancel(&cancel)?;
+        if let Some(guard) = session.try_download_worker()? {
+            break guard;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    DownloadQueue::on_unlock(&session)?;
+    let mut queue = DownloadQueue::new();
+    let mut cache = MediaCache::new();
+    let mut remote = live_remote(&session, connector, Arc::clone(&cancel));
+    let mut command = None;
+    queue.wake();
+    let mut last_emit = std::time::Instant::now();
+    let mut failures = 0;
+    while !cancel.load(Ordering::Acquire) {
+        let mut notice = None;
+        for action in command.take().into_iter().chain(commands.try_iter()) {
+            check_cancel(&cancel)?;
+            notice = Some(
+                apply_download(&session, &mut cache, &mut queue, action)
+                    .unwrap_or_else(|error| format!("Download error: {error}")),
+            );
+            failures = 0;
+        }
+        let mut delay = None;
+        let step = if queue.running {
+            match queue.step(&session, &mut cache, &mut remote) {
+                Ok(step) => {
+                    failures = 0;
+                    step
+                }
+                Err(VaultError::Connector {
+                    ref message,
+                    retryable: true,
+                }) if failures < 2 => {
+                    failures += 1;
+                    notice = Some(format!("Reconnecting downloads: {message}"));
+                    delay = Some(Duration::from_millis(500 * failures));
+                    StepOutcome::Progress
+                }
+                Err(error) => {
+                    queue.running = false;
+                    notice = Some(format!("Download error: {error}"));
+                    StepOutcome::Idle
+                }
+            }
+        } else {
+            StepOutcome::Idle
+        };
+        if notice.is_some()
+            || step != StepOutcome::Progress
+            || last_emit.elapsed() >= Duration::from_millis(120)
+        {
+            let outcome = DownloadOutcome {
+                transfer: queue.transfer().cloned(),
+                running: queue.running,
+                notice,
+            };
+            last_emit = std::time::Instant::now();
+            if !emit(outcome) {
+                return Ok(());
+            }
+        }
+        if let Some(delay) =
+            delay.or_else(|| (!queue.running).then_some(Duration::from_millis(100)))
+        {
+            match commands.recv_timeout(delay) {
+                Ok(action) => command = Some(action),
+                Err(mpsc::RecvTimeoutError::Timeout) if !queue.running => {
+                    // Wait for work without redrawing an idle queue.
+                    while !cancel.load(Ordering::Acquire) {
+                        match commands.recv_timeout(Duration::from_millis(100)) {
+                            Ok(action) => {
+                                command = Some(action);
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_download(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    queue: &mut DownloadQueue,
+    command: DownloadCommand,
+) -> gallery_core::Result<String> {
+    use DownloadCommand::*;
+    let notice = match command {
+        Enqueue(item) => {
+            let catalog = session.catalog();
+            if session.verify_offline(&item)? {
+                return Ok("Already saved offline.".into());
+            }
+            if catalog.enqueue_downloads(&[item])? == 0 {
+                return Ok("This item changed or could not be queued.".into());
+            }
+            queue.wake();
+            "Added to Downloads."
+        }
+        PauseAll => {
+            queue.pause_all(session)?;
+            "Downloads paused."
+        }
+        ResumeAll => {
+            queue.resume_all(session)?;
+            "Downloads resumed."
+        }
+        CancelAll => {
+            queue.cancel_all(session, cache)?;
+            "Queue cancelled."
+        }
+        Pause(ch, id) => {
+            queue.pause_one(session, ch, id)?;
+            "Download paused."
+        }
+        Resume(ch, id) => {
+            queue.resume_one(session, ch, id)?;
+            "Download resumed."
+        }
+        Cancel(ch, id) => {
+            queue.remove(session, cache, ch, id)?;
+            "Download cancelled."
+        }
+        Prioritize(ch, id) => {
+            if !session.catalog().prioritize_download(ch, id)? {
+                return Ok("Download could no longer be moved.".into());
+            }
+            queue.wake();
+            "Moved to front of queue."
+        }
+        RemoveOffline(item) => {
+            if session.source_kind() == SourceKind::Local {
+                return Ok("This file is stored in the local vault.".into());
+            }
+            session.remove_saved_offline(&item)?;
+            "Offline copy removed."
+        }
+    };
+    Ok(notice.into())
 }
 
 fn fetch_thumb_rgba(
     session: &VaultSession,
     cache: &mut MediaCache,
     item: &MediaItem,
-) -> Option<RgbaImage> {
+    connector: SharedConnector,
+    cancel: Arc<AtomicBool>,
+) -> gallery_core::Result<Option<RgbaImage>> {
     if let Some(img) = cached_image_preview(session, cache, item) {
-        return Some(img);
+        return Ok(Some(img));
     }
-    // Android `rememberVideoThumbnail(allowRemote = false)` when the bytes are
-    // already in the vault (after a view, or a partial download).
     if item.is_video() && cache.has_chunk(session, item, 0) {
-        if let Some(img) = store_video_still(session, cache, &mut VaultOnlyRemote, item) {
-            return Some(img);
+        if let Ok(img) = store_video_still(session, cache, &mut VaultOnlyRemote, item) {
+            return Ok(Some(img));
         }
     }
-    let mut remote = IpcRemote::connect_from_env().ok()?;
-    let _ = remote.hydrate_channels_from_catalog(session.catalog());
-    if let Ok(bytes) = remote.thumbnail(item) {
-        if let Ok(img) = decode_rgba(&bytes) {
-            let _ = cache.store_thumbnail(session, item, &bytes);
-            return Some(img);
-        }
+    if session.source_kind() == SourceKind::Local {
+        return if item.is_video() {
+            Ok(None)
+        } else {
+            let bytes = cache.read_all(session, &mut VaultOnlyRemote, item)?;
+            decode_rgba(&bytes).map(Some)
+        };
     }
-    // Connector thumbs for MP4 are a file prefix, not a bitmap. Android falls
-    // through to a decoded still; we do the same, fetching only the preview budget.
+    let mut remote = live_remote(session, connector, Arc::clone(&cancel));
+    match remote.thumbnail(item) {
+        Ok(bytes) => {
+            if let Ok(img) = decode_rgba(&bytes) {
+                cache.store_thumbnail(session, item, &bytes)?;
+                return Ok(Some(img));
+            }
+        }
+        Err(VaultError::ThumbnailUnavailable) => {}
+        Err(error) => return Err(error),
+    }
     if item.is_video() {
-        return store_video_still(session, cache, &mut remote, item);
+        check_cancel(&cancel)?;
+        return store_video_still(session, cache, &mut remote, item).map(Some);
     }
-    None
+    Ok(None)
 }
 
 fn cached_image_preview(
@@ -321,598 +532,119 @@ fn store_video_still<S: RemoteBytes>(
     cache: &mut MediaCache,
     remote: &mut S,
     item: &MediaItem,
-) -> Option<RgbaImage> {
-    let png = video_still_png(session, cache, remote, item).ok()?;
-    let img = decode_rgba(&png).ok()?;
-    let _ = cache.store_thumbnail(session, item, &png);
-    Some(img)
+) -> gallery_core::Result<RgbaImage> {
+    let png = video_still_png(session, cache, remote, item)?;
+    let img = decode_rgba(&png)?;
+    cache.store_thumbnail(session, item, &png)?;
+    Ok(img)
 }
 
 fn run_viewer_job(
     generation: JobGen,
-    session: VaultSession,
-    mut cache: MediaCache,
+    access: VaultAccess,
+    connector: SharedConnector,
     item: MediaItem,
     cancel: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     tx: Sender<ViewerOutcome>,
+    video: Option<Arc<Mutex<VideoMailbox>>>,
 ) {
-    let send_done = |session: VaultSession, cache: MediaCache, result: ViewerResult| {
-        let _ = tx.send(ViewerOutcome::Done {
+    let result = access.open().and_then(|session| {
+        check_cancel(&cancel)?;
+        let mut cache = MediaCache::new();
+        let mut remote = live_remote(&session, connector, Arc::clone(&cancel));
+        if let Some(video) = video {
+            drive_playback(
+                &session,
+                &mut cache,
+                &mut remote,
+                &item,
+                Arc::clone(&cancel),
+                |source| play_video(generation, &video, source),
+            )
+            .map(|()| ViewerResult::Stopped)
+        } else {
+            cache
+                .read_all(&session, &mut remote, &item)
+                .and_then(|bytes| decode_rgba(&bytes))
+                .map(ViewerResult::Image)
+        }
+    });
+    let result = match result {
+        Ok(result) => result,
+        Err(_) if closed.load(Ordering::Acquire) => ViewerResult::Stopped,
+        Err(error) => ViewerResult::Failed(error.to_string()),
+    };
+    let _ = tx.send(ViewerOutcome::Done { generation, result });
+}
+
+fn play_video(
+    generation: JobGen,
+    mailbox: &Mutex<VideoMailbox>,
+    source: gallery_core::playback::PlaybackRead,
+) -> gallery_core::Result<()> {
+    let cancel = source.cancel_flag();
+    let mut player = gallery_core::video::open_playback(source, Arc::clone(&cancel))?;
+    let mut requested_seek = None;
+    let mut applied_playing = false;
+    let mut applied_volume = -1.0;
+    let mut ended = false;
+    let opened_at = std::time::Instant::now();
+    let mut saw_frame = false;
+    while !cancel.load(Ordering::Acquire) {
+        let (mut playing, volume, seek) = {
+            let mut mailbox = mailbox.lock().expect("video mailbox");
+            (mailbox.playing, mailbox.volume, mailbox.seek.take())
+        };
+        requested_seek = seek.or(requested_seek);
+        let duration_ms = player.duration_ms();
+        if duration_ms > 0 {
+            if let Some(target) = requested_seek.take() {
+                player.seek_ms(target.min(duration_ms.saturating_sub(1)))?;
+                ended = false;
+            }
+        } else if requested_seek.is_some() {
+            playing = false;
+        }
+        if applied_volume != volume {
+            player.set_volume(volume)?;
+            applied_volume = volume;
+        }
+        if applied_playing != playing {
+            player.set_playing(playing)?;
+            applied_playing = playing;
+        }
+
+        let frame = player.poll_frame()?;
+        saw_frame |= frame.is_some();
+        if !saw_frame && opened_at.elapsed() >= Duration::from_secs(30) {
+            return Err(VaultError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the first video frame",
+            )));
+        }
+        let is_ended = player.is_ended();
+        let mut mailbox = mailbox.lock().expect("video mailbox");
+        if is_ended && !ended && mailbox.seek.is_none() {
+            mailbox.playing = false;
+            applied_playing = false;
+        }
+        ended = is_ended;
+        let frame = frame
+            .filter(|_| mailbox.seek.is_none())
+            .map(|frame| frame.image);
+        mailbox.set_update(VideoUpdate {
             generation,
-            session,
-            media_cache: cache,
-            result,
+            frame,
+            position_ms: player.position_ms(),
+            duration_ms: player.duration_ms(),
+            buffering: requested_seek.is_some() || player.is_buffering() || player.is_seeking(),
+            ended,
         });
-    };
-
-    if cancel.load(Ordering::Acquire) {
-        send_done(session, cache, ViewerResult::Failed("cancelled".into()));
-        return;
+        drop(mailbox);
+        thread::sleep(Duration::from_millis(if playing { 10 } else { 30 }));
     }
-
-    if item.is_video() {
-        run_video_job(generation, session, cache, item, cancel, tx);
-        return;
-    }
-
-    // Images: progressive prepare + assemble (still capped by MediaCache::read_all).
-    let mut source = match open_remote(&session) {
-        Ok(s) => s,
-        Err(e) => {
-            // Vault-only fallback for offline images.
-            let buf = BufferedMediaSource::new(item.clone());
-            match buf
-                .prepare(&session, &mut cache, &mut VaultOnlyRemote)
-                .and_then(|_| cache.read_all(&session, &mut VaultOnlyRemote, &item))
-            {
-                Ok(bytes) => match decode_rgba(&bytes) {
-                    Ok(img) => send_done(session, cache, ViewerResult::Image(img)),
-                    Err(e2) => send_done(
-                        session,
-                        cache,
-                        ViewerResult::Failed(format!("{e}; decode: {e2}")),
-                    ),
-                },
-                Err(_) => send_done(session, cache, ViewerResult::Failed(e)),
-            }
-            return;
-        }
-    };
-
-    let buf = BufferedMediaSource::new(item.clone());
-    // Wire cancel into closed flag.
-    let flag = buf.cancel_flag();
-    thread::spawn({
-        let cancel = Arc::clone(&cancel);
-        let flag = Arc::clone(&flag);
-        move || {
-            while !cancel.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(50));
-            }
-            flag.store(true, Ordering::Release);
-        }
-    });
-
-    if let Err(e) = buf.prepare(&session, &mut cache, &mut source) {
-        send_done(session, cache, ViewerResult::Failed(e.to_string()));
-        return;
-    }
-    if cancel.load(Ordering::Acquire) {
-        send_done(session, cache, ViewerResult::Failed("cancelled".into()));
-        return;
-    }
-
-    let bytes = match cache.read_all(&session, &mut source, &item) {
-        Ok(b) => b,
-        Err(e) => {
-            send_done(session, cache, ViewerResult::Failed(e.to_string()));
-            return;
-        }
-    };
-    match decode_rgba(&bytes) {
-        Ok(img) => send_done(session, cache, ViewerResult::Image(img)),
-        Err(e) => send_done(
-            session,
-            cache,
-            ViewerResult::Failed(format!(
-                "Loaded {} bytes via decrypt-in-RAM but decode failed: {e}",
-                bytes.len()
-            )),
-        ),
-    }
-}
-
-fn run_video_job(
-    generation: JobGen,
-    session: VaultSession,
-    mut cache: MediaCache,
-    item: MediaItem,
-    cancel: Arc<AtomicBool>,
-    tx: Sender<ViewerOutcome>,
-) {
-    let send_done = |session: VaultSession, cache: MediaCache, result: ViewerResult| {
-        let _ = tx.send(ViewerOutcome::Done {
-            generation,
-            session,
-            media_cache: cache,
-            result,
-        });
-    };
-
-    if cancel.load(Ordering::Acquire) {
-        send_done(session, cache, ViewerResult::Failed("cancelled".into()));
-        return;
-    }
-
-    // Autoplay on open (Android Lite parity): prepare once, demux once, first
-    // frame ASAP, then keep playing in the same job. Do not prime+Done and force
-    // the user to press Play (that used to re-prepare and reopen the demuxer).
-    //
-    // Android ViewerActivity shows a small indeterminate spinner — not a
-    // "Preparing video…" stall label — until the first rendered frame.
-    // A cache miss dials the connector (and redials if that session is refused).
-    // VaultOnlyRemote is offline-only; using it here killed playback at the
-    // first uncached sample with `catalog error: vault-only`.
-    let mut remote = live_remote(&session);
-    let _ = tx.send(ViewerOutcome::VideoProgress {
-        generation,
-        note: String::new(),
-        buffered_chunks: count_buffered(&cache, &session, &item),
-        pts_ms: 0,
-        duration_ms: u64::from(item.duration).saturating_mul(1000),
-    });
-
-    if let Err(e) = ensure_prepared(&session, &mut cache, &mut remote, &item) {
-        send_done(session, cache, ViewerResult::Failed(e));
-        return;
-    }
-    if cancel.load(Ordering::Acquire) {
-        send_done(session, cache, ViewerResult::Failed("cancelled".into()));
-        return;
-    }
-
-    let _ = tx.send(ViewerOutcome::VideoProgress {
-        generation,
-        note: String::new(),
-        buffered_chunks: count_buffered(&cache, &session, &item),
-        pts_ms: 0,
-        duration_ms: u64::from(item.duration).saturating_mul(1000),
-    });
-
-    let result = play_video_loop(
-        &session,
-        &mut cache,
-        &mut remote,
-        &item,
-        Arc::clone(&cancel),
-        0,
-        &tx,
-        generation,
-    );
-
-    let buffered = count_buffered(&cache, &session, &item);
-    match result {
-        Ok((pts_ms, duration_ms)) => {
-            send_done(
-                session,
-                cache,
-                ViewerResult::Video {
-                    frame: None,
-                    pts_ms,
-                    duration_ms,
-                    note: format!(
-                        "Paused/ended · {pts_ms} ms · {buffered}/{} chunk(s)",
-                        item.chunks()
-                    ),
-                    buffered_chunks: buffered,
-                },
-            );
-        }
-        Err(e) => send_done(session, cache, ViewerResult::Failed(e)),
-    }
-}
-
-/// Seek to `target_ms` and decode one frame (progressive chunk reads).
-pub fn start_video_seek(
-    jobs: &mut MediaJobs,
-    session: VaultSession,
-    media_cache: MediaCache,
-    item: MediaItem,
-    target_ms: u64,
-) -> JobGen {
-    // Caller must wait until `!viewer_busy()` so the prior job can reclaim.
-    jobs.cancel_viewer();
-    debug_assert!(
-        jobs.viewer_rx.is_none(),
-        "start_video_seek while a previous viewer job still holds the session"
-    );
-    let generation = jobs.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-    let cancel = Arc::new(AtomicBool::new(false));
-    jobs.viewer_cancel = Some(Arc::clone(&cancel));
-    let (tx, rx) = mpsc::channel();
-    jobs.viewer_rx = Some(rx);
-    thread::spawn(move || {
-        let mut cache = media_cache;
-        if cancel.load(Ordering::Acquire) {
-            let _ = tx.send(ViewerOutcome::Done {
-                generation,
-                session,
-                media_cache: cache,
-                result: ViewerResult::Failed("cancelled".into()),
-            });
-            return;
-        }
-        let mut remote = live_remote(&session);
-        let decoded = decode_video_at_inner(
-            &session,
-            &mut cache,
-            &mut remote,
-            &item,
-            Arc::clone(&cancel),
-            target_ms,
-            true,
-            &tx,
-            generation,
-        );
-        match decoded {
-            Ok((frame, pts_ms, duration_ms, buffered)) => {
-                let _ = tx.send(ViewerOutcome::VideoFrame {
-                    generation,
-                    image: frame.clone(),
-                    pts_ms,
-                    duration_ms,
-                    buffered_chunks: buffered,
-                });
-                let _ = tx.send(ViewerOutcome::Done {
-                    generation,
-                    session,
-                    media_cache: cache,
-                    result: ViewerResult::Video {
-                        frame: Some(frame),
-                        pts_ms,
-                        duration_ms,
-                        note: format!("Seek {pts_ms} ms · {buffered}/{} chunks", item.chunks()),
-                        buffered_chunks: buffered,
-                    },
-                });
-            }
-            Err(e) => {
-                let _ = tx.send(ViewerOutcome::Done {
-                    generation,
-                    session,
-                    media_cache: cache,
-                    result: ViewerResult::Failed(e),
-                });
-            }
-        }
-    });
-    generation
-}
-
-/// Play forward from `from_ms`, streaming decoded frames until end or cancel.
-pub fn start_video_play(
-    jobs: &mut MediaJobs,
-    session: VaultSession,
-    media_cache: MediaCache,
-    item: MediaItem,
-    from_ms: u64,
-) -> JobGen {
-    // Caller must wait until `!viewer_busy()` so the prior job can reclaim.
-    jobs.cancel_viewer();
-    debug_assert!(
-        jobs.viewer_rx.is_none(),
-        "start_video_play while a previous viewer job still holds the session"
-    );
-    let generation = jobs.viewer_gen.fetch_add(1, Ordering::AcqRel) + 1;
-    let cancel = Arc::new(AtomicBool::new(false));
-    jobs.viewer_cancel = Some(Arc::clone(&cancel));
-    let (tx, rx) = mpsc::channel();
-    jobs.viewer_rx = Some(rx);
-    thread::spawn(move || {
-        let mut cache = media_cache;
-        if cancel.load(Ordering::Acquire) {
-            let _ = tx.send(ViewerOutcome::Done {
-                generation,
-                session,
-                media_cache: cache,
-                result: ViewerResult::Failed("cancelled".into()),
-            });
-            return;
-        }
-
-        let mut remote = live_remote(&session);
-
-        // Skip IPC/vault re-fetch when open already primed chunk 0 (avoid double-prepare).
-        if let Err(e) = ensure_prepared(&session, &mut cache, &mut remote, &item) {
-            let _ = tx.send(ViewerOutcome::Done {
-                generation,
-                session,
-                media_cache: cache,
-                result: ViewerResult::Failed(e),
-            });
-            return;
-        }
-
-        let result = play_video_loop(
-            &session,
-            &mut cache,
-            &mut remote,
-            &item,
-            Arc::clone(&cancel),
-            from_ms,
-            &tx,
-            generation,
-        );
-
-        let buffered = count_buffered(&cache, &session, &item);
-        match result {
-            Ok((pts_ms, duration_ms)) => {
-                let _ = tx.send(ViewerOutcome::Done {
-                    generation,
-                    session,
-                    media_cache: cache,
-                    result: ViewerResult::Video {
-                        frame: None,
-                        pts_ms,
-                        duration_ms,
-                        note: format!(
-                            "Paused/ended · {pts_ms} ms · {buffered}/{} chunks",
-                            item.chunks()
-                        ),
-                        buffered_chunks: buffered,
-                    },
-                });
-            }
-            Err(e) => {
-                let _ = tx.send(ViewerOutcome::Done {
-                    generation,
-                    session,
-                    media_cache: cache,
-                    result: ViewerResult::Failed(e),
-                });
-            }
-        }
-    });
-    generation
-}
-
-fn decode_video_at_inner<S: gallery_core::RemoteBytes>(
-    session: &VaultSession,
-    cache: &mut MediaCache,
-    remote: &mut S,
-    item: &MediaItem,
-    cancel: Arc<AtomicBool>,
-    target_ms: u64,
-    do_seek: bool,
-    tx: &Sender<ViewerOutcome>,
-    generation: JobGen,
-) -> std::result::Result<(RgbaImage, u64, u64, u32), String> {
-    let (image, pts_ms, duration_ms, buffered) = drive_playback(
-        session,
-        cache,
-        remote,
-        item,
-        Arc::clone(&cancel),
-        |source| {
-            let level = source.buffered_counter();
-            let flag = source.cancel_flag();
-            let mut player = open_source(source, flag).map_err(|e| e.to_string())?;
-            let duration_ms = player
-                .duration_ms()
-                .max(u64::from(item.duration).saturating_mul(1000));
-            let frame = if do_seek || target_ms > 0 {
-                player
-                    .seek_ms(target_ms)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "no frame at seek position".to_string())?
-            } else {
-                player
-                    .next_frame()
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "no video frame decoded (need H.264/MP4)".to_string())?
-            };
-            Ok::<_, String>((
-                frame.image,
-                frame.pts_ms,
-                duration_ms,
-                level.load(Ordering::Relaxed),
-            ))
-        },
-    )?;
-    let _ = tx.send(ViewerOutcome::VideoProgress {
-        generation,
-        note: format!("Frame @ {pts_ms} ms / {duration_ms} ms · {buffered} chunk(s)"),
-        buffered_chunks: buffered,
-        pts_ms,
-        duration_ms,
-    });
-    Ok((image, pts_ms, duration_ms, buffered))
-}
-
-fn play_video_loop<S: gallery_core::RemoteBytes>(
-    session: &VaultSession,
-    cache: &mut MediaCache,
-    remote: &mut S,
-    item: &MediaItem,
-    cancel: Arc<AtomicBool>,
-    from_ms: u64,
-    tx: &Sender<ViewerOutcome>,
-    generation: JobGen,
-) -> std::result::Result<(u64, u64), String> {
-    // Snapshot before the demuxer borrows `cache` for the whole play loop.
-    let buffered_at_open = count_buffered(cache, session, item);
-    let _ = tx.send(ViewerOutcome::VideoProgress {
-        generation,
-        note: format!(
-            "Playing · {} · {buffered_at_open}/{} chunk(s)",
-            format_bytes_short(item.size),
-            item.chunks()
-        ),
-        buffered_chunks: buffered_at_open,
-        pts_ms: from_ms,
-        duration_ms: u64::from(item.duration).saturating_mul(1000),
-    });
-
-    drive_playback(
-        session,
-        cache,
-        remote,
-        item,
-        Arc::clone(&cancel),
-        |source| {
-            let level = source.buffered_counter();
-            let flag = source.cancel_flag();
-            let mut player = open_source(source, Arc::clone(&flag)).map_err(|e| e.to_string())?;
-            let duration_ms = player
-                .duration_ms()
-                .max(u64::from(item.duration).saturating_mul(1000));
-            let buffered_now = level.load(Ordering::Relaxed).max(buffered_at_open);
-
-            // Refresh duration once the demuxer is open (catalog duration may be stale/0).
-            let _ = tx.send(ViewerOutcome::VideoProgress {
-                generation,
-                note: format!(
-                    "Playing · {} · {buffered_now}/{} chunk(s)",
-                    format_bytes_short(item.size),
-                    item.chunks()
-                ),
-                buffered_chunks: buffered_now,
-                pts_ms: from_ms,
-                duration_ms,
-            });
-
-            let mut last_pts = 0u64;
-            if from_ms > 0 {
-                match player.seek_ms(from_ms) {
-                    Ok(Some(frame)) => {
-                        last_pts = frame.pts_ms;
-                        let _ = tx.send(ViewerOutcome::VideoFrame {
-                            generation,
-                            image: frame.image,
-                            pts_ms: frame.pts_ms,
-                            duration_ms,
-                            buffered_chunks: level.load(Ordering::Relaxed),
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        if cancel.load(Ordering::Acquire) {
-                            return Ok((last_pts, duration_ms));
-                        }
-                        return Err(e.to_string());
-                    }
-                }
-            } else {
-                // First decoded frame ASAP — no PTS pacing before the UI sees motion.
-                match player.next_frame() {
-                    Ok(Some(frame)) => {
-                        last_pts = frame.pts_ms;
-                        let _ = tx.send(ViewerOutcome::VideoFrame {
-                            generation,
-                            image: frame.image,
-                            pts_ms: frame.pts_ms,
-                            duration_ms,
-                            buffered_chunks: level.load(Ordering::Relaxed),
-                        });
-                    }
-                    Ok(None) => {
-                        return Err("no video frame decoded (need H.264/MP4)".into());
-                    }
-                    Err(e) => {
-                        if cancel.load(Ordering::Acquire) {
-                            return Ok((last_pts, duration_ms));
-                        }
-                        return Err(e.to_string());
-                    }
-                }
-            }
-
-            let wall_start = std::time::Instant::now();
-            let pts_origin = last_pts;
-
-            while !cancel.load(Ordering::Acquire) {
-                let frame = match player.next_frame() {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => break,
-                    Err(e) => {
-                        // Leave / pause sets the cancel flag while a read is in flight.
-                        if cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        return Err(e.to_string());
-                    }
-                };
-                // Pace to presentation timestamps (cap catch-up sleeps).
-                let target =
-                    wall_start + Duration::from_millis(frame.pts_ms.saturating_sub(pts_origin));
-                let now = std::time::Instant::now();
-                if target > now {
-                    let wait = (target - now).min(Duration::from_millis(80));
-                    let slice = Duration::from_millis(10);
-                    let mut left = wait;
-                    while left > Duration::ZERO && !cancel.load(Ordering::Acquire) {
-                        let step = left.min(slice);
-                        thread::sleep(step);
-                        left = left.saturating_sub(step);
-                    }
-                }
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                last_pts = frame.pts_ms;
-                if tx
-                    .send(ViewerOutcome::VideoFrame {
-                        generation,
-                        image: frame.image,
-                        pts_ms: frame.pts_ms,
-                        duration_ms,
-                        buffered_chunks: level.load(Ordering::Relaxed),
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok((last_pts, duration_ms))
-        },
-    )
-}
-
-/// Ensure chunk 0 is present. No-ops when open/play already cached it (no double-prepare).
-fn ensure_prepared<S: RemoteBytes>(
-    session: &VaultSession,
-    cache: &mut MediaCache,
-    remote: &mut S,
-    item: &MediaItem,
-) -> std::result::Result<(), String> {
-    if item.size == 0 || item.chunks() == 0 || cache.has_chunk(session, item, 0) {
-        return Ok(());
-    }
-    BufferedMediaSource::new(item.clone())
-        .prepare(session, cache, remote)
-        .map_err(|e| e.to_string())
-}
-
-fn count_buffered(cache: &MediaCache, vault: &VaultSession, item: &MediaItem) -> u32 {
-    let mut n = 0u32;
-    for i in 0..item.chunks() {
-        if cache.has_chunk(vault, item, i) {
-            n += 1;
-        }
-    }
-    n
-}
-
-fn format_bytes_short(n: u64) -> String {
-    gallery_core::format_bytes(n)
-}
-
-fn open_remote(session: &VaultSession) -> Result<IpcRemote, String> {
-    let mut remote = IpcRemote::connect_from_env()?;
-    remote
-        .hydrate_channels_from_catalog(session.catalog())
-        .map_err(|e| e.to_string())?;
-    Ok(remote)
+    Ok(())
 }
 
 /// Playback remote: cache misses dial the connector, including after a refused
@@ -924,7 +656,7 @@ struct LiveRemote<S, F> {
 
 impl<S, F> LiveRemote<S, F>
 where
-    F: FnMut() -> std::result::Result<S, String>,
+    F: FnMut() -> gallery_core::Result<S>,
 {
     fn new(connect: F) -> Self {
         Self {
@@ -933,58 +665,53 @@ where
         }
     }
 
-    fn connect_once(&mut self) -> gallery_core::Result<()> {
-        if self.inner.is_some() {
-            return Ok(());
-        }
-        match (self.connect)() {
-            Ok(remote) => {
-                self.inner = Some(remote);
-                Ok(())
-            }
-            Err(e) => Err(gallery_core::VaultError::Catalog(e)),
-        }
-    }
-
     fn call<T>(
         &mut self,
         op: impl Fn(&mut S) -> gallery_core::Result<T>,
     ) -> gallery_core::Result<T> {
-        if self.connect_once().is_err() {
-            // The pipe may have been busy at the first dial. Try once more
-            // before treating the miss as offline.
-            self.inner = None;
-            self.connect_once()?;
+        if self.inner.is_none() {
+            self.inner = Some((self.connect)()?);
         }
         match op(self.inner.as_mut().expect("connected")) {
-            Ok(value) => Ok(value),
-            Err(_) => {
-                // Drop the dead session and dial again. Android `MediaCache.chunk`
-                // falls through to `source.chunk` / `rangeBlocks` on a cache miss;
-                // a refused pipe must not stick as an offline error.
+            Err(VaultError::Connector {
+                retryable: true, ..
+            }) => {
                 self.inner = None;
-                self.connect_once()?;
+                self.inner = Some((self.connect)()?);
                 op(self.inner.as_mut().expect("reconnected"))
             }
+            result => result,
         }
     }
 }
 
 fn live_remote(
     session: &VaultSession,
-) -> LiveRemote<IpcRemote, impl FnMut() -> std::result::Result<IpcRemote, String>> {
-    let channels: Vec<(i64, String)> = session
-        .catalog()
-        .list_channels()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|ch| !ch.remote_key.is_empty())
-        .map(|ch| (ch.id, ch.remote_key))
-        .collect();
+    connector: SharedConnector,
+    cancel: Arc<AtomicBool>,
+) -> LiveRemote<IpcRemote, impl FnMut() -> gallery_core::Result<IpcRemote>> {
+    let access = session.worker_access();
+    let local = session.source_kind() == SourceKind::Local;
     LiveRemote::new(move || {
-        let mut remote = IpcRemote::connect_from_env()?;
-        for (id, key) in &channels {
-            remote.register_channel(*id, key.clone());
+        check_cancel(&cancel)?;
+        if local {
+            return Err(VaultError::InvalidChunk("local file is incomplete"));
+        }
+        // Tato may have synchronized new channels since this download worker
+        // started. Reload the account and routes on every connection.
+        let session = access.open()?;
+        let expected =
+            session
+                .catalog()
+                .setting("tato_account")?
+                .ok_or_else(|| VaultError::Connector {
+                    message: "Connect Tato to verify this vault's source account.".into(),
+                    retryable: false,
+                })?;
+        let mut remote = IpcRemote::connect(&connector, Arc::clone(&cancel))?;
+        remote.verify_account(&expected)?;
+        for channel in session.catalog().list_channels()? {
+            remote.register_channel(channel.id, channel.remote_key);
         }
         Ok(remote)
     })
@@ -993,7 +720,7 @@ fn live_remote(
 impl<S, F> gallery_core::RemoteBytes for LiveRemote<S, F>
 where
     S: gallery_core::RemoteBytes,
-    F: FnMut() -> std::result::Result<S, String>,
+    F: FnMut() -> gallery_core::Result<S>,
 {
     fn max_range(&self) -> u32 {
         CHUNK_BYTES
@@ -1061,52 +788,46 @@ mod tests {
     }
 
     #[test]
-    fn cancel_viewer_keeps_rx_so_session_is_reclaimed() {
+    fn viewer_uses_an_independent_vault_connection_and_stops_on_back() {
         let (dir, session) = temp_session();
+        let connector = Arc::new(Mutex::new(
+            crate::connector_spawn::ConnectorSupervisor::new(),
+        ));
         let mut jobs = MediaJobs::new();
-        let _ = jobs.open_viewer(session, MediaCache::memory_only(), sample_item());
-        assert!(jobs.viewer_busy());
-        jobs.cancel_viewer();
-        // Soft cancel must not drop the receiver — that was the leave-video leak.
-        assert!(
-            jobs.viewer_busy(),
-            "cancel_viewer must keep viewer_rx for VaultSession reclaim"
+        jobs.open_viewer(
+            session.worker_access(),
+            connector,
+            sample_item(),
+            0,
+            true,
+            1.,
         );
+        session
+            .catalog()
+            .set_setting("while-viewing", "yes")
+            .unwrap();
+        jobs.cancel_viewer();
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut reclaimed = false;
-        while Instant::now() < deadline {
-            match jobs.poll_viewer() {
-                Some(ViewerOutcome::Done { session, .. }) => {
-                    let _ = session.catalog().setting("reclaim");
-                    reclaimed = true;
-                    break;
-                }
-                Some(_) => {}
-                None => thread::sleep(Duration::from_millis(10)),
-            }
+        while jobs.viewer_busy() && Instant::now() < deadline {
+            jobs.poll_viewer();
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            reclaimed,
-            "cancelled viewer must return VaultSession via Done"
+        assert!(!jobs.viewer_busy());
+        assert_eq!(
+            session
+                .catalog()
+                .setting("while-viewing")
+                .unwrap()
+                .as_deref(),
+            Some("yes")
         );
-        assert!(!jobs.viewer_busy());
+        drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn discard_viewer_drops_rx_for_real_lock() {
-        let (dir, session) = temp_session();
-        let mut jobs = MediaJobs::new();
-        let _ = jobs.open_viewer(session, MediaCache::memory_only(), sample_item());
-        assert!(jobs.viewer_busy());
-        jobs.discard_viewer();
-        assert!(!jobs.viewer_busy());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn open_video_autoplays_first_frame_before_done() {
+    fn open_video_autoplays_and_accepts_seek_pause_and_resume() {
         // Seed vault with the faststart demo MP4 so open can prepare without IPC.
         static DEMO: &[u8] = include_bytes!("../../gallery-core/src/testdata_demo.mp4");
         let (dir, session) = temp_session();
@@ -1132,44 +853,52 @@ mod tests {
         }
 
         let mut jobs = MediaJobs::new();
-        let t0 = Instant::now();
-        let _ = jobs.open_viewer(session, MediaCache::new(), item);
-        assert!(jobs.viewer_busy());
+        let connector = Arc::new(Mutex::new(
+            crate::connector_spawn::ConnectorSupervisor::new(),
+        ));
+        let generation = jobs.open_viewer(session.worker_access(), connector, item, 0, true, 0.);
+        let first = wait_video(&mut jobs, |u| u.frame.is_some());
+        assert_eq!(first.generation, generation);
+        jobs.seek_video(2_000);
+        jobs.seek_video(5_000);
+        wait_video(&mut jobs, |u| {
+            !u.buffering && (4_800..6_800).contains(&u.position_ms)
+        });
+        jobs.set_video_playing(false);
+        thread::sleep(Duration::from_millis(150));
+        let paused = wait_video(&mut jobs, |u| !u.buffering).position_ms;
+        thread::sleep(Duration::from_millis(200));
+        let still_paused = wait_video(&mut jobs, |u| !u.buffering).position_ms;
+        assert!(
+            paused.abs_diff(still_paused) < 100,
+            "position advanced while paused"
+        );
+        jobs.set_video_playing(true);
+        wait_video(&mut jobs, |u| u.position_ms > still_paused + 100);
+        jobs.cancel_viewer();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while jobs.viewer_busy() && Instant::now() < deadline {
+            jobs.poll_viewer();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!jobs.viewer_busy(), "viewer failed to stop");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut saw_frame = false;
-        let mut frame_at = None;
-        let mut done = false;
-        while Instant::now() < deadline && !done {
+    fn wait_video(jobs: &mut MediaJobs, condition: impl Fn(&VideoUpdate) -> bool) -> VideoUpdate {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
             match jobs.poll_viewer() {
-                Some(ViewerOutcome::VideoFrame { .. }) => {
-                    if !saw_frame {
-                        saw_frame = true;
-                        frame_at = Some(t0.elapsed());
-                        // Soft-cancel after first frame — proves autoplay started
-                        // without waiting for a separate Play job.
-                        jobs.signal_viewer_cancel();
-                    }
-                }
-                Some(ViewerOutcome::Done { .. }) => {
-                    done = true;
-                }
-                Some(_) => {}
-                None => thread::sleep(Duration::from_millis(5)),
+                Some(ViewerOutcome::Video(update)) if condition(&update) => return update,
+                Some(ViewerOutcome::Done {
+                    result: ViewerResult::Failed(error),
+                    ..
+                }) => panic!("video failed: {error}"),
+                _ => thread::sleep(Duration::from_millis(10)),
             }
         }
-        assert!(saw_frame, "open must emit a decoded frame (autoplay)");
-        assert!(
-            done,
-            "cancel after first frame must reclaim session via Done"
-        );
-        let ms = frame_at.expect("timed").as_millis();
-        // Faststart fixture + vault hits should be well under a few seconds.
-        assert!(
-            ms < 5_000,
-            "first frame took {ms} ms — expected quick progressive open"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        panic!("video never reached the requested state");
     }
 
     #[test]
@@ -1187,31 +916,6 @@ mod tests {
             revision: "rev".into(),
             content_key: String::new(),
         };
-        let connects = std::sync::Arc::new(std::sync::Mutex::new(0u32));
-        let counter = std::sync::Arc::clone(&connects);
-        let mut remote = LiveRemote::new(move || {
-            let mut n = counter.lock().expect("connects");
-            *n += 1;
-            let attempt = *n;
-            drop(n);
-            if attempt == 1 {
-                Err("pipe busy".into())
-            } else {
-                Ok(ScriptedRemote {
-                    fail_chunk: false,
-                    bytes: b"RANGE".to_vec(),
-                })
-            }
-        });
-        let got = remote
-            .chunk(&item, 3)
-            .expect("online miss must fetch via connector, not vault-only");
-        assert_eq!(got, b"RANGE");
-        assert!(
-            *connects.lock().unwrap() >= 2,
-            "did not open a second connector session after the busy pipe"
-        );
-
         let connects = std::sync::Arc::new(std::sync::Mutex::new(0u32));
         let counter = std::sync::Arc::clone(&connects);
         let mut remote = LiveRemote::new(move || {
@@ -1247,7 +951,10 @@ mod tests {
 
         fn chunk(&mut self, _item: &MediaItem, _index: u32) -> gallery_core::Result<Vec<u8>> {
             if self.fail_chunk {
-                return Err(gallery_core::VaultError::Catalog("session dropped".into()));
+                return Err(VaultError::Connector {
+                    message: "session dropped".into(),
+                    retryable: true,
+                });
             }
             Ok(self.bytes.clone())
         }

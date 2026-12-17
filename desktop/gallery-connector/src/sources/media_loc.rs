@@ -12,6 +12,7 @@ use tatotalk_cli::types;
 #[derive(Debug, Clone)]
 pub struct MediaLoc {
     pub location: Vec<u8>,
+    pub preview: Option<Preview>,
     pub mime: String,
     pub size: u64,
     pub filename: Option<String>,
@@ -22,6 +23,14 @@ pub struct MediaLoc {
     pub revision: String,
     pub content_key: Option<String>,
 }
+
+#[derive(Debug, Clone)]
+pub enum Preview {
+    Embedded(std::sync::Arc<[u8]>),
+    Remote { location: Vec<u8>, size: u32 },
+}
+
+const MAX_PREVIEW: u32 = gallery_core::CHUNK_BYTES;
 
 pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
     if media.len() < 8 {
@@ -48,6 +57,8 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             }
             let n_sizes = pr.int().map_err(|e| e.to_string())?;
             let mut best: Option<(i64, i32, i64, u32, u32, u32)> = None;
+            let mut thumb = None;
+            let mut preview_pixels = 0;
             for _ in 0..n_sizes {
                 let sctor = match pr.ctor() {
                     Ok(c) => c,
@@ -77,9 +88,19 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
                     } else {
                         break;
                     }
-                    pr.uint().ok();
-                    pr.uint().ok();
-                    pr.bytes().ok();
+                    let width = pr.uint().map_err(|error| error.to_string())?;
+                    let height = pr.uint().map_err(|error| error.to_string())?;
+                    let pixels = width.saturating_mul(height);
+                    let bytes = pr.bytes().map_err(|error| error.to_string())?;
+                    if pixels > preview_pixels
+                        && width <= 640
+                        && height <= 640
+                        && bytes.len() <= MAX_PREVIEW as usize
+                        && is_jpeg(&bytes)
+                    {
+                        thumb = Some(Preview::Embedded(bytes.into()));
+                        preview_pixels = pixels;
+                    }
                     continue;
                 }
                 if sctor != types::C_PHOTO_SIZE {
@@ -110,6 +131,17 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
                 let h = pr.uint().unwrap_or(0);
                 let size_bytes = pr.uint().unwrap_or(0);
                 let px = w.saturating_mul(h);
+                if px > preview_pixels
+                    && w <= 640
+                    && h <= 640
+                    && (1..=MAX_PREVIEW).contains(&size_bytes)
+                {
+                    thumb = Some(Preview::Remote {
+                        location: photo_location(vol_id, local_id, secret),
+                        size: size_bytes,
+                    });
+                    preview_pixels = px;
+                }
                 let better = match &best {
                     Some((_, _, _, bw, bh, _)) => px >= bw.saturating_mul(*bh),
                     None => true,
@@ -120,13 +152,9 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             }
             let (vol_id, local_id, secret, width, height, size_bytes) =
                 best.ok_or_else(|| "no downloadable photo size".to_string())?;
-            let mut w = TLWriter::new();
-            w.ctor(0x14637196); // inputFileLocation
-            w.long(vol_id);
-            w.int(local_id);
-            w.long(secret);
             Ok(MediaLoc {
-                location: w.build(),
+                location: photo_location(vol_id, local_id, secret),
+                preview: thumb,
                 mime: "image/jpeg".into(),
                 size: u64::from(size_bytes),
                 filename: Some("photo.jpg".into()),
@@ -145,14 +173,28 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             }
             let inner = &media[8..];
             let mut dr = TLReader::new(inner);
-            dr.ctor().ok();
-            let doc_id = dr.ulong().unwrap_or(0) as i64;
-            let doc_ah = dr.ulong().unwrap_or(0) as i64;
-            dr.uint().ok();
-            let mime = dr.string().unwrap_or_else(|_| "application/octet-stream".into());
-            let doc_size = dr.int().unwrap_or(0).max(0) as u64;
+            let document_ctor = dr.ctor().map_err(|error| error.to_string())?;
+            let doc_id = dr.long().map_err(|error| error.to_string())?;
+            let doc_ah = dr.long().map_err(|error| error.to_string())?;
+            dr.uint().map_err(|error| error.to_string())?;
+            let mime = dr
+                .string()
+                .map_err(|error| error.to_string())?
+                .trim()
+                .to_ascii_lowercase();
+            let doc_size = dr.int().map_err(|error| error.to_string())?;
+            if doc_size <= 0 {
+                return Err("Tato media length is outside the supported range".into());
+            }
+            let doc_size = doc_size as u64;
+            let preview = if document_ctor == 0x87232BC7 {
+                document_preview(&mut dr)
+            } else {
+                None
+            };
             let filename = types::scan_document_filename(media);
-            let (width, height, duration) = document_av_hints(media);
+            let mime = gallery_mime(&mime, filename.as_deref())
+                .ok_or_else(|| "unsupported Tato media type".to_owned())?;
             let mut w = TLWriter::new();
             w.ctor(0x430F0724); // inputDocumentFileLocation
             w.long(doc_id);
@@ -160,12 +202,14 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             w.int(0);
             Ok(MediaLoc {
                 location: w.build(),
+                preview,
                 mime,
                 size: doc_size,
                 filename,
-                width,
-                height,
-                duration,
+                // Document attribute layout varies with the Tato schema revision.
+                width: 0,
+                height: 0,
+                duration: 0,
                 revision: format!("doc:{doc_id}:{doc_size}"),
                 content_key: Some(format!("doc:{doc_id:x}:{doc_ah:x}")),
             })
@@ -174,10 +218,72 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
     }
 }
 
-fn document_av_hints(_media: &[u8]) -> (u32, u32, u32) {
-    // Attribute walking is not stable across Potato document layouts; leave 0 until
-    // a dedicated parser lands. Gallery treats these as untrusted hints anyway.
-    (0, 0, 0)
+/// The known legacy document layout has one PhotoSize immediately after size.
+fn document_preview(reader: &mut TLReader<'_>) -> Option<Preview> {
+    let kind = reader.ctor().ok()?;
+    if !matches!(kind, types::C_PHOTO_SIZE | types::C_PHOTO_CACHED_SIZE) {
+        return None;
+    }
+    reader.string().ok()?;
+    if reader.ctor().ok()? != types::C_FILE_LOCATION {
+        return None;
+    }
+    reader.int().ok()?; // dc_id, routing stays on the selected connector connection.
+    let volume = reader.long().ok()?;
+    let local = reader.int().ok()?;
+    let secret = reader.long().ok()?;
+    let width = reader.uint().ok()?;
+    let height = reader.uint().ok()?;
+    if !(1..=640).contains(&width) || !(1..=640).contains(&height) {
+        return None;
+    }
+    if kind == types::C_PHOTO_CACHED_SIZE {
+        let bytes = reader.bytes().ok()?;
+        if bytes.len() > MAX_PREVIEW as usize || !is_jpeg(&bytes) {
+            return None;
+        }
+        return Some(Preview::Embedded(bytes.into()));
+    }
+    let size = reader.uint().ok()?;
+    if !(1..=MAX_PREVIEW).contains(&size) {
+        return None;
+    }
+    Some(Preview::Remote {
+        location: photo_location(volume, local, secret),
+        size,
+    })
+}
+
+fn photo_location(volume: i64, local: i32, secret: i64) -> Vec<u8> {
+    let mut writer = TLWriter::new();
+    writer.ctor(0x14637196); // inputFileLocation
+    writer.long(volume);
+    writer.int(local);
+    writer.long(secret);
+    writer.build()
+}
+
+pub fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9])
+}
+
+fn gallery_mime(declared: &str, name: Option<&str>) -> Option<String> {
+    if declared.starts_with("image/") || declared.starts_with("video/") {
+        return Some(declared.to_owned());
+    }
+    let extension = name?.rsplit_once('.')?.1.to_ascii_lowercase();
+    let mime = match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        _ => return None,
+    };
+    Some(mime.into())
 }
 
 /// Fetch `[offset, offset+length)` via `upload.getFile` into RAM (no disk staging).
@@ -187,57 +293,98 @@ pub fn fetch_range(
     offset: u64,
     length: u32,
 ) -> Result<Vec<u8>, String> {
-    if length == 0 {
-        return Ok(Vec::new());
+    if length == 0 || length > 1024 * 1024 || offset > i32::MAX as u64 {
+        return Err("invalid upload.getFile range".into());
     }
-    if offset > i32::MAX as u64 {
-        return Err("offset exceeds int32 upload.getFile address space".into());
+    let request_len = length.max(gallery_core::CHUNK_BYTES).next_power_of_two();
+    if offset % u64::from(request_len) != 0 {
+        return Err("unaligned upload.getFile range".into());
     }
-    let mut out = Vec::with_capacity(length as usize);
-    let mut cur = offset as u32;
-    let end = offset.saturating_add(u64::from(length));
-    // Match gallery-ipc rpc_block (128 KiB). Larger MTProto windows are fine on
-    // the wire to Telegram, but we assemble only what the IPC range asked for
-    // and never forward a multi-MiB blob as one hex frame.
-    const CHUNK: u32 = 128 * 1024;
+    let mut request = TLWriter::new();
+    request.ctor(
+        schema::find_ctor("upload.getFile")
+            .ok_or_else(|| "upload.getFile missing from schema".to_string())?,
+    );
+    request.buf.extend_from_slice(location);
+    request.int(offset as i32);
+    request.int(request_len as i32);
+    let raw = conn.invoke(&request.build())?;
+    let mut reader = TLReader::new(&raw);
+    match reader.ctor().map_err(|error| error.to_string())? {
+        0x096A18D5 => {}
+        ctor => return Err(format!("upload.getFile unexpected 0x{ctor:08X}")),
+    }
+    reader.ctor().map_err(|error| error.to_string())?;
+    reader.int().map_err(|error| error.to_string())?;
+    let mut bytes = reader.bytes().map_err(|error| error.to_string())?;
+    if bytes.len() < length as usize {
+        return Err("upload.getFile returned an incomplete range".into());
+    }
+    bytes.truncate(length as usize);
+    Ok(bytes)
+}
 
-    while (cur as u64) < end {
-        let want = ((end - cur as u64) as u32).min(CHUNK).min(length);
-        let mut wf = TLWriter::new();
-        wf.ctor(
-            schema::find_ctor("upload.getFile")
-                .ok_or_else(|| "upload.getFile missing from schema".to_string())?,
-        );
-        wf.buf.extend_from_slice(location);
-        wf.int(cur as i32);
-        wf.int(want as i32);
-        let raw = conn.invoke(&wf.build())?;
-        if raw.len() < 4 {
-            return Err("upload.getFile empty response".into());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_with_thumbnail(document_ctor: u32, thumb_ctor: u32) -> Vec<u8> {
+        let mut writer = TLWriter::new();
+        writer
+            .ctor(types::C_MEDIA_DOCUMENT)
+            .int(1)
+            .ctor(document_ctor)
+            .long(16)
+            .long(42)
+            .uint(0)
+            .string("video/mp4")
+            .int(122_000);
+        writer
+            .ctor(thumb_ctor)
+            .string("m")
+            .ctor(types::C_FILE_LOCATION)
+            .int(3)
+            .long(20)
+            .int(30)
+            .long(40)
+            .uint(320)
+            .uint(240);
+        if thumb_ctor == types::C_PHOTO_CACHED_SIZE {
+            writer.bytes(&[0xff, 0xd8, 0xff, 0xd9]);
+        } else {
+            writer.uint(8_000);
         }
-        let c = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        if c == types::C_MEDIA_EMPTY {
-            break;
-        }
-        if c != 0x096A18D5 {
-            return Err(format!("upload.getFile unexpected 0x{c:08X}"));
-        }
-        let mut rr = TLReader::new(&raw[4..]);
-        rr.ctor().map_err(|e| e.to_string())?;
-        rr.int().ok();
-        let bytes = rr.bytes().map_err(|e| e.to_string())?;
-        if bytes.is_empty() {
-            break;
-        }
-        let take = bytes.len().min(length as usize - out.len());
-        out.extend_from_slice(&bytes[..take]);
-        cur = cur.wrapping_add(bytes.len() as u32);
-        if (bytes.len() as u32) < want {
-            break;
-        }
-        if out.len() >= length as usize {
-            break;
-        }
+        writer.build()
     }
-    Ok(out)
+
+    #[test]
+    fn known_video_document_exposes_its_remote_and_embedded_thumbnails() {
+        let document =
+            extract_media_location(&video_with_thumbnail(0x87232BC7, types::C_PHOTO_SIZE)).unwrap();
+        assert_ne!(document.location, photo_location(20, 30, 40));
+        assert!(
+            matches!(document.preview, Some(Preview::Remote { location, size: 8_000 })
+            if location == photo_location(20, 30, 40))
+        );
+
+        let embedded = extract_media_location(&video_with_thumbnail(
+            0x87232BC7,
+            types::C_PHOTO_CACHED_SIZE,
+        ))
+        .unwrap();
+        assert!(matches!(embedded.preview, Some(Preview::Embedded(bytes)) if is_jpeg(&bytes)));
+
+        let unknown =
+            extract_media_location(&video_with_thumbnail(0x87232BC8, types::C_PHOTO_SIZE)).unwrap();
+        assert!(unknown.preview.is_none());
+    }
+
+    #[test]
+    fn generic_document_mime_uses_supported_filename_extension() {
+        assert_eq!(
+            gallery_mime("application/octet-stream", Some("Demo.MP4")).as_deref(),
+            Some("video/mp4")
+        );
+        assert!(gallery_mime("application/octet-stream", Some("Other.pdf")).is_none());
+    }
 }

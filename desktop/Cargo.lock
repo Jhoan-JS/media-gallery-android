@@ -1368,6 +1368,7 @@ dependencies = [
  "gallery-core",
  "hex",
  "hmac",
+ "libc",
  "rand",
  "serde",
  "serde_json",

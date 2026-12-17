@@ -43,7 +43,8 @@ pub trait RemoteBytes {
         }
         let max = self.max_range();
         let offset = u64::from(first) * u64::from(CHUNK_BYTES);
-        let length = (u64::from(count) * u64::from(CHUNK_BYTES)).min(item.size.saturating_sub(offset));
+        let length =
+            (u64::from(count) * u64::from(CHUNK_BYTES)).min(item.size.saturating_sub(offset));
         if length == 0 || length > u64::from(max) {
             return Err(VaultError::InvalidChunk("invalid range length"));
         }
@@ -101,7 +102,7 @@ impl MediaCache {
         let expected = item
             .chunk_len(index)
             .ok_or(VaultError::InvalidChunk("chunk index out of range"))?;
-        let id = item.media_chunk_id(index);
+        let id = vault.media_chunk_id(item, index);
 
         if let Some(bytes) = self.cached_chunk(vault, item, index)? {
             return Ok(bytes);
@@ -118,6 +119,22 @@ impl MediaCache {
         Ok(bytes)
     }
 
+    /// Keep an independently durable copy before the queue advances its progress.
+    pub(crate) fn download_chunk<S: RemoteBytes>(
+        &mut self,
+        vault: &VaultSession,
+        source: &mut S,
+        item: &MediaItem,
+        index: u32,
+    ) -> Result<()> {
+        let bytes = self.chunk(vault, source, item, index)?;
+        let id = vault.media_chunk_id(item, index);
+        if !vault.has_pinned_chunk(&id) {
+            vault.put_chunk(&id, &bytes)?;
+        }
+        Ok(())
+    }
+
     /// Memory / vault hit only — does not dial the connector.
     pub fn cached_chunk(
         &mut self,
@@ -125,11 +142,12 @@ impl MediaCache {
         item: &MediaItem,
         index: u32,
     ) -> Result<Option<Vec<u8>>> {
+        vault.check_unlocked()?;
         let expected = match item.chunk_len(index) {
             Some(n) => n as usize,
             None => return Err(VaultError::InvalidChunk("chunk index out of range")),
         };
-        let id = item.media_chunk_id(index);
+        let id = vault.media_chunk_id(item, index);
         if let Some(bytes) = self.decoded.get(&id) {
             return Ok(Some(bytes));
         }
@@ -156,7 +174,7 @@ impl MediaCache {
     }
 
     pub fn has_chunk(&self, vault: &VaultSession, item: &MediaItem, index: u32) -> bool {
-        let id = item.media_chunk_id(index);
+        let id = vault.media_chunk_id(item, index);
         if self.decoded.contains(&id) {
             return true;
         }
@@ -198,11 +216,14 @@ impl MediaCache {
                 let expect_index = cursor + i as u32;
                 let expected = item
                     .chunk_len(expect_index)
-                    .ok_or(VaultError::InvalidChunk("range index"))? as usize;
+                    .ok_or(VaultError::InvalidChunk("range index"))?
+                    as usize;
                 if index != expect_index || block.len() != expected {
-                    return Err(VaultError::InvalidChunk("range incomplete or wrong revision"));
+                    return Err(VaultError::InvalidChunk(
+                        "range incomplete or wrong revision",
+                    ));
                 }
-                let id = item.media_chunk_id(index);
+                let id = vault.media_chunk_id(item, index);
                 self.write_cache(vault, &id, &block)?;
                 self.decoded.put(id, block);
             }
@@ -217,6 +238,7 @@ impl MediaCache {
         vault: &VaultSession,
         item: &MediaItem,
     ) -> Result<Option<Vec<u8>>> {
+        vault.check_unlocked()?;
         let key = item.cache_key();
         if let Some(bytes) = self.previews.get(&key) {
             return Ok(Some(bytes));
@@ -271,6 +293,7 @@ impl MediaCache {
         source: &mut S,
         item: &MediaItem,
     ) -> Result<Vec<u8>> {
+        vault.check_unlocked()?;
         let key = item.cache_key();
         if let Some(bytes) = self.previews.get(&key) {
             return Ok(bytes);
@@ -357,12 +380,12 @@ impl MediaCache {
             return Ok(());
         }
         for i in 0..item.chunks() {
-            let _ = vault.remove_chunk(&item.media_chunk_id(i));
+            let _ = vault.remove_chunk(&vault.media_chunk_id(item, i));
         }
         let _ = vault.remove_chunk(&item.thumb_chunk_id());
         self.previews.remove_key(&item.cache_key());
         for i in 0..item.chunks() {
-            self.decoded.remove_key(&item.media_chunk_id(i));
+            self.decoded.remove_key(&vault.media_chunk_id(item, i));
         }
         Ok(())
     }
@@ -371,7 +394,12 @@ impl MediaCache {
         if self.memory_only {
             return Ok(());
         }
-        vault.put_chunk(id, bytes)
+        match vault.put_cached_chunk(id, bytes) {
+            // A full transient cache must not turn a successful read into a
+            // playback error. Offline writes still report a full disk.
+            Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull => Ok(()),
+            result => result,
+        }
     }
 }
 
@@ -556,8 +584,14 @@ mod tests {
             max_range: CHUNK_BYTES,
         };
         let mut cache = MediaCache::new();
-        assert_eq!(cache.chunk(&vault, &mut source, &a, 0).unwrap(), vec![1u8; 8]);
-        assert_eq!(cache.chunk(&vault, &mut source, &b, 0).unwrap(), vec![2u8; 8]);
+        assert_eq!(
+            cache.chunk(&vault, &mut source, &a, 0).unwrap(),
+            vec![1u8; 8]
+        );
+        assert_eq!(
+            cache.chunk(&vault, &mut source, &b, 0).unwrap(),
+            vec![2u8; 8]
+        );
         assert_ne!(a.media_chunk_id(0), b.media_chunk_id(0));
         let _ = std::fs::remove_dir_all(&dir);
     }

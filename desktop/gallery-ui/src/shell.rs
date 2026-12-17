@@ -1,6 +1,6 @@
 use crate::connector_spawn::ConnectorSupervisor;
 use crate::icons::{draw, Icon};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -11,24 +11,22 @@ use eframe::egui::{
     self, Color32, ColorImage, Frame, Margin, RichText, Rounding, Sense, Stroke, TextEdit,
     TextureHandle, TextureOptions, Vec2,
 };
+use gallery_core::catalog::MediaScope;
+use gallery_core::download::Transfer;
 use gallery_core::{
-    format_bytes, percent, remaining_label, theme, vault_exists, Destination, DownloadQueue,
-    DownloadRow, DownloadStatus, MediaCache, MediaItem, RgbaImage, SessionLockPrefs, SourceKind,
-    StepOutcome, VaultError, VaultSession, ERROR_CHANGED, ERROR_NO_SPACE,
-    STRICT_PASSPHRASE_MIN_LEN,
+    format_bytes, percent, remaining_label, theme, vault_exists, Destination, DownloadRow,
+    DownloadStatus, MediaItem, RgbaImage, SessionLockPrefs, SourceKind, VaultError, VaultSession,
+    ERROR_CHANGED, ERROR_NO_SPACE, STRICT_PASSPHRASE_MIN_LEN,
 };
 
 use crate::ipc_bridge::IpcRemote;
-use crate::media_jobs::{
-    start_video_play, start_video_seek, MediaJobs, ViewerOutcome, ViewerResult,
-};
+use crate::media_jobs::{DownloadCommand, MediaJobs, ViewerOutcome, ViewerResult};
 use crate::viewport_state::LocalViewports;
 
 /// Result of a background Connect Tato / catalog sync job.
 struct ConnectOutcome {
-    session: VaultSession,
-    media_cache: MediaCache,
-    result: Result<(String, usize, usize), String>,
+    requested_from: SourceKind,
+    result: gallery_core::Result<(usize, usize)>,
 }
 
 /// Approximate DESIGN.md rail breakpoint (600 dp wide, 340 dp high) in egui points.
@@ -63,6 +61,16 @@ enum Action {
     ConnectTato,
 }
 
+struct GridPage {
+    scope: MediaScope,
+    query: String,
+    videos_only: bool,
+    total: usize,
+    first: usize,
+    items: Vec<MediaItem>,
+    tile_pitch: f32,
+}
+
 pub struct GalleryApp {
     destination: Destination,
     screen: Screen,
@@ -84,12 +92,14 @@ pub struct GalleryApp {
     favorite_count: i64,
     import_path: String,
     toast: String,
-    media_cache: MediaCache,
-    download_queue: DownloadQueue,
+    download_transfer: Option<Transfer>,
+    download_running: bool,
+    offline_tab: bool,
+    import_rx: Option<Receiver<gallery_core::Result<MediaItem>>>,
     download_rows: Vec<DownloadRow>,
     download_notice: String,
     /// Optional live IPC remote (dropped between ops so mock can accept next client).
-    library_items: Vec<MediaItem>,
+    grid: Option<GridPage>,
     thumb_textures: HashMap<String, TextureHandle>,
     /// Keys that failed decode / fetch — show placeholder, do not spin forever.
     thumb_miss: HashMap<String, ()>,
@@ -101,7 +111,11 @@ pub struct GalleryApp {
     video_pts_ms: u64,
     video_duration_ms: u64,
     video_playing: bool,
-    video_buffered: u32,
+    video_buffering: bool,
+    video_ended: bool,
+    video_drag_ms: Option<u64>,
+    video_start_ms: u64,
+    video_volume: f32,
     media_jobs: MediaJobs,
     /// Background Connect Tato job (keeps the egui thread responsive).
     connect_rx: Option<Receiver<ConnectOutcome>>,
@@ -114,14 +128,18 @@ pub struct GalleryApp {
     settings_phrase: String,
     settings_phrase_confirm: String,
     idle_mins_buf: String,
-    /// Update/sync clicked while the vault key is still on a viewer worker.
-    sync_after_idle: bool,
+    thumb_retry: HashMap<String, (u8, Instant)>,
+    thumb_order: VecDeque<String>,
+    playback_checkpoint: Instant,
 }
 
 impl GalleryApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_design_theme(&cc.egui_ctx);
-        let vault_root = default_vault_root();
+        Self::with_context(&cc.egui_ctx, default_vault_root())
+    }
+
+    fn with_context(ctx: &egui::Context, vault_root: PathBuf) -> Self {
+        apply_design_theme(ctx);
         let exists = vault_exists(&vault_root);
         let strict = VaultSession::strict_enabled(&vault_root);
         let lock_prefs = SessionLockPrefs::load(&vault_root);
@@ -145,11 +163,13 @@ impl GalleryApp {
             favorite_count: 0,
             import_path: String::new(),
             toast: String::new(),
-            media_cache: MediaCache::new(),
-            download_queue: DownloadQueue::new(),
+            download_transfer: None,
+            download_running: false,
+            offline_tab: false,
+            import_rx: None,
             download_rows: Vec::new(),
             download_notice: String::new(),
-            library_items: Vec::new(),
+            grid: None,
             thumb_textures: HashMap::new(),
             thumb_miss: HashMap::new(),
             viewer_item: None,
@@ -159,7 +179,11 @@ impl GalleryApp {
             video_pts_ms: 0,
             video_duration_ms: 0,
             video_playing: false,
-            video_buffered: 0,
+            video_buffering: false,
+            video_ended: false,
+            video_drag_ms: None,
+            video_start_ms: 0,
+            video_volume: 1.0,
             media_jobs: MediaJobs::new(),
             connect_rx: None,
             connector: Arc::new(Mutex::new(ConnectorSupervisor::new())),
@@ -169,7 +193,9 @@ impl GalleryApp {
             settings_phrase: String::new(),
             settings_phrase_confirm: String::new(),
             idle_mins_buf: idle_mins_string(lock_prefs.idle_lock_secs),
-            sync_after_idle: false,
+            thumb_retry: HashMap::new(),
+            thumb_order: VecDeque::new(),
+            playback_checkpoint: Instant::now(),
         }
     }
 }
@@ -178,6 +204,7 @@ impl eframe::App for GalleryApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_connect_job(ctx);
         self.poll_media_jobs(ctx);
+        self.poll_import(ctx);
         if self.unlocked {
             self.track_activity_and_maybe_lock(ctx);
         }
@@ -191,8 +218,13 @@ impl eframe::App for GalleryApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_playback();
         self.persist_active_viewport();
-        if let Ok(mut supervisor) = self.connector.lock() {
+        if let Some(session) = &self.session {
+            session.revoke();
+        }
+        self.media_jobs = MediaJobs::new();
+        if let Ok(mut supervisor) = self.connector.try_lock() {
             supervisor.shutdown_owned();
         }
     }
@@ -347,12 +379,7 @@ impl GalleryApp {
             match VaultSession::create(&self.vault_root, self.pin.as_bytes(), phrase) {
                 Ok(session) => {
                     let _ = session.catalog().set_setting("created_by", "gallery-ui");
-                    let _ = session
-                        .catalog()
-                        .set_setting("active_source", SourceKind::Local.key());
-                    let _ = session
-                        .catalog()
-                        .upsert_channel(1, "On this device", "local");
+                    let _ = session.set_active_source(SourceKind::Local);
                     let _ = self.lock_prefs.save(&self.vault_root);
                     Ok(session)
                 }
@@ -362,21 +389,24 @@ impl GalleryApp {
 
         match result {
             Ok(session) => {
-                if let Ok(Some(saved)) = session.catalog().setting("active_source") {
-                    if let Some(kind) = SourceKind::parse(&saved) {
-                        self.source = kind;
+                let kind = session
+                    .active_source()
+                    .ok()
+                    .flatten()
+                    .filter(|kind| matches!(kind, SourceKind::Local | SourceKind::Tato))
+                    .unwrap_or(SourceKind::Local);
+                let session = match session.for_source(kind) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        self.status = format!("Could not open the library: {error}");
+                        return;
                     }
-                }
-                self.viewports.hydrate_from_session(self.source, &session);
-                let _ = DownloadQueue::on_unlock(&session);
-                let has_work = session.catalog().next_download().ok().flatten().is_some();
+                };
+                self.source = kind;
+                self.viewports.hydrate_from_session(kind, &session);
                 self.session = Some(session);
                 self.refresh_counts();
                 self.refresh_download_rows();
-                if has_work {
-                    self.download_queue.wake();
-                    self.download_notice = "Resuming your downloads.".into();
-                }
                 self.unlocked = true;
                 self.pin.clear();
                 self.passphrase.clear();
@@ -546,6 +576,9 @@ impl GalleryApp {
             return;
         }
         let leaving = self.destination;
+        if matches!(self.overlay, Overlay::Viewer) {
+            self.close_viewer();
+        }
         self.persist_active_viewport();
         self.destination = dest;
         self.overlay = Overlay::None;
@@ -569,11 +602,11 @@ impl GalleryApp {
             Destination::Library => self.library_page(ui),
             Destination::Saved => {
                 self.directory_header(ui, "Saved", self.source.label());
-                if self.favorite_count == 0 {
+                if self.prepare_grid(MediaScope::Saved) == 0 {
                     if empty_block(
                         ui,
                         "No saved items",
-                        "Your favorite photos and videos will appear here on this PC.",
+                        "Mark a photo or video as a favorite in the viewer.",
                         &[("Browse library", Action::Browse)],
                     )
                     .is_some()
@@ -581,11 +614,7 @@ impl GalleryApp {
                         self.switch_destination(Destination::Library);
                     }
                 } else {
-                    ui.label(
-                        RichText::new(format!("Saved on this PC · {}", self.favorite_count))
-                            .size(14.0)
-                            .color(color(theme::MUTED)),
-                    );
+                    self.media_grid(ui, MediaScope::Saved);
                 }
             }
             Destination::Downloads => self.downloads_page(ui),
@@ -609,8 +638,24 @@ impl GalleryApp {
     fn downloads_page(&mut self, ui: &mut egui::Ui) {
         self.directory_header(ui, "Downloads", self.source.label());
 
-        // Prefer live catalog when the session is present; otherwise keep last
-        // refreshed rows so a background download step cannot flash "Queue empty".
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.offline_tab, false, "Queue");
+            ui.selectable_value(&mut self.offline_tab, true, "Available offline");
+        });
+        ui.add_space(12.);
+        if self.offline_tab {
+            if self.prepare_grid(MediaScope::Offline) == 0 {
+                empty_block(
+                    ui,
+                    "No offline media",
+                    "Save a photo or video to open it offline.",
+                    &[],
+                );
+            } else {
+                self.media_grid(ui, MediaScope::Offline);
+            }
+            return;
+        }
         let (total, pending, bytes) = self
             .session
             .as_ref()
@@ -630,16 +675,13 @@ impl GalleryApp {
         let saved = self
             .session
             .as_ref()
-            .and_then(|s| {
-                s.catalog().list_media(None, 500).ok().map(|items| {
-                    items
-                        .iter()
-                        .filter(|i| s.catalog().is_offline(i).unwrap_or(false))
-                        .count()
-                })
+            .and_then(|session| {
+                session
+                    .catalog()
+                    .count_media(MediaScope::Offline, "", false)
+                    .ok()
             })
             .unwrap_or(0);
-
         if self.download_rows.is_empty() && total == 0 {
             if !self.download_notice.is_empty() {
                 ui.label(
@@ -666,7 +708,7 @@ impl GalleryApp {
             return;
         }
 
-        let live = self.download_queue.running && pending > 0;
+        let live = self.download_running && pending > 0;
         let actions_enabled = total > 0;
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
@@ -725,7 +767,7 @@ impl GalleryApp {
         ui.add_space(12.0);
 
         let rows = self.download_rows.clone();
-        let transfer = self.download_queue.transfer().cloned();
+        let transfer = self.download_transfer.clone();
         let mut action: Option<DlAction> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -932,8 +974,8 @@ impl GalleryApp {
     }
 
     fn library_page(&mut self, ui: &mut egui::Ui) {
-        self.ensure_library_items();
         self.library_header(ui);
+        let count = self.prepare_grid(MediaScope::Library);
         if !self.toast.is_empty() {
             ui.add_space(8.);
             ui.horizontal(|ui| {
@@ -949,12 +991,8 @@ impl GalleryApp {
         }
         ui.add_space(12.);
         let view = self.viewports.view(self.source, Destination::Library);
-        if self.library_items.is_empty() && view.search.trim().is_empty() && !view.videos_only {
-            if self.session.is_none()
-                && (self.connect_rx.is_some()
-                    || self.media_jobs.thumb_busy()
-                    || self.media_jobs.download_busy())
-            {
+        if count == 0 && view.search.trim().is_empty() && !view.videos_only {
+            if self.connect_rx.is_some() {
                 ui.centered_and_justified(|ui| {
                     ui.spinner();
                 });
@@ -985,19 +1023,14 @@ impl GalleryApp {
                 self.run_action(action);
             }
         } else {
-            self.library_grid(ui);
+            self.media_grid(ui, MediaScope::Library);
         }
     }
 
-    fn library_grid(&mut self, ui: &mut egui::Ui) {
-        let view = self.viewports.view(self.source, Destination::Library);
-        let query = view.search.trim().to_lowercase();
-        let visible: Vec<_> = self
-            .library_items
-            .iter()
-            .filter(|item| matches_filter(item, &query, view.videos_only))
-            .collect();
-        if visible.is_empty() {
+    fn media_grid(&mut self, ui: &mut egui::Ui, scope: MediaScope) {
+        let dest = self.destination;
+        let total = self.prepare_grid(scope);
+        if total == 0 {
             if empty_block(
                 ui,
                 "No matches",
@@ -1010,19 +1043,73 @@ impl GalleryApp {
             }
             return;
         }
+        let view = self.viewports.view(self.source, dest);
+        let gap = 6.;
+        let width = ui.available_width().floor().max(60.);
+        let cols = ((width + gap) / 164.).floor().max(1.) as usize;
+        let side = ((width - gap * (cols - 1) as f32) / cols as f32).max(1.);
+        let pitch = side + gap;
+        let Some(grid) = self.grid.as_mut() else {
+            return;
+        };
+        let Some(session) = &self.session else { return };
+        let mut scroll = view.scroll_offset;
+        if grid.tile_pitch != pitch {
+            if view.anchor_id > 0 {
+                let position = session
+                    .catalog()
+                    .media_position(
+                        scope,
+                        &grid.query,
+                        grid.videos_only,
+                        view.anchor_channel,
+                        view.anchor_id,
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(view.list_position);
+                let anchored = (position.max(0) as usize).min(total - 1);
+                scroll = (anchored / cols) as f32 * pitch + view.anchor_offset.clamp(0., pitch);
+            }
+            grid.tile_pitch = pitch;
+        }
         let mut open = None;
         let mut next_thumb = None;
-        let gap = 6.;
+        let mut query_error = None;
+        ui.spacing_mut().item_spacing = Vec2::splat(gap);
         let output = egui::ScrollArea::vertical()
-            .id_salt(("library-grid", self.source.key()))
-            .vertical_scroll_offset(view.scroll_offset)
+            .id_salt(("media-grid", self.source.key(), dest))
+            .vertical_scroll_offset(scroll)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let width = ui.available_width().floor();
-                let cols = ((width + gap) / 164.).floor().max(2.) as usize;
-                let side = (width - gap * (cols - 1) as f32) / cols as f32;
-                ui.spacing_mut().item_spacing = Vec2::splat(gap);
-                for row in visible.chunks(cols) {
+            .show_rows(ui, side, total.div_ceil(cols), |ui, rows| {
+                let start = (rows.start * cols).min(total);
+                let end = (rows.end * cols).min(total);
+                if start >= end {
+                    return;
+                }
+                if start < grid.first || end > grid.first + grid.items.len() {
+                    let first = start / 128 * 128;
+                    let limit = (end - first).max(128);
+                    match session.catalog().query_media(
+                        scope,
+                        &grid.query,
+                        grid.videos_only,
+                        limit as i64,
+                        first as i64,
+                    ) {
+                        Ok(items) => {
+                            grid.first = first;
+                            grid.items = items;
+                        }
+                        Err(error) => {
+                            query_error = Some(error);
+                            return;
+                        }
+                    }
+                }
+                let first = start.saturating_sub(grid.first).min(grid.items.len());
+                let last = end.saturating_sub(grid.first).min(grid.items.len());
+                for row in grid.items[first..last].chunks(cols) {
                     ui.horizontal(|ui| {
                         for item in row {
                             let (rect, response) =
@@ -1042,8 +1129,12 @@ impl GalleryApp {
                             if next_thumb.is_none()
                                 && !self.thumb_miss.contains_key(&key)
                                 && !self.thumb_textures.contains_key(&key)
+                                && self
+                                    .thumb_retry
+                                    .get(&key)
+                                    .is_none_or(|(_, after)| Instant::now() >= *after)
                             {
-                                next_thumb = Some((*item).clone());
+                                next_thumb = Some(item.clone());
                             }
                             let p = ui.painter();
                             p.rect_filled(rect, 8., color(theme::SURFACE_RAISED));
@@ -1142,7 +1233,7 @@ impl GalleryApp {
                                 );
                             }
                             if response.clicked() {
-                                open = Some((*item).clone());
+                                open = Some(item.clone());
                             }
                             response.on_hover_text(format!(
                                 "{} · {}",
@@ -1153,9 +1244,22 @@ impl GalleryApp {
                     });
                 }
             });
-        self.viewports
-            .view_mut(self.source, Destination::Library)
-            .scroll_offset = output.state.offset.y;
+        let viewport = self.viewports.view_mut(self.source, dest);
+        viewport.scroll_offset = output.state.offset.y;
+        let row = (viewport.scroll_offset / pitch).floor().max(0.) as usize;
+        let index = (row * cols).min(total - 1);
+        if let Some(item) = index
+            .checked_sub(grid.first)
+            .and_then(|index| grid.items.get(index))
+        {
+            viewport.anchor_channel = item.channel;
+            viewport.anchor_id = item.id;
+            viewport.list_position = index as i64;
+            viewport.anchor_offset = (viewport.scroll_offset - row as f32 * pitch).max(0.);
+        }
+        if let Some(error) = query_error {
+            self.toast = format!("Library query failed: {error}");
+        }
         if let Some(item) = open {
             self.open_viewer(ui.ctx(), item);
         } else {
@@ -1167,22 +1271,11 @@ impl GalleryApp {
         ui.horizontal(|ui| {
             ui.set_height(TOUCH);
             ui.label(RichText::new("Library").size(24.).color(color(theme::TEXT)));
-            if !self.library_items.is_empty() && ui.available_width() > 430. {
-                let view = self.viewports.view(self.source, Destination::Library);
-                let query = view.search.trim().to_lowercase();
-                let n = self
-                    .library_items
-                    .iter()
-                    .filter(|item| matches_filter(item, &query, view.videos_only))
-                    .count();
+            if ui.available_width() > 430. && self.media_count > 0 {
                 ui.label(
-                    RichText::new(if n == 1 {
-                        "1 item".into()
-                    } else {
-                        format!("{n} items")
-                    })
-                    .size(14.)
-                    .color(color(theme::MUTED)),
+                    RichText::new(format!("{} items", self.media_count))
+                        .size(14.)
+                        .color(color(theme::MUTED)),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1263,7 +1356,7 @@ impl GalleryApp {
                     .rect_stroke(r, 14., Stroke::new(1.0_f32, color(theme::ACCENT)));
             }
             if resp.changed() {
-                view.scroll_offset = 0.;
+                view.reset_position();
             }
             if !view.search.is_empty() {
                 let clear = egui::Rect::from_min_size(
@@ -1284,7 +1377,7 @@ impl GalleryApp {
                     .clicked()
                 {
                     view.search.clear();
-                    view.scroll_offset = 0.;
+                    view.reset_position();
                 }
             }
             if tool(ui, Icon::Tune, label, view.videos_only, false).clicked() {
@@ -1442,8 +1535,41 @@ impl GalleryApp {
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if tool(ui, Icon::Download, "Save offline", true, narrow).clicked() {
-                    self.enqueue_offline(item.clone());
+                if !self.source.is_local() {
+                    let offline = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.catalog().is_offline(&item).unwrap_or(false));
+                    if offline {
+                        if tool(ui, Icon::Close, "Remove offline copy", false, true).clicked() {
+                            self.send_download(DownloadCommand::RemoveOffline(item.clone()));
+                        }
+                    } else if tool(ui, Icon::Download, "Save offline", true, true).clicked() {
+                        self.enqueue_offline(item.clone());
+                    }
+                }
+                if let Some(session) = self.session.as_ref() {
+                    let favorite = session.catalog().favorite(&item).unwrap_or(false);
+                    let label = if favorite {
+                        "Remove favorite"
+                    } else {
+                        "Add favorite"
+                    };
+                    if ui
+                        .selectable_label(favorite, if favorite { "★" } else { "☆" })
+                        .on_hover_text(label)
+                        .clicked()
+                    {
+                        match session.catalog().set_favorite(&item, !favorite) {
+                            Ok(()) => {
+                                self.grid = None;
+                                self.refresh_counts();
+                            }
+                            Err(error) => {
+                                self.toast = format!("Could not change favorite: {error}")
+                            }
+                        }
+                    }
                 }
             });
         });
@@ -1469,42 +1595,27 @@ impl GalleryApp {
             let show = egui::Rect::from_center_size(stage.center(), size * scale);
             egui::Image::new((tex.id(), show.size())).paint_at(ui, show);
         }
-        // Android Lite: small center spinner until first frame — no stall label.
-        // Keep error / waiting copy; suppress empty / opening / playing chatter.
-        if self.viewer_texture.is_none() {
-            let note = self.viewer_note.as_str();
-            let show_error = note.starts_with("Playback failed")
-                || note == WAIT_FOR_MEDIA
-                || note == "Vault locked.";
-            if show_error {
-                let text = ui.painter().layout(
-                    note.into(),
-                    egui::FontId::proportional(15.),
-                    color(theme::TEXT),
-                    stage.width().min(520.) - 24.,
-                );
-                let rect = egui::Rect::from_center_size(stage.center(), text.size());
-                ui.painter()
-                    .rect_filled(rect.expand(12.), 12., color(theme::SURFACE_RAISED));
-                ui.painter().galley(rect.min, text, color(theme::TEXT));
-            } else {
-                let spinner_r =
-                    egui::Rect::from_center_size(stage.center(), egui::vec2(28., 28.));
-                ui.put(spinner_r, egui::Spinner::new());
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(50));
-            }
-        } else if self.viewer_note.starts_with("Playback failed") {
-            let text = ui.painter().layout(
-                self.viewer_note.clone(),
-                egui::FontId::proportional(15.),
-                color(theme::TEXT),
-                stage.width().min(520.) - 24.,
-            );
-            let rect = egui::Rect::from_center_size(stage.center(), text.size());
-            ui.painter()
-                .rect_filled(rect.expand(12.), 12., color(theme::SURFACE_RAISED));
-            ui.painter().galley(rect.min, text, color(theme::TEXT));
+        let failed = self.viewer_note.starts_with("Playback failed");
+        if failed || (self.viewer_texture.is_none() && self.viewer_note == "Vault locked.") {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(stage.shrink(16.)), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(&self.viewer_note).color(color(theme::TEXT)));
+                        if failed && ui.button("Retry").clicked() {
+                            if let Some(item) = self.viewer_item.clone() {
+                                let position = self.video_pts_ms;
+                                self.open_viewer(ui.ctx(), item);
+                                if position > 0 {
+                                    self.request_video_seek_ms(position);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        } else if self.viewer_texture.is_none() || (is_video && self.video_buffering) {
+            let spinner = egui::Rect::from_center_size(stage.center(), egui::vec2(28., 28.));
+            ui.put(spinner, egui::Spinner::new());
         }
         if is_video {
             ui.horizontal(|ui| {
@@ -1523,13 +1634,23 @@ impl GalleryApp {
                 if tool(ui, Icon::Restart, "Restart", false, true).clicked() {
                     self.request_video_seek_ms(0);
                 }
+                let audio = if self.video_volume > 0. {
+                    "Mute"
+                } else {
+                    "Unmute"
+                };
+                if ui.button(audio).clicked() {
+                    self.video_volume = if self.video_volume > 0. { 0. } else { 1. };
+                    self.media_jobs.set_video_volume(self.video_volume);
+                }
+                let position = self.video_drag_ms.unwrap_or(self.video_pts_ms);
                 ui.label(
-                    RichText::new(format_timestamp_ms(self.video_pts_ms))
+                    RichText::new(format_timestamp_ms(position))
                         .monospace()
                         .size(14.),
                 );
-                let duration = self.video_duration_ms.max(1) as f32;
-                let mut value = (self.video_pts_ms as f32 / duration).clamp(0., 1.);
+                let duration = self.video_duration_ms.max(1);
+                let mut value = position.min(duration);
                 let duration_text = format_timestamp_ms(self.video_duration_ms);
                 let label_width = ui
                     .painter()
@@ -1541,13 +1662,17 @@ impl GalleryApp {
                     .size()
                     .x;
                 ui.spacing_mut().slider_width = (ui.available_width() - label_width - 10.).max(80.);
-                let scrub = ui.add(
-                    egui::Slider::new(&mut value, 0.0..=1.0)
+                let scrub = ui.add_enabled(
+                    self.video_duration_ms > 0,
+                    egui::Slider::new(&mut value, 0..=duration)
                         .show_value(false)
                         .trailing_fill(true),
                 );
                 if scrub.drag_stopped() || (scrub.changed() && !scrub.dragged()) {
-                    self.request_video_seek_ms((value * duration) as u64);
+                    self.video_drag_ms = None;
+                    self.request_video_seek_ms(value);
+                } else if scrub.dragged() {
+                    self.video_drag_ms = Some(value);
                 }
                 ui.label(
                     RichText::new(duration_text)
@@ -1603,7 +1728,7 @@ impl GalleryApp {
                     .clicked()
                 {
                     view.videos_only = value;
-                    view.scroll_offset = 0.;
+                    view.reset_position();
                 }
             }
         });
@@ -1662,231 +1787,170 @@ impl GalleryApp {
     }
 
     fn run_import(&mut self) {
-        let path = PathBuf::from(self.import_path.trim());
-        if self.import_path.trim().is_empty() {
-            self.toast = "Enter a file path to import.".into();
-            return;
-        }
-        if !path.is_file() {
-            self.toast = format!("File not found: {}", path.display());
-            return;
-        }
-        if self.session.is_none() {
-            self.toast = "Vault is locked.".into();
-            return;
-        }
-        let id = format!(
-            "import-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .to_string();
-
-        let import_result = {
-            let session = self.session.as_ref().unwrap();
-            session.import_file(&path, &id).and_then(|bytes| {
-                session
-                    .catalog()
-                    .upsert_channel(1, "On this device", "local")?;
-                session
-                    .catalog()
-                    .insert_media_stub(1, &id, &name, bytes as i64)?;
-                session
-                    .catalog()
-                    .set_setting("active_source", SourceKind::Local.key())?;
-                Ok(bytes)
-            })
-        };
-
-        match import_result {
-            Ok(bytes) => {
-                self.toast = format!("Imported {name} ({bytes} bytes) into the vault.");
-                self.overlay = Overlay::None;
-                self.import_path.clear();
-                self.source = SourceKind::Local;
-                self.refresh_counts();
-            }
-            Err(e) => self.toast = format!("Import failed: {e}"),
-        }
-    }
-
-    fn select_source(&mut self, kind: SourceKind) {
-        if kind == self.source {
-            return;
-        }
-        self.persist_active_viewport();
-        self.source = kind;
-        if let Some(session) = self.session.as_ref() {
-            let _ = session.catalog().set_setting("active_source", kind.key());
-            self.viewports.hydrate_from_session(kind, session);
-        }
-        self.library_items.clear();
-        self.thumb_textures.clear();
-        self.thumb_miss.clear();
-        self.refresh_counts();
-        self.toast.clear();
-    }
-
-    fn ensure_library_items(&mut self) {
-        if !self.library_items.is_empty()
-            || self.media_count == 0
-            || self.source == SourceKind::Telegram
-        {
+        if self.import_rx.is_some() {
             return;
         }
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        // Tato rows live under remote channels; local imports use channel 1.
-        let items =         if self.source.is_local() {
-            session
-                .catalog()
-                .list_media(Some(1), 5_000)
-                .unwrap_or_default()
-        } else {
-            session
-                .catalog()
-                .list_media(None, 5_000)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|m| {
-                    // Exclude the local import channel when browsing Tato/Telegram.
-                    m.channel != 1 || self.source.is_local()
-                })
-                .filter(|m| m.is_image() || m.is_video())
-                .collect()
-        };
+        let path = PathBuf::from(self.import_path.trim());
+        if path.as_os_str().is_empty() {
+            self.toast = "Choose the path to a photo or video.".into();
+            return;
+        }
+        let access = session.worker_access();
+        let cancel = self.media_jobs.background_cancel();
+        let (tx, rx) = mpsc::channel();
+        self.import_rx = Some(rx);
+        self.toast = "Importing into the encrypted vault…".into();
+        thread::spawn(move || {
+            let result = access.open().and_then(|session| {
+                session
+                    .for_source(SourceKind::Local)?
+                    .import_local_file(&path, &cancel)
+            });
+            let _ = tx.send(result);
+        });
+    }
 
-        self.library_items = items;
+    fn poll_import(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.import_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(item)) => {
+                self.import_rx = None;
+                self.select_source(SourceKind::Local);
+                self.grid = None;
+                self.refresh_counts();
+                self.overlay = Overlay::None;
+                self.import_path.clear();
+                self.toast = format!("Imported {} into the vault.", item.name);
+            }
+            Ok(Err(error)) => {
+                self.import_rx = None;
+                self.toast = format!("Import failed: {error}");
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50))
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.import_rx = None;
+                self.toast = "Import worker stopped.".into();
+            }
+        }
+    }
+
+    fn select_source(&mut self, kind: SourceKind) {
+        if kind == self.source || !matches!(kind, SourceKind::Local | SourceKind::Tato) {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let next = match session.for_source(kind) {
+            Ok(next) => next,
+            Err(error) => {
+                self.toast = format!("Could not open source: {error}");
+                return;
+            }
+        };
+        self.close_viewer();
+        self.persist_active_viewport();
+        self.media_jobs = MediaJobs::new();
+        self.connect_rx = None;
+        self.import_rx = None;
+        self.source = kind;
+        let _ = next.set_active_source(kind);
+        self.viewports.hydrate_from_session(kind, &next);
+        self.session = Some(next);
+        self.grid = None;
+        self.thumb_textures.clear();
+        self.thumb_miss.clear();
+        self.thumb_retry.clear();
+        self.thumb_order.clear();
+        self.download_notice.clear();
+        self.download_transfer = None;
+        self.download_running = false;
+        self.refresh_counts();
+        self.refresh_download_rows();
+        self.toast.clear();
+    }
+
+    fn prepare_grid(&mut self, scope: MediaScope) -> usize {
+        let view = self.viewports.view(self.source, self.destination);
+        if let Some(grid) = &self.grid {
+            if grid.scope == scope
+                && grid.query == view.search
+                && grid.videos_only == view.videos_only
+            {
+                return grid.total;
+            }
+        }
+        let Some(session) = self.session.as_ref() else {
+            return 0;
+        };
+        match session
+            .catalog()
+            .count_media(scope, &view.search, view.videos_only)
+        {
+            Ok(total) => {
+                let total = total.max(0) as usize;
+                self.grid = Some(GridPage {
+                    scope,
+                    query: view.search,
+                    videos_only: view.videos_only,
+                    total,
+                    first: 0,
+                    items: Vec::new(),
+                    tile_pitch: 0.,
+                });
+                total
+            }
+            Err(error) => {
+                self.toast = format!("Library query failed: {error}");
+                0
+            }
+        }
     }
 
     fn prefetch_one_thumb(&mut self, visible: Option<MediaItem>) {
-        if self.media_jobs.thumb_busy() || self.session.is_none() {
-            return;
+        if !self.media_jobs.thumb_busy() && !self.media_jobs.viewer_busy() {
+            if let (Some(item), Some(session)) = (visible, self.session.as_ref()) {
+                self.media_jobs.start_thumb(
+                    session.worker_access(),
+                    Arc::clone(&self.connector),
+                    item,
+                );
+            }
         }
-        // Don't steal the session while Connect / viewer / download worker holds it.
-        if self.connect_rx.is_some()
-            || self.media_jobs.viewer_busy()
-            || self.media_jobs.download_busy()
-        {
-            return;
-        }
-        let Some(item) = visible.or_else(|| {
-            self.library_items
-                .iter()
-                .find(|i| {
-                    let k = i.cache_key();
-                    !self.thumb_textures.contains_key(&k) && !self.thumb_miss.contains_key(&k)
-                })
-                .cloned()
-        }) else {
-            return;
-        };
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let cache = std::mem::take(&mut self.media_cache);
-        self.media_jobs.start_thumb(session, cache, item);
     }
 
     fn connect_tato(&mut self) {
         if self.connect_rx.is_some() {
-            self.toast = "Connect already in progress…".into();
             return;
         }
-        let worker_busy = self.media_jobs.viewer_busy()
-            || self.media_jobs.thumb_busy()
-            || self.media_jobs.download_busy();
-        match sync_start(self.unlocked, self.session.is_some(), worker_busy) {
-            SyncStart::NeedsUnlock => {
-                self.sync_after_idle = false;
-                self.toast = "Unlock the vault first.".into();
-                return;
-            }
-            SyncStart::QueueUntilIdle => {
-                // #19 soft-cancel still holds the key after Back. The library
-                // stays visible; do not call that a lock. Start sync on reclaim.
-                if !self.sync_after_idle {
-                    self.toast =
-                        "Update queued — it will run when the viewer returns the vault.".into();
-                }
-                self.sync_after_idle = true;
-                return;
-            }
-            SyncStart::Ready => {
-                self.sync_after_idle = false;
-            }
-        }
-        self.spawn_tato_sync();
-    }
-
-    fn maybe_start_queued_sync(&mut self) {
-        if self.sync_after_idle && self.connect_rx.is_none() {
-            self.connect_tato();
-        }
-    }
-
-    fn spawn_tato_sync(&mut self) {
-        let Some(session) = self.session.take() else {
-            self.sync_after_idle = true;
-            self.toast = "Update queued — it will run when the viewer returns the vault.".into();
+        let Some(session) = self.session.as_ref() else {
+            self.toast = "Unlock the vault first.".into();
             return;
         };
-        let mut media_cache = std::mem::take(&mut self.media_cache);
+        let access = session.worker_access();
+        let requested_from = self.source;
         let (tx, rx) = mpsc::channel();
         self.connect_rx = Some(rx);
         self.toast = "Syncing Tato catalogue…".into();
         let connector = Arc::clone(&self.connector);
-
+        let cancel = self.media_jobs.background_cancel();
         thread::spawn(move || {
-            let ensure = match connector.lock() {
-                Ok(mut supervisor) => supervisor.ensure_connector(),
-                Err(_) => Err("connector supervisor lock poisoned".into()),
-            };
-            let outcome = match ensure {
-                Err(e) => ConnectOutcome {
-                    session,
-                    media_cache,
-                    result: Err(e),
-                },
-                Ok(()) => match IpcRemote::connect_from_env() {
-                    Ok(mut remote) => {
-                        let account = remote.account().to_string();
-                        // All dialogs/channels; page until Android Lite checkpoint.
-                        match remote.sync_catalog(&session, &mut media_cache) {
-                            Ok((channels, media)) => {
-                                let _ = session
-                                    .catalog()
-                                    .set_setting("active_source", SourceKind::Tato.key());
-                                ConnectOutcome {
-                                    session,
-                                    media_cache,
-                                    result: Ok((account, channels, media)),
-                                }
-                            }
-                            Err(e) => ConnectOutcome {
-                                session,
-                                media_cache,
-                                result: Err(format!("Sync failed: {e}")),
-                            },
-                        }
-                    }
-                    Err(e) => ConnectOutcome {
-                        session,
-                        media_cache,
-                        result: Err(format!(
-                            "Could not reach gallery-connector after spawn/reuse. {e}"
-                        )),
-                    },
-                },
-            };
-            let _ = tx.send(outcome);
+            let result = access.open().and_then(|session| {
+                let tato = session.for_source(SourceKind::Tato)?;
+                let mut remote = IpcRemote::connect(&connector, Arc::clone(&cancel))?;
+                remote.sync_catalog(&tato, &cancel)
+            });
+            let _ = tx.send(ConnectOutcome {
+                requested_from,
+                result,
+            });
         });
     }
 
@@ -1897,30 +1961,27 @@ impl GalleryApp {
         match rx.try_recv() {
             Ok(outcome) => {
                 self.connect_rx = None;
-                self.media_cache = outcome.media_cache;
                 match outcome.result {
-                    Ok((_account, channels, media)) => {
-                        self.session = Some(outcome.session);
-                        self.source = SourceKind::Tato;
-                        self.library_items.clear();
-                        self.thumb_textures.clear();
+                    Ok((channels, media)) => {
+                        if outcome.requested_from == self.source
+                            && self.source != SourceKind::Tato
+                            && !matches!(self.overlay, Overlay::Viewer)
+                        {
+                            self.select_source(SourceKind::Tato);
+                            self.destination = Destination::Library;
+                        }
+                        self.grid = None;
                         self.thumb_miss.clear();
+                        self.thumb_retry.clear();
                         self.refresh_counts();
-                        self.destination = Destination::Library;
-                        self.overlay = Overlay::None;
-                        self.toast = format!(
-                            "Synced {media} photos/videos across {channels} channels."
-                        );
+                        self.toast =
+                            format!("Synced {media} photos/videos across {channels} channels.");
                     }
-                    Err(e) => {
-                        self.session = Some(outcome.session);
-                        self.toast = e;
-                    }
+                    Err(error) => self.toast = format!("Sync failed: {error}"),
                 }
                 ctx.request_repaint();
             }
             Err(mpsc::TryRecvError::Empty) => {
-                // Keep animating so the UI stays responsive while IPC syncs.
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1930,116 +1991,95 @@ impl GalleryApp {
         }
     }
 
-    fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
-        let _ = ctx;
-        // Soft-cancel so an in-flight viewer returns the session; do not drop rx.
+    fn open_viewer(&mut self, _ctx: &egui::Context, item: MediaItem) {
+        self.save_playback();
         self.media_jobs.cancel_viewer();
+        self.viewer_generation = 0;
         self.toast.clear();
-        self.viewer_item = Some(item.clone());
         self.viewer_texture = None;
-        self.video_pts_ms = 0;
+        self.viewer_note.clear();
+        self.video_start_ms = self
+            .session
+            .as_ref()
+            .and_then(|session| session.catalog().playback_position(&item).ok().flatten())
+            .unwrap_or(0);
+        self.video_pts_ms = self.video_start_ms;
+        self.playback_checkpoint = Instant::now();
         self.video_duration_ms = u64::from(item.duration).saturating_mul(1000);
-        // Videos autoplay in the same prepare→decode job (no separate Play wait).
         self.video_playing = item.is_video();
-        self.video_buffered = 0;
-        // Videos: spinner-only until first frame (Android Lite). Images keep a short note.
-        self.viewer_note = if item.is_video() {
-            String::new()
-        } else {
-            "Opening image…".into()
-        };
+        self.video_buffering = item.is_video();
+        self.video_ended = false;
+        self.video_drag_ms = None;
+        self.viewer_item = Some(item);
         self.overlay = Overlay::Viewer;
+        self.try_start_viewer();
+    }
 
-        // Real session lock clears `unlocked`. A missing session while still
-        // unlocked means Connect / thumb / download / viewer still holds the
-        // key (common after leaving a playing video) — wait and retry.
+    fn try_start_viewer(&mut self) {
+        let Some(item) = self.viewer_item.clone() else {
+            return;
+        };
         if !self.unlocked {
             self.viewer_note = "Vault locked.".into();
             return;
         }
-        if self.connect_rx.is_some()
-            || self.media_jobs.download_busy()
-            || self.media_jobs.thumb_busy()
-            || self.media_jobs.viewer_busy()
-            || self.session.is_none()
-        {
+        if self.media_jobs.viewer_busy() || self.session.is_none() {
             self.viewer_note = WAIT_FOR_MEDIA.into();
             return;
         }
-
-        let Some(session) = self.session.take() else {
-            self.viewer_note = WAIT_FOR_MEDIA.into();
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        let cache = std::mem::take(&mut self.media_cache);
-        self.viewer_generation = self.media_jobs.open_viewer(session, cache, item);
+        self.viewer_note.clear();
+        self.viewer_generation = self.media_jobs.open_viewer(
+            session.worker_access(),
+            Arc::clone(&self.connector),
+            item,
+            self.video_start_ms,
+            self.video_playing,
+            self.video_volume,
+        );
     }
 
     fn request_video_seek_ms(&mut self, target_ms: u64) {
-        let Some(item) = self.viewer_item.clone() else {
-            return;
-        };
-        if !item.is_video() {
+        if !self.viewer_item.as_ref().is_some_and(MediaItem::is_video) {
             return;
         }
-        self.video_playing = false;
-        self.video_pts_ms = target_ms;
-        if self.session.is_none()
-            || self.media_jobs.viewer_busy()
-            || self.media_jobs.download_busy()
-            || self.media_jobs.thumb_busy()
-            || self.connect_rx.is_some()
-        {
-            self.viewer_note = "Seek queued when the media worker is free…".into();
-            return;
-        }
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let cache = std::mem::take(&mut self.media_cache);
-        self.viewer_note = format!("Seeking to {}…", format_timestamp_ms(target_ms));
-        self.viewer_generation =
-            start_video_seek(&mut self.media_jobs, session, cache, item, target_ms);
+        self.video_start_ms = target_ms;
+        self.video_ended = false;
+        self.video_buffering = true;
+        self.media_jobs.seek_video(target_ms);
     }
 
     fn play_video(&mut self) {
-        let Some(item) = self.viewer_item.clone() else {
-            return;
-        };
-        if !item.is_video() {
-            return;
+        if self.video_ended {
+            self.request_video_seek_ms(0);
         }
-        if self.session.is_none()
-            || self.media_jobs.viewer_busy()
-            || self.media_jobs.download_busy()
-            || self.media_jobs.thumb_busy()
-            || self.connect_rx.is_some()
-        {
-            self.viewer_note = "Play waits for the media worker…".into();
-            return;
-        }
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let cache = std::mem::take(&mut self.media_cache);
         self.video_playing = true;
-        self.viewer_note = "Playing…".into();
-        // At/near EOS, restart from 0 (Play after natural end must not no-op).
-        let mut from = self.video_pts_ms;
-        if self.video_duration_ms > 0 && from + 250 >= self.video_duration_ms {
-            from = 0;
-            self.video_pts_ms = 0;
+        self.media_jobs.set_video_playing(true);
+        if !self.media_jobs.viewer_busy() {
+            self.video_start_ms = self.video_pts_ms;
+            self.try_start_viewer();
         }
-        self.viewer_generation = start_video_play(&mut self.media_jobs, session, cache, item, from);
     }
 
     fn pause_video(&mut self) {
         self.video_playing = false;
-        self.media_jobs.signal_viewer_cancel();
-        self.viewer_note = "Paused.".into();
+        self.media_jobs.set_video_playing(false);
+    }
+
+    fn save_playback(&self) {
+        if let (Some(session), Some(item)) = (&self.session, &self.viewer_item) {
+            if item.is_video() && self.video_duration_ms > 0 && self.viewer_texture.is_some() {
+                let position =
+                    (!self.video_ended && self.video_pts_ms > 0).then_some(self.video_pts_ms);
+                let _ = session.catalog().save_playback_position(item, position);
+            }
+        }
     }
 
     fn close_viewer(&mut self) {
+        self.save_playback();
         self.media_jobs.cancel_viewer();
         self.overlay = Overlay::None;
         self.viewer_item = None;
@@ -2048,33 +2088,46 @@ impl GalleryApp {
         self.video_pts_ms = 0;
         self.video_duration_ms = 0;
         self.video_playing = false;
-        self.video_buffered = 0;
+        self.video_buffering = false;
+        self.video_ended = false;
+        self.video_drag_ms = None;
         // The grid reads its per-source scroll offset when the viewer closes.
     }
 
     fn poll_media_jobs(&mut self, ctx: &egui::Context) {
         if let Some(out) = self.media_jobs.poll_thumb() {
-            self.session = Some(out.session);
-            self.media_cache = out.media_cache;
+            let key = out.cache_key;
             match out.image {
-                Some(img) => {
-                    if let Some(tex) =
-                        texture_from_rgba(ctx, &format!("thumb-{}", out.cache_key), &img)
-                    {
-                        self.thumb_textures.insert(out.cache_key, tex);
-                    } else {
-                        self.thumb_miss.insert(out.cache_key, ());
+                Ok(Some(img)) => {
+                    self.thumb_retry.remove(&key);
+                    if let Some(texture) = texture_from_rgba(ctx, "grid-thumbnail", &img) {
+                        self.thumb_order.push_back(key.clone());
+                        self.thumb_textures.insert(key, texture);
+                        if self.thumb_order.len() > 256 {
+                            if let Some(oldest) = self.thumb_order.pop_front() {
+                                self.thumb_textures.remove(&oldest);
+                            }
+                        }
                     }
                 }
-                None => {
-                    self.thumb_miss.insert(out.cache_key.clone(), ());
-                    let img = ColorImage::new([1, 1], color(theme::SURFACE_RAISED));
-                    let tex = ctx.load_texture(
-                        format!("thumb-miss-{}", out.cache_key),
-                        img,
-                        TextureOptions::LINEAR,
-                    );
-                    self.thumb_textures.insert(out.cache_key, tex);
+                Err(VaultError::Connector {
+                    retryable: true, ..
+                }) => {
+                    let retry = self
+                        .thumb_retry
+                        .entry(key.clone())
+                        .or_insert((0, Instant::now()));
+                    retry.0 += 1;
+                    if retry.0 <= 2 {
+                        let interval = std::time::Duration::from_millis(500);
+                        retry.1 = Instant::now() + interval;
+                        ctx.request_repaint_after(interval);
+                    } else {
+                        self.thumb_miss.insert(key, ());
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    self.thumb_miss.insert(key, ());
                 }
             }
             ctx.request_repaint();
@@ -2082,57 +2135,45 @@ impl GalleryApp {
 
         while let Some(out) = self.media_jobs.poll_viewer() {
             match out {
-                ViewerOutcome::VideoProgress {
-                    generation,
-                    note,
-                    buffered_chunks,
-                    pts_ms,
-                    duration_ms,
-                } => {
-                    if generation == self.viewer_generation
-                        || generation + 1 == self.viewer_generation
+                ViewerOutcome::Video(update) => {
+                    if update.generation != self.viewer_generation
+                        || !matches!(self.overlay, Overlay::Viewer)
+                        || self.viewer_note == WAIT_FOR_MEDIA
                     {
-                        self.viewer_note = note;
-                        self.video_buffered = buffered_chunks;
-                        self.video_pts_ms = pts_ms;
-                        if duration_ms > 0 {
-                            self.video_duration_ms = duration_ms;
-                        }
-                        ctx.request_repaint();
+                        continue;
                     }
-                }
-                ViewerOutcome::VideoFrame {
-                    generation,
-                    image,
-                    pts_ms,
-                    duration_ms,
-                    buffered_chunks,
-                } => {
-                    if generation == self.viewer_generation
-                        || generation + 1 == self.viewer_generation
-                    {
-                        if let Some(tex) = texture_from_rgba(ctx, "viewer-frame", &image) {
-                            self.viewer_texture = Some(tex);
+                    if let Some(frame) = update.frame {
+                        if let Some(image) = rgba_color_image(&frame) {
+                            if let Some(texture) = &mut self.viewer_texture {
+                                texture.set(image, TextureOptions::LINEAR);
+                            } else {
+                                self.viewer_texture = Some(ctx.load_texture(
+                                    "viewer-frame",
+                                    image,
+                                    TextureOptions::LINEAR,
+                                ));
+                            }
                         }
-                        self.video_pts_ms = pts_ms;
-                        if duration_ms > 0 {
-                            self.video_duration_ms = duration_ms;
-                        }
-                        if buffered_chunks > 0 {
-                            self.video_buffered = buffered_chunks;
-                        }
-                        ctx.request_repaint();
                     }
+                    self.video_pts_ms = update.position_ms;
+                    if update.duration_ms > 0 {
+                        self.video_duration_ms = update.duration_ms;
+                    }
+                    self.video_buffering = update.buffering;
+                    self.video_ended = update.ended;
+                    if update.ended {
+                        let was_playing = self.video_playing;
+                        self.video_playing = false;
+                        if was_playing {
+                            self.save_playback();
+                        }
+                    } else if self.playback_checkpoint.elapsed().as_secs() >= 5 {
+                        self.save_playback();
+                        self.playback_checkpoint = Instant::now();
+                    }
+                    ctx.request_repaint();
                 }
-                ViewerOutcome::Done {
-                    generation,
-                    session,
-                    media_cache,
-                    result,
-                } => {
-                    // Always reclaim the vault key first — even after Back/leave.
-                    self.session = Some(session);
-                    self.media_cache = media_cache;
+                ViewerOutcome::Done { generation, result } => {
                     if generation != self.viewer_generation
                         || !matches!(self.overlay, Overlay::Viewer)
                     {
@@ -2148,31 +2189,11 @@ impl GalleryApp {
                                     "Image decoded but texture upload failed.".into();
                             }
                         }
-                        ViewerResult::Video {
-                            frame,
-                            pts_ms,
-                            duration_ms,
-                            note,
-                            buffered_chunks,
-                        } => {
-                            self.video_buffered = buffered_chunks;
-                            self.video_pts_ms = pts_ms;
-                            if duration_ms > 0 {
-                                self.video_duration_ms = duration_ms;
-                            }
-                            self.viewer_note = note;
-                            self.video_playing = false;
-                            if let Some(img) = frame {
-                                if let Some(tex) = texture_from_rgba(ctx, "viewer-frame", &img) {
-                                    self.viewer_texture = Some(tex);
-                                }
-                            }
-                        }
+                        ViewerResult::Stopped => {}
                         ViewerResult::Failed(e) => {
                             self.video_playing = false;
-                            if e != "cancelled" {
-                                self.viewer_note = format!("Playback failed: {e}");
-                            }
+                            self.video_buffering = false;
+                            self.viewer_note = format!("Playback failed: {e}");
                         }
                     }
                     ctx.request_repaint();
@@ -2180,59 +2201,40 @@ impl GalleryApp {
             }
         }
 
-        if let Some(out) = self.media_jobs.poll_download() {
-            self.session = Some(out.session);
-            self.media_cache = out.media_cache;
-            self.download_queue = out.queue;
-            match out.step {
-                Ok(StepOutcome::Idle) => {
-                    self.refresh_counts();
-                    self.refresh_download_rows();
-                    if self.download_count == 0 {
-                        self.download_notice.clear();
-                    }
+        let mut changed_downloads = false;
+        while let Some(outcome) = self.media_jobs.poll_download() {
+            self.download_transfer = outcome.transfer;
+            self.download_running = outcome.running;
+            if let Some(notice) = outcome.notice {
+                if matches!(self.overlay, Overlay::Viewer) {
+                    self.toast = notice.clone();
                 }
-                Ok(StepOutcome::Progress) | Ok(StepOutcome::Continue) => {
-                    self.refresh_counts();
-                    self.refresh_download_rows();
-                    ctx.request_repaint();
-                }
-                Err(e) => {
-                    self.download_notice = format!("Download error: {e}");
-                    self.download_queue.running = false;
-                    self.refresh_download_rows();
-                }
+                self.download_notice = notice;
             }
+            changed_downloads = true;
+        }
+        if changed_downloads {
+            if self.offline_tab && self.destination == Destination::Downloads {
+                self.grid = None;
+            }
+            self.refresh_counts();
+            self.refresh_download_rows();
         }
 
-        // Retry deferred viewer open once the session is free. Also recover the
-        // old mis-label that showed "Vault locked." when the key was only lent
-        // to a background worker (fixed in open_viewer; retry heals stuck UIs).
         if matches!(self.overlay, Overlay::Viewer)
-            && self.unlocked
-            && self.viewer_item.is_some()
+            && self.viewer_note == WAIT_FOR_MEDIA
             && self.session.is_some()
             && !self.media_jobs.viewer_busy()
-            && !self.media_jobs.thumb_busy()
-            && !self.media_jobs.download_busy()
-            && self.connect_rx.is_none()
-            && self.viewer_texture.is_none()
-            && (self.viewer_note == WAIT_FOR_MEDIA || self.viewer_note == "Vault locked.")
         {
-            if let Some(item) = self.viewer_item.clone() {
-                self.open_viewer(ctx, item);
-            }
+            self.try_start_viewer();
         }
 
         if self.media_jobs.thumb_busy()
             || self.media_jobs.viewer_busy()
-            || self.media_jobs.download_busy()
             || self.connect_rx.is_some()
-            || self.sync_after_idle
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        self.maybe_start_queued_sync();
     }
 
     fn persist_active_viewport(&mut self) {
@@ -2250,9 +2252,13 @@ impl GalleryApp {
     }
 
     fn lock(&mut self) {
+        self.save_playback();
         self.persist_active_viewport();
         self.connect_rx = None;
-        self.session = None;
+        self.import_rx = None;
+        if let Some(session) = self.session.take() {
+            session.revoke();
+        }
         self.unlocked = false;
         self.channel_count = 0;
         self.media_count = 0;
@@ -2266,14 +2272,14 @@ impl GalleryApp {
         self.toast.clear();
         self.download_notice.clear();
         self.download_rows.clear();
-        self.download_queue = DownloadQueue::new();
+        self.download_transfer = None;
+        self.download_running = false;
         self.overlay = Overlay::None;
-        self.library_items.clear();
+        self.grid = None;
         self.thumb_textures.clear();
         self.thumb_miss.clear();
-        self.media_cache.clear_memory();
-        // Discard without reclaim — the vault key is cleared with this lock.
-        self.media_jobs.discard_viewer();
+        self.thumb_order.clear();
+        self.thumb_retry.clear();
         self.media_jobs = MediaJobs::new();
         self.viewer_item = None;
         self.viewer_texture = None;
@@ -2281,8 +2287,9 @@ impl GalleryApp {
         self.video_pts_ms = 0;
         self.video_duration_ms = 0;
         self.video_playing = false;
-        self.video_buffered = 0;
-        self.sync_after_idle = false;
+        self.video_buffering = false;
+        self.video_ended = false;
+        self.video_drag_ms = None;
         let strict = VaultSession::strict_enabled(&self.vault_root);
         self.status = if strict {
             "Vault locked. Enter strict passphrase to unlock. There is no recovery.".into()
@@ -2465,126 +2472,51 @@ impl GalleryApp {
         self.download_rows = self
             .session
             .as_ref()
-            .and_then(|s| s.catalog().list_downloads(48, 0).ok())
+            .and_then(|s| s.catalog().list_downloads(1_000, 0).ok())
             .unwrap_or_default();
     }
 
     fn tick_downloads(&mut self, ctx: &egui::Context) {
-        let _ = ctx;
-        if !self.download_queue.running || self.session.is_none() {
-            return;
+        if let Some(session) = &self.session {
+            self.media_jobs.start_downloads(
+                session.worker_access(),
+                Arc::clone(&self.connector),
+                ctx.clone(),
+            );
         }
-        if self.media_jobs.download_busy()
-            || self.media_jobs.viewer_busy()
-            || self.media_jobs.thumb_busy()
-            || self.connect_rx.is_some()
-        {
-            return;
+    }
+
+    fn send_download(&mut self, command: DownloadCommand) {
+        if !self.media_jobs.download_command(command) {
+            self.toast = "Downloads are unavailable. Reopen the library and try again.".into();
         }
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let cache = std::mem::take(&mut self.media_cache);
-        let queue = std::mem::take(&mut self.download_queue);
-        // Keep running flag: worker returns the queue with state.
-        self.download_queue.running = true;
-        self.media_jobs.start_download_step(session, cache, queue);
     }
 
     fn enqueue_offline(&mut self, item: MediaItem) {
-        let Some(session) = self.session.as_ref() else {
-            self.toast = "Media is loading. Try saving again in a moment.".into();
-            return;
-        };
-        if session.catalog().is_offline(&item).unwrap_or(false) {
-            self.toast = "Already saved offline.".into();
-            return;
-        }
-        match session.catalog().enqueue_downloads(&[item.clone()]) {
-            Ok(0) => {
-                self.toast = "This item has changed or is already saved.".into();
-            }
-            Ok(n) => {
-                self.download_queue.wake();
-                self.refresh_counts();
-                self.refresh_download_rows();
-                self.destination = Destination::Downloads;
-                self.overlay = Overlay::None;
-                let pending = self
-                    .download_rows
-                    .iter()
-                    .filter(|r| {
-                        matches!(r.status, DownloadStatus::Queued | DownloadStatus::Running)
-                    })
-                    .count();
-                self.download_notice = format!("Added {n} to the queue · {pending} pending.");
-                self.toast = self.download_notice.clone();
-            }
-            Err(e) => self.toast = format!("Queue failed: {e}"),
-        }
+        self.send_download(DownloadCommand::Enqueue(item));
     }
 
     fn pause_all_downloads(&mut self) {
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let _ = self.download_queue.pause_all(session);
-        self.download_notice = "Pause requested.".into();
-        self.refresh_download_rows();
-        self.refresh_counts();
+        self.send_download(DownloadCommand::PauseAll);
     }
 
     fn resume_all_downloads(&mut self) {
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let _ = self.download_queue.resume_all(session);
-        self.download_notice = "Resume requested.".into();
-        self.refresh_download_rows();
-        self.refresh_counts();
+        self.send_download(DownloadCommand::ResumeAll);
     }
 
     fn cancel_all_downloads(&mut self) {
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let _ = self
-            .download_queue
-            .cancel_all(&session, &mut self.media_cache);
-        self.session = Some(session);
-        self.download_notice = "Queue cancelled; partial ciphertext discarded.".into();
-        self.refresh_download_rows();
-        self.refresh_counts();
+        self.send_download(DownloadCommand::CancelAll);
     }
 
     fn apply_download_action(&mut self, action: DlAction) {
-        let Some(session) = self.session.take() else {
-            return;
+        use DownloadCommand::*;
+        let command = match action {
+            DlAction::Pause(ch, id) => Pause(ch, id),
+            DlAction::Resume(ch, id) => Resume(ch, id),
+            DlAction::Remove(ch, id) => Cancel(ch, id),
+            DlAction::Prioritize(ch, id) => Prioritize(ch, id),
         };
-        match action {
-            DlAction::Pause(ch, id) => {
-                let _ = self.download_queue.pause_one(&session, ch, id);
-                self.download_notice = "Pause requested.".into();
-            }
-            DlAction::Resume(ch, id) => {
-                let _ = self.download_queue.resume_one(&session, ch, id);
-                self.download_notice = "Resume requested.".into();
-            }
-            DlAction::Remove(ch, id) => {
-                let _ = self
-                    .download_queue
-                    .remove(&session, &mut self.media_cache, ch, id);
-                self.download_notice = "Download cancelled.".into();
-            }
-            DlAction::Prioritize(ch, id) => {
-                let _ = session.catalog().prioritize_download(ch, id);
-                self.download_queue.wake();
-                self.download_notice = "Moved to front of queue.".into();
-            }
-        }
-        self.session = Some(session);
-        self.refresh_download_rows();
-        self.refresh_counts();
+        self.send_download(command);
     }
 
     fn run_action(&mut self, action: Action) {
@@ -2603,7 +2535,7 @@ impl GalleryApp {
             Action::ClearSearch => {
                 let view = self.viewports.view_mut(self.source, Destination::Library);
                 view.videos_only = false;
-                view.scroll_offset = 0.;
+                view.reset_position();
                 view.search.clear();
             }
         }
@@ -2637,18 +2569,16 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn texture_from_rgba(ctx: &egui::Context, name: &str, img: &RgbaImage) -> Option<TextureHandle> {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    if img.pixels.len() != w * h * 4 {
-        return None;
-    }
-    let color = ColorImage::from_rgba_unmultiplied([w, h], &img.pixels);
-    Some(ctx.load_texture(name, color, TextureOptions::LINEAR))
+    rgba_color_image(img).map(|color| ctx.load_texture(name, color, TextureOptions::LINEAR))
 }
 
-fn matches_filter(item: &MediaItem, query: &str, videos_only: bool) -> bool {
-    (!videos_only || item.is_video())
-        && (query.is_empty() || item.name.to_lowercase().contains(query))
+fn rgba_color_image(img: &RgbaImage) -> Option<ColorImage> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 || img.pixels.len() != w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    Some(ColorImage::from_rgba_unmultiplied([w, h], &img.pixels))
 }
 
 fn cover_uv(size: Vec2) -> egui::Rect {
@@ -2849,23 +2779,6 @@ fn rail_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, primary
 /// A real lock clears `unlocked`. After leaving a video the key is only lent
 /// to the worker until [`crate::media_jobs::MediaJobs::poll_viewer`] returns it
 /// (#19). That state must queue sync, not report "Unlock the vault first."
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncStart {
-    NeedsUnlock,
-    QueueUntilIdle,
-    Ready,
-}
-
-fn sync_start(unlocked: bool, session_present: bool, worker_busy: bool) -> SyncStart {
-    if !unlocked {
-        SyncStart::NeedsUnlock
-    } else if !session_present || worker_busy {
-        SyncStart::QueueUntilIdle
-    } else {
-        SyncStart::Ready
-    }
-}
-
 fn tool(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -3040,6 +2953,68 @@ mod presentation_tests {
     use super::*;
 
     #[test]
+    fn searchable_gallery_grid_loads_a_page_and_restores_anchor() {
+        let ctx = egui::Context::default();
+        let root = std::env::temp_dir().join(format!(
+            "gallery-grid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let mut app = GalleryApp::with_context(&ctx, root.clone());
+        let session = VaultSession::create(&root, b"4242", None).unwrap();
+        let channel = session.catalog().ensure_channel("test", "Fixture").unwrap();
+        for id in 1..=200 {
+            session
+                .catalog()
+                .upsert_media(&MediaItem {
+                    id,
+                    channel,
+                    name: format!("Fixture {id:03}"),
+                    mime: "image/png".into(),
+                    size: 0,
+                    date: id,
+                    width: 1,
+                    height: 1,
+                    duration: 0,
+                    revision: "v1".into(),
+                    content_key: String::new(),
+                })
+                .unwrap();
+        }
+        app.session = Some(session);
+        app.source = SourceKind::Tato;
+        app.unlocked = true;
+        app.refresh_counts();
+        let view = app.viewports.view_mut(app.source, app.destination);
+        view.search = "fixture".into();
+        view.anchor_channel = channel;
+        view.anchor_id = 5;
+        view.list_position = 195;
+        let visible = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 500.));
+        let frame = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(visible),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.media_grid(ui, MediaScope::Library));
+            },
+        );
+        assert!(!frame.shapes.is_empty());
+        let grid = app.grid.as_ref().unwrap();
+        assert_eq!(grid.total, 200);
+        assert!(grid.first > 0 && grid.items.len() < grid.total);
+        let view = app.viewports.view(app.source, app.destination);
+        assert!(view.anchor_id > 0 && view.anchor_id < 40);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn thumbnails_crop_about_center_without_stretching() {
         for size in [
             egui::vec2(960., 540.),
@@ -3051,45 +3026,5 @@ mod presentation_tests {
             assert!((uv.width() * size.x - uv.height() * size.y).abs() < 0.001);
             assert_eq!(uv.width().max(uv.height()), 1.);
         }
-    }
-
-    #[test]
-    fn media_name_and_type_filters_combine() {
-        let item = MediaItem {
-            id: 1,
-            channel: 2,
-            name: "Vídeo Verde.mp4".into(),
-            mime: "video/mp4".into(),
-            size: 120,
-            date: 0,
-            width: 1280,
-            height: 720,
-            duration: 9,
-            revision: String::new(),
-            content_key: String::new(),
-        };
-        assert!(matches_filter(&item, "vídeo", true));
-        assert!(!matches_filter(&item, "other", false));
-        let image = MediaItem {
-            mime: "image/jpeg".into(),
-            name: "Verde.jpg".into(),
-            ..item
-        };
-        assert!(!matches_filter(&image, "verde", true));
-        assert!(matches_filter(&image, "verde", false));
-    }
-
-    #[test]
-    fn update_after_viewer_queues_until_the_session_returns() {
-        assert_eq!(
-            sync_start(false, false, false),
-            SyncStart::NeedsUnlock,
-            "a locked vault is the only Unlock path"
-        );
-        // Library still showing, key lent to the viewer after Back.
-        assert_eq!(sync_start(true, false, true), SyncStart::QueueUntilIdle);
-        assert_eq!(sync_start(true, false, false), SyncStart::QueueUntilIdle);
-        assert_eq!(sync_start(true, true, true), SyncStart::QueueUntilIdle);
-        assert_eq!(sync_start(true, true, false), SyncStart::Ready);
     }
 }

@@ -4,12 +4,19 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use gallery_core::{
-    media_cache::RemoteBytes, Catalog, MediaCache, MediaItem, Result as CoreResult, VaultError,
-    VaultSession, CHUNK_BYTES,
+    media_cache::RemoteBytes, MediaItem, Result as CoreResult, VaultError, VaultSession,
+    CHUNK_BYTES,
 };
 use gallery_ipc::{resolve_install_secret, GalleryClient, IpcError, PageResult};
+
+use crate::connector_spawn::ConnectorSupervisor;
+
+pub type SharedConnector = Arc<Mutex<ConnectorSupervisor>>;
 
 /// Live IPC session used as the MediaCache remote.
 pub struct IpcRemote {
@@ -21,14 +28,14 @@ pub struct IpcRemote {
 }
 
 impl IpcRemote {
-    /// Connect using auto-managed IPC secret (or `GALLERY_IPC_SECRET` override).
-    pub fn connect_from_env() -> Result<Self, String> {
-        let secret = resolve_install_secret().map_err(|e| e.to_string())?;
+    fn connect_until(deadline: Instant, cancel: Arc<AtomicBool>) -> CoreResult<Self> {
+        let secret = resolve_install_secret().map_err(connector_error)?;
         let endpoint = env::var("GALLERY_IPC_ENDPOINT").ok();
         let mut client =
-            GalleryClient::connect(endpoint.as_deref(), &secret).map_err(|e| e.to_string())?;
+            GalleryClient::connect_until(endpoint.as_deref(), &secret, deadline, Some(cancel))
+                .map_err(connector_error)?;
         let max_range = client.capabilities().max_range;
-        let identity = client.identity().map_err(|e| e.to_string())?;
+        let identity = client.identity_until(deadline).map_err(connector_error)?;
         Ok(Self {
             client,
             account: identity.account,
@@ -37,8 +44,53 @@ impl IpcRemote {
         })
     }
 
-    pub fn account(&self) -> &str {
-        &self.account
+    pub fn connect(supervisor: &SharedConnector, cancel: Arc<AtomicBool>) -> CoreResult<Self> {
+        match Self::connect_until(Instant::now() + Duration::from_secs(2), Arc::clone(&cancel)) {
+            Ok(remote) => return Ok(remote),
+            Err(VaultError::Connector {
+                retryable: true, ..
+            }) => {}
+            Err(error) => return Err(error),
+        }
+        let deadline = Instant::now() + Duration::from_secs(28);
+        loop {
+            check_cancel(&cancel)?;
+            if Instant::now() >= deadline {
+                return Err(VaultError::Connector {
+                    message: "connector startup timed out".into(),
+                    retryable: true,
+                });
+            }
+            match supervisor.try_lock() {
+                Ok(mut guard) => {
+                    guard
+                        .ensure_connector_until(deadline, Some(Arc::clone(&cancel)))
+                        .map_err(|message| VaultError::Connector {
+                            message,
+                            retryable: false,
+                        })?;
+                    break;
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(VaultError::Connector {
+                        message: "connector supervisor is unavailable".into(),
+                        retryable: false,
+                    });
+                }
+            }
+        }
+        Self::connect_until(Instant::now() + Duration::from_secs(3), cancel)
+    }
+
+    pub fn verify_account(&self, expected: &str) -> CoreResult<()> {
+        if self.account != expected {
+            return Err(VaultError::Connector {
+                message: "Tato is connected to a different account than this vault".into(),
+                retryable: false,
+            });
+        }
+        Ok(())
     }
 
     pub fn register_channel(&mut self, catalog_id: i64, remote_id: String) {
@@ -49,7 +101,10 @@ impl IpcRemote {
         self.channel_remote
             .get(&catalog_id)
             .map(|s| s.as_str())
-            .ok_or_else(|| VaultError::Catalog(format!("no remote channel for {catalog_id}")))
+            .ok_or_else(|| VaultError::Connector {
+                message: format!("no remote channel for {catalog_id}"),
+                retryable: true,
+            })
     }
 
     /// Pull **all** Tato dialogs/channels and page each until the Android Lite
@@ -60,27 +115,27 @@ impl IpcRemote {
     pub fn sync_catalog(
         &mut self,
         vault: &VaultSession,
-        _cache: &mut MediaCache,
-    ) -> Result<(usize, usize), String> {
+        cancel: &AtomicBool,
+    ) -> CoreResult<(usize, usize)> {
+        check_cancel(cancel)?;
+        let catalog = vault.catalog();
+        catalog.bind_tato_account(&self.account)?;
         let channels = self
             .client
             .channels(&self.account)
-            .map_err(|e| e.to_string())?;
-        let catalog = vault.catalog();
+            .map_err(connector_error)?;
         let mut media_count = 0usize;
         let mut channel_count = 0usize;
 
         for ch in channels {
-            let catalog_id = catalog
-                .ensure_channel(&ch.id, &ch.title)
-                .map_err(|e| e.to_string())?;
+            check_cancel(cancel)?;
+            let catalog_id = catalog.ensure_channel(&ch.id, &ch.title)?;
             self.register_channel(catalog_id, ch.id.clone());
             channel_count += 1;
 
-            let mut scan = catalog
-                .begin_sync(catalog_id)
-                .map_err(|e| e.to_string())?;
+            let mut scan = catalog.begin_sync(catalog_id)?;
             loop {
+                check_cancel(cancel)?;
                 let cursor = if scan.cursor > 0 {
                     Some(scan.cursor.to_string())
                 } else {
@@ -89,30 +144,18 @@ impl IpcRemote {
                 let page = self
                     .client
                     .page(&self.account, &ch.id, cursor.as_deref(), Some(50))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(connector_error)?;
+                check_cancel(cancel)?;
                 let (items, page_newest, next) =
-                    ingest_page(catalog_id, &page).map_err(|e| e.to_string())?;
+                    ingest_page(catalog_id, &page).map_err(VaultError::Catalog)?;
                 media_count += items.len();
-                let done = catalog
-                    .commit_page(catalog_id, &mut scan, &items, next, page_newest)
-                    .map_err(|e| e.to_string())?;
+                let done = catalog.commit_page(catalog_id, &mut scan, &items, next, page_newest)?;
                 if done {
                     break;
                 }
             }
         }
-        let _ = catalog.set_setting("tato_account", &self.account);
         Ok((channel_count, media_count))
-    }
-
-    /// Reload channel remote map from catalog after unlock.
-    pub fn hydrate_channels_from_catalog(&mut self, catalog: &Catalog) -> CoreResult<()> {
-        for ch in catalog.list_channels()? {
-            if !ch.remote_key.is_empty() {
-                self.channel_remote.insert(ch.id, ch.remote_key);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -125,10 +168,12 @@ impl RemoteBytes for IpcRemote {
 
     fn thumbnail(&mut self, item: &MediaItem) -> CoreResult<Vec<u8>> {
         let channel = self.remote_channel(item.channel)?.to_string();
-        map_ipc(
-            self.client
-                .thumb(&self.account, &channel, &item.id.to_string(), &item.revision),
-        )
+        map_ipc(self.client.thumb(
+            &self.account,
+            &channel,
+            &item.id.to_string(),
+            &item.revision,
+        ))
     }
 
     fn chunk(&mut self, item: &MediaItem, index: u32) -> CoreResult<Vec<u8>> {
@@ -171,7 +216,25 @@ impl RemoteBytes for IpcRemote {
 }
 
 fn map_ipc(res: Result<Vec<u8>, IpcError>) -> CoreResult<Vec<u8>> {
-    res.map_err(|e| VaultError::Catalog(e.to_string()))
+    res.map_err(connector_error)
+}
+
+fn connector_error(error: IpcError) -> VaultError {
+    if matches!(error, IpcError::ThumbnailUnavailable) {
+        return VaultError::ThumbnailUnavailable;
+    }
+    VaultError::Connector {
+        retryable: error.is_retryable_transport(),
+        message: error.to_string(),
+    }
+}
+
+pub fn check_cancel(cancel: &AtomicBool) -> CoreResult<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(VaultError::Locked)
+    } else {
+        Ok(())
+    }
 }
 
 /// Convert an IPC page into catalog rows (images/videos only) + next cursor.

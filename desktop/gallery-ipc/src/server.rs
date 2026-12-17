@@ -1,9 +1,11 @@
 //! Connector-side IPC server helpers (used by gallery-connector).
 
-use crate::auth::{
-    connector_proof, fresh_challenge, verify_gallery_proof, InstallSecret,
-};
+use crate::auth::{connector_proof, fresh_challenge, verify_gallery_proof, InstallSecret};
 use crate::codec::{recv_envelope, send_envelope};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
 use crate::error::{IpcError, Result};
 use crate::fixture::{DEMO_JPEG, DEMO_MP4, DEMO_PNG, DEMO_VIDEO_SIZE};
 use crate::proto::{
@@ -272,8 +274,92 @@ impl ConnectorServer {
     /// Accept one client, authenticate, handle requests until disconnect.
     pub fn serve_one<H: ConnectorHandler>(&mut self, handler: &mut H) -> Result<()> {
         let mut stream = self.listener.accept()?;
+        stream.set_deadline(Instant::now() + AUTH_TIMEOUT);
         let caps = handshake_as_connector(&mut stream, &self.secret, handler.capabilities())?;
-        serve_requests(&mut stream, handler, &caps)
+        serve_requests(&mut stream, |req| dispatch(handler, req, &caps))
+    }
+
+    /// A slow handshake or idle client must not hold the source connection.
+    /// The source is serialized only for the duration of an individual RPC.
+    pub fn serve<H: ConnectorHandler + Send + 'static>(&mut self, mut handler: H) -> Result<()> {
+        let caps = handler.capabilities();
+        let source = Arc::new(SourceAccess {
+            account: handler.identity()?.account,
+            state: Mutex::new(SourceState {
+                handler: Some(handler),
+                waiting_ranges: 0,
+            }),
+            available: Condvar::new(),
+        });
+        let secret = Arc::new(InstallSecret::from_bytes(*self.secret.as_bytes()));
+        let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        loop {
+            let mut stream = self.listener.accept()?;
+            workers.retain(|worker| !worker.is_finished());
+            if workers.len() >= 12 {
+                continue;
+            }
+            let (source, secret, caps) = (Arc::clone(&source), Arc::clone(&secret), caps.clone());
+            workers.push(
+                thread::Builder::new()
+                    .name("gallery-ipc".into())
+                    .spawn(move || {
+                        stream.set_deadline(Instant::now() + AUTH_TIMEOUT);
+                        if let Ok(caps) = handshake_as_connector(&mut stream, &secret, caps) {
+                            let _ = serve_requests(&mut stream, |req| source.run(req, &caps));
+                        }
+                    })?,
+            );
+        }
+    }
+}
+
+const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct SourceState<H> {
+    handler: Option<H>,
+    waiting_ranges: usize,
+}
+
+struct SourceAccess<H> {
+    account: String,
+    state: Mutex<SourceState<H>>,
+    available: Condvar,
+}
+
+impl<H: ConnectorHandler> SourceAccess<H> {
+    fn run(&self, req: &Request, caps: &Capabilities) -> Response {
+        if !matches!(req.op, ConnectorOp::Identity) && req.account.as_deref() != Some(&self.account)
+        {
+            return failed_response(req.id, "account mismatch".into());
+        }
+        let wants_range = matches!(req.op, ConnectorOp::Range);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.waiting_ranges += usize::from(wants_range);
+        let (mut state, _) = self
+            .available
+            .wait_timeout_while(state, Duration::from_secs(5), |state| {
+                state.handler.is_none() || (!wants_range && state.waiting_ranges != 0)
+            })
+            .unwrap_or_else(|error| error.into_inner());
+        state.waiting_ranges -= usize::from(wants_range);
+        if !wants_range && state.waiting_ranges != 0 {
+            return failed_response(req.id, IpcError::SourceUnavailable.to_string());
+        }
+        let Some(mut handler) = state.handler.take() else {
+            self.available.notify_all();
+            return failed_response(req.id, IpcError::SourceUnavailable.to_string());
+        };
+        drop(state);
+        let response = dispatch(&mut handler, req, caps);
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .handler = Some(handler);
+        self.available.notify_all();
+        response
     }
 }
 
@@ -294,10 +380,7 @@ fn handshake_as_connector(
             stream,
             &Envelope::Error(ErrorBody {
                 code: "protocol".into(),
-                detail: format!(
-                    "expected {PROTOCOL_VERSION}, got {}",
-                    hello.protocol
-                ),
+                detail: format!("expected {PROTOCOL_VERSION}, got {}", hello.protocol),
             }),
         );
         return Err(IpcError::ProtocolMismatch {
@@ -345,12 +428,9 @@ fn handshake_as_connector(
     Ok(capabilities)
 }
 
-fn serve_requests<H: ConnectorHandler>(
-    stream: &mut IpcStream,
-    handler: &mut H,
-    session_caps: &Capabilities,
-) -> Result<()> {
+fn serve_requests(stream: &mut IpcStream, mut run: impl FnMut(&Request) -> Response) -> Result<()> {
     loop {
+        stream.set_deadline(Instant::now() + SESSION_IDLE_TIMEOUT);
         let env = match recv_envelope(stream) {
             Ok(e) => e,
             Err(IpcError::Incomplete) => return Ok(()),
@@ -366,10 +446,12 @@ fn serve_requests<H: ConnectorHandler>(
             }
             Err(e) => return Err(e),
         };
+        stream.set_deadline(Instant::now() + SEND_TIMEOUT);
         match env {
             Envelope::Request(req) => {
                 let req_id = req.id;
-                let resp = dispatch(handler, &req, session_caps);
+                let resp = run(&req);
+                stream.set_deadline(Instant::now() + SEND_TIMEOUT);
                 // Never tear down the connector process on an oversized response —
                 // tell the gallery and keep the session.
                 match send_envelope(stream, &Envelope::Response(resp)) {
@@ -406,12 +488,8 @@ fn serve_requests<H: ConnectorHandler>(
     }
 }
 
-fn dispatch<H: ConnectorHandler>(
-    handler: &mut H,
-    req: &Request,
-    session_caps: &Capabilities,
-) -> Response {
-    let fail = |id: u64, msg: String| Response {
+fn failed_response(id: u64, msg: String) -> Response {
+    Response {
         id,
         ok: false,
         error: Some(msg),
@@ -420,8 +498,14 @@ fn dispatch<H: ConnectorHandler>(
         channels: None,
         page: None,
         data_hex: None,
-    };
+    }
+}
 
+fn dispatch<H: ConnectorHandler>(
+    handler: &mut H,
+    req: &Request,
+    session_caps: &Capabilities,
+) -> Response {
     match req.op {
         ConnectorOp::Identity => match handler.identity() {
             Ok(identity) => Response {
@@ -434,12 +518,12 @@ fn dispatch<H: ConnectorHandler>(
                 page: None,
                 data_hex: None,
             },
-            Err(e) => fail(req.id, e.to_string()),
+            Err(e) => failed_response(req.id, e.to_string()),
         },
         ConnectorOp::Capabilities => {
             if let Some(account) = &req.account {
                 if let Err(e) = validate_account(account) {
-                    return fail(req.id, e.to_string());
+                    return failed_response(req.id, e.to_string());
                 }
             }
             Response {
@@ -455,7 +539,7 @@ fn dispatch<H: ConnectorHandler>(
         }
         ConnectorOp::Channels => {
             let Some(account) = req.account.as_deref() else {
-                return fail(req.id, "account required".into());
+                return failed_response(req.id, "account required".into());
             };
             match handler.channels(account) {
                 Ok(channels) => Response {
@@ -468,32 +552,32 @@ fn dispatch<H: ConnectorHandler>(
                     page: None,
                     data_hex: None,
                 },
-                Err(e) => fail(req.id, e.to_string()),
+                Err(e) => failed_response(req.id, e.to_string()),
             }
         }
         ConnectorOp::Page => {
             if let Some(ch) = req.channel.as_deref() {
                 if let Err(e) = validate_channel_id(ch) {
-                    return fail(req.id, e.to_string());
+                    return failed_response(req.id, e.to_string());
                 }
             }
             match handler.page(req) {
                 Ok(r) => r,
-                Err(e) => fail(req.id, e.to_string()),
+                Err(e) => failed_response(req.id, e.to_string()),
             }
         }
         ConnectorOp::Thumb | ConnectorOp::Range => {
             if let (Some(off), Some(len)) = (req.offset, req.length) {
                 if let Err(e) = validate_range(off, len, session_caps) {
-                    return fail(req.id, e.to_string());
+                    return failed_response(req.id, e.to_string());
                 }
             }
             if let Some(rev) = req.revision.as_deref() {
                 if let Err(e) = validate_revision(rev) {
-                    return fail(req.id, e.to_string());
+                    return failed_response(req.id, e.to_string());
                 }
             } else {
-                return fail(req.id, "revision required".into());
+                return failed_response(req.id, "revision required".into());
             }
             let result = if req.op == ConnectorOp::Thumb {
                 handler.thumb(req)
@@ -502,7 +586,7 @@ fn dispatch<H: ConnectorHandler>(
             };
             match result {
                 Ok(r) => r,
-                Err(e) => fail(req.id, e.to_string()),
+                Err(e) => failed_response(req.id, e.to_string()),
             }
         }
     }

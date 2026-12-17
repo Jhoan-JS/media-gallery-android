@@ -453,7 +453,11 @@ fn build_pipeline(fourcc: [u8; 4], plaintext: Arc<Secret>) -> Result<gst::Pipeli
     let rgba = gst::Caps::builder("video/x-raw")
         .field("format", "RGBA")
         .build();
-    appsrc.set_caps(Some(&gst::Caps::builder("video/mp4").build()));
+    appsrc.set_caps(Some(
+        &gst::Caps::builder("video/quicktime")
+            .field("variant", "iso")
+            .build(),
+    ));
     appsrc.set_format(gst::Format::Bytes);
     appsrc.set_stream_type(AppStreamType::RandomAccess);
     appsrc.set_size(plaintext.len() as i64);
@@ -620,3 +624,7 @@ fn frame_from_sample(sample: &gst::Sample, fourcc: [u8; 4]) -> Result<VideoFrame
         pts_ms,
     })
 }
+
+#[path = "gst_playback.rs"]
+mod playback;
+pub(in crate::video) use playback::Native;
