@@ -2047,6 +2047,12 @@ impl GalleryApp {
         };
         let access = session.worker_access();
         let connector = Arc::clone(&self.connector);
+        // While Sync page-gates thumbs, paint from vault only — do not dial IPC.
+        let mode = if self.connect_rx.is_some() {
+            crate::media_jobs::ThumbFetchMode::VaultOnly
+        } else {
+            crate::media_jobs::ThumbFetchMode::Live
+        };
         for item in needed {
             if self.media_jobs.thumb_slots_free() == 0 {
                 break;
@@ -2055,8 +2061,12 @@ impl GalleryApp {
             if !self.thumb_wanted(&key) || self.media_jobs.thumb_inflight(&key) {
                 continue;
             }
-            self.media_jobs
-                .start_thumb(access.clone(), Arc::clone(&connector), item);
+            self.media_jobs.start_thumb(
+                access.clone(),
+                Arc::clone(&connector),
+                item,
+                mode,
+            );
         }
     }
 
@@ -2094,12 +2104,20 @@ impl GalleryApp {
             let result = access.open().and_then(|session| {
                 let tato = session.for_source(SourceKind::Tato)?;
                 let mut remote = IpcRemote::connect(&connector, Arc::clone(&cancel))?;
-                remote.sync_catalog(&tato, &cancel, |progress| {
-                    let _ = progress_tx.send(ConnectEvent::Progress {
-                        channels: progress.channels,
-                        media: progress.media,
-                    });
-                })
+                let cancel_seed = Arc::clone(&cancel);
+                remote.sync_catalog(
+                    &tato,
+                    &cancel,
+                    |progress| {
+                        let _ = progress_tx.send(ConnectEvent::Progress {
+                            channels: progress.channels,
+                            media: progress.media,
+                        });
+                    },
+                    move |vault, remote, items| {
+                        crate::media_jobs::seed_page_thumbs(vault, remote, items, &cancel_seed)
+                    },
+                )
             });
             let _ = tx.send(ConnectEvent::Done {
                 requested_from,

@@ -111,16 +111,22 @@ impl IpcRemote {
     /// checkpoint (history complete, or incremental scan reaches `floor`).
     ///
     /// Only `image/*` and `video/*` rows are upserted (Lite gallery catalogue).
-    /// Thumbs are **not** prefetched — the Library grid loads them on demand.
     ///
-    /// `on_progress` runs after each committed page (and once after the channel
-    /// list is bound) so the UI can refresh the grid without waiting for Done —
-    /// same idea as Android `SyncService` → `SYNC_CHANGED` → `MainActivity.refresh`.
+    /// After each `commit_page`, `seed_page` runs **before** `on_progress` so the
+    /// next catalogue `page` RPC waits until current-page thumbs are attempted.
+    /// Android does not gate pages on thumbs (parallel ContentProvider), but
+    /// desktop gallery-ipc has one handler — concurrent page+thumb starves the
+    /// grid with `SourceUnavailable`.
+    ///
+    /// `on_progress` runs after thumbs are seeded (and once after the channel
+    /// list is bound) so the UI can refresh from vault-backed previews —
+    /// same progress idea as Android `SyncService` → `SYNC_CHANGED`.
     pub fn sync_catalog(
         &mut self,
         vault: &VaultSession,
         cancel: &AtomicBool,
         mut on_progress: impl FnMut(SyncProgress),
+        mut seed_page: impl FnMut(&VaultSession, &mut Self, &[MediaItem]) -> CoreResult<()>,
     ) -> CoreResult<(usize, usize)> {
         check_cancel(cancel)?;
         let catalog = vault.catalog();
@@ -159,6 +165,9 @@ impl IpcRemote {
                     ingest_page(catalog_id, &page).map_err(VaultError::Catalog)?;
                 media_count += items.len();
                 let done = catalog.commit_page(catalog_id, &mut scan, &items, next, page_newest)?;
+                // Gate the next page: seed vault thumbs while this IPC session
+                // still owns the connector (no UI thumb workers contending).
+                seed_page(vault, self, &items)?;
                 on_progress(SyncProgress {
                     channels: channel_count,
                     media: media_count,
