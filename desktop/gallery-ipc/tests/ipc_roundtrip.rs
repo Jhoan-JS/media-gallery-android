@@ -8,7 +8,7 @@ use gallery_ipc::{
 };
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn test_endpoint() -> String {
     #[cfg(unix)]
@@ -397,7 +397,64 @@ fn thumbnail_absence_and_remote_disconnect_have_distinct_retry_policy() {
         .unwrap_err();
     assert!(matches!(range_error, IpcError::SourceUnavailable));
     assert!(range_error.is_retryable_transport());
+    assert_eq!(client.identity().unwrap().account, account);
 
     drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn timeout_closes_session_before_a_late_response_and_reconnect_recovers() {
+    struct DelayedIdentity {
+        seen: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl ConnectorHandler for DelayedIdentity {
+        fn identity(&mut self) -> Result<Identity> {
+            self.seen.send(()).unwrap();
+            self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            SmokeHandler::demo().identity()
+        }
+
+        fn capabilities(&mut self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn channels(&mut self, _account: &str) -> Result<Vec<ChannelInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let endpoint = test_endpoint();
+    let secret = InstallSecret::generate();
+    let server_secret = InstallSecret::from_bytes(*secret.as_bytes());
+    let mut server = ConnectorServer::bind(Some(&endpoint), server_secret).unwrap();
+    let (seen, request_received) = std::sync::mpsc::channel();
+    let (complete_request, release) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        // The old stream can report a broken pipe when sending the late response.
+        let _ = server.serve_one(&mut DelayedIdentity { seen, release });
+        server.serve_one(&mut SmokeHandler::demo()).unwrap();
+    });
+    let mut client = GalleryClient::connect(Some(&endpoint), &secret).unwrap();
+    let error = client
+        .identity_until(Instant::now() + Duration::from_millis(500))
+        .unwrap_err();
+    assert!(matches!(error, IpcError::Io(ref error)
+        if error.kind() == std::io::ErrorKind::TimedOut));
+    request_received
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    complete_request.send(()).unwrap();
+
+    let error = client.identity().unwrap_err();
+    assert!(matches!(error, IpcError::Io(ref error)
+        if error.kind() == std::io::ErrorKind::NotConnected));
+    assert!(error.is_retryable_transport());
+
+    let mut fresh = GalleryClient::connect(Some(&endpoint), &secret).unwrap();
+    assert_eq!(fresh.identity().unwrap().account, "smoke-account-tato-001");
+    drop(fresh);
     server.join().unwrap();
 }

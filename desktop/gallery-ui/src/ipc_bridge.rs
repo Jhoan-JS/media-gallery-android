@@ -18,6 +18,12 @@ use crate::connector_spawn::ConnectorSupervisor;
 
 pub type SharedConnector = Arc<Mutex<ConnectorSupervisor>>;
 
+// A remote thumbnail can perform both a history lookup and a download. Its
+// turn may outlast several five-second waits in the connector's local queue.
+const CATALOG_SOURCE_WAIT: Duration = Duration::from_secs(75);
+const CATALOG_RETRY_DELAY: Duration = Duration::from_millis(200);
+const CATALOG_RECONNECTS: usize = 2;
+
 /// Live IPC session used as the MediaCache remote.
 pub struct IpcRemote {
     client: GalleryClient,
@@ -112,29 +118,21 @@ impl IpcRemote {
     ///
     /// Only `image/*` and `video/*` rows are upserted (Lite gallery catalogue).
     ///
-    /// After each `commit_page`, `seed_page` runs **before** `on_progress` so the
-    /// next catalogue `page` RPC waits until current-page thumbs are attempted.
-    /// Android does not gate pages on thumbs (parallel ContentProvider), but
-    /// desktop gallery-ipc has one handler — concurrent page+thumb starves the
-    /// grid with `SourceUnavailable`.
-    ///
-    /// `on_progress` runs after thumbs are seeded (and once after the channel
-    /// list is bound) so the UI can refresh from vault-backed previews —
-    /// same progress idea as Android `SyncService` → `SYNC_CHANGED`.
+    /// Publish committed pages immediately. The grid requests visible previews
+    /// independently and shares the connector through its IPC scheduler.
     pub fn sync_catalog(
         &mut self,
         vault: &VaultSession,
         cancel: &AtomicBool,
         mut on_progress: impl FnMut(SyncProgress),
-        mut seed_page: impl FnMut(&VaultSession, &mut Self, &[MediaItem]) -> CoreResult<()>,
+        mut reconnect: impl FnMut() -> CoreResult<Self>,
     ) -> CoreResult<(usize, usize)> {
         check_cancel(cancel)?;
         let catalog = vault.catalog();
         catalog.bind_tato_account(&self.account)?;
-        let channels = self
-            .client
-            .channels(&self.account)
-            .map_err(connector_error)?;
+        let account = self.account.clone();
+        let channels =
+            self.catalog_rpc(cancel, &mut reconnect, |client| client.channels(&account))?;
         let mut media_count = 0usize;
         let mut channel_count = 0usize;
         on_progress(SyncProgress {
@@ -156,18 +154,14 @@ impl IpcRemote {
                 } else {
                     None
                 };
-                let page = self
-                    .client
-                    .page(&self.account, &ch.id, cursor.as_deref(), Some(50))
-                    .map_err(connector_error)?;
+                let page = self.catalog_rpc(cancel, &mut reconnect, |client| {
+                    client.page(&account, &ch.id, cursor.as_deref(), Some(50))
+                })?;
                 check_cancel(cancel)?;
                 let (items, page_newest, next) =
                     ingest_page(catalog_id, &page).map_err(VaultError::Catalog)?;
                 media_count += items.len();
                 let done = catalog.commit_page(catalog_id, &mut scan, &items, next, page_newest)?;
-                // Gate the next page: seed vault thumbs while this IPC session
-                // still owns the connector (no UI thumb workers contending).
-                seed_page(vault, self, &items)?;
                 on_progress(SyncProgress {
                     channels: channel_count,
                     media: media_count,
@@ -178,6 +172,40 @@ impl IpcRemote {
             }
         }
         Ok((channel_count, media_count))
+    }
+
+    fn catalog_rpc<T>(
+        &mut self,
+        cancel: &AtomicBool,
+        reconnect: &mut impl FnMut() -> CoreResult<Self>,
+        mut request: impl FnMut(&mut GalleryClient) -> Result<T, IpcError>,
+    ) -> CoreResult<T> {
+        let source_deadline = Instant::now() + CATALOG_SOURCE_WAIT;
+        let mut reconnects = 0;
+        loop {
+            check_cancel(cancel)?;
+            match request(&mut self.client) {
+                Ok(value) => return Ok(value),
+                Err(IpcError::SourceUnavailable) => {
+                    // A complete busy reply leaves the authenticated stream usable.
+                    let remaining = source_deadline.saturating_duration_since(Instant::now());
+                    if remaining <= CATALOG_RETRY_DELAY {
+                        return Err(connector_error(IpcError::SourceUnavailable));
+                    }
+                    std::thread::sleep(CATALOG_RETRY_DELAY);
+                }
+                Err(error) if error.is_retryable_transport() && reconnects < CATALOG_RECONNECTS => {
+                    reconnects += 1;
+                    std::thread::sleep(CATALOG_RETRY_DELAY);
+                    check_cancel(cancel)?;
+                    let remote = reconnect()?;
+                    remote.verify_account(&self.account)?;
+                    self.client = remote.client;
+                    self.max_range = remote.max_range;
+                }
+                Err(error) => return Err(connector_error(error)),
+            }
+        }
     }
 }
 
@@ -311,6 +339,10 @@ fn ingest_page(
     };
     Ok((items, page_newest, next))
 }
+
+#[cfg(test)]
+#[path = "sync_benchmark.rs"]
+mod sync_benchmark;
 
 #[cfg(test)]
 mod tests {

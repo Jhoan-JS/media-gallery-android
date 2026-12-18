@@ -9,12 +9,10 @@ use tatotalk_cli::tl::{TLReader, TLWriter};
 use tatotalk_cli::transport::PotatoConnection;
 use tatotalk_cli::types;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MediaLoc {
-    pub location: Vec<u8>,
-    pub preview: Option<Preview>,
+    pub file: MediaFile,
     pub mime: String,
-    pub size: u64,
     pub filename: Option<String>,
     pub width: u32,
     pub height: u32,
@@ -24,10 +22,39 @@ pub struct MediaLoc {
     pub content_key: Option<String>,
 }
 
+/// The bounded subset of a catalogue row needed for thumb and range requests.
+#[derive(Debug, Clone)]
+pub struct MediaFile {
+    pub location: Vec<u8>,
+    pub preview: Option<Preview>,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum Preview {
-    Embedded(std::sync::Arc<[u8]>),
-    Remote { location: Vec<u8>, size: u32 },
+    Embedded {
+        bytes: std::sync::Arc<[u8]>,
+        fallback: Option<RemotePreview>,
+    },
+    Remote(RemotePreview),
+}
+
+#[derive(Debug, Clone)]
+pub struct RemotePreview {
+    pub location: Vec<u8>,
+    pub size: u32,
+}
+
+impl Preview {
+    pub fn prefer_embedded(self) -> Self {
+        match self {
+            Self::Embedded {
+                bytes,
+                fallback: Some(fallback),
+            } if gallery_core::decode_rgba(&bytes).is_err() => Self::Remote(fallback),
+            preview => preview,
+        }
+    }
 }
 
 const MAX_PREVIEW: u32 = gallery_core::CHUNK_BYTES;
@@ -57,8 +84,10 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             }
             let n_sizes = pr.int().map_err(|e| e.to_string())?;
             let mut best: Option<(i64, i32, i64, u32, u32, u32)> = None;
-            let mut thumb = None;
-            let mut preview_pixels = 0;
+            let mut embedded_thumb = None;
+            let mut embedded_pixels = 0;
+            let mut remote_thumb = None;
+            let mut remote_pixels = 0;
             for _ in 0..n_sizes {
                 let sctor = match pr.ctor() {
                     Ok(c) => c,
@@ -92,14 +121,14 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
                     let height = pr.uint().map_err(|error| error.to_string())?;
                     let pixels = width.saturating_mul(height);
                     let bytes = pr.bytes().map_err(|error| error.to_string())?;
-                    if pixels > preview_pixels
+                    if pixels > embedded_pixels
                         && width <= 640
                         && height <= 640
                         && bytes.len() <= MAX_PREVIEW as usize
                         && is_jpeg(&bytes)
                     {
-                        thumb = Some(Preview::Embedded(bytes.into()));
-                        preview_pixels = pixels;
+                        embedded_thumb = Some(bytes.into());
+                        embedded_pixels = pixels;
                     }
                     continue;
                 }
@@ -131,16 +160,16 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
                 let h = pr.uint().unwrap_or(0);
                 let size_bytes = pr.uint().unwrap_or(0);
                 let px = w.saturating_mul(h);
-                if px > preview_pixels
+                if px > remote_pixels
                     && w <= 640
                     && h <= 640
                     && (1..=MAX_PREVIEW).contains(&size_bytes)
                 {
-                    thumb = Some(Preview::Remote {
+                    remote_thumb = Some(RemotePreview {
                         location: photo_location(vol_id, local_id, secret),
                         size: size_bytes,
                     });
-                    preview_pixels = px;
+                    remote_pixels = px;
                 }
                 let better = match &best {
                     Some((_, _, _, bw, bh, _)) => px >= bw.saturating_mul(*bh),
@@ -153,10 +182,18 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             let (vol_id, local_id, secret, width, height, size_bytes) =
                 best.ok_or_else(|| "no downloadable photo size".to_string())?;
             Ok(MediaLoc {
-                location: photo_location(vol_id, local_id, secret),
-                preview: thumb,
+                file: MediaFile {
+                    location: photo_location(vol_id, local_id, secret),
+                    preview: match embedded_thumb {
+                        Some(bytes) => Some(Preview::Embedded {
+                            bytes,
+                            fallback: remote_thumb,
+                        }),
+                        None => remote_thumb.map(Preview::Remote),
+                    },
+                    size: u64::from(size_bytes),
+                },
                 mime: "image/jpeg".into(),
-                size: u64::from(size_bytes),
                 filename: Some("photo.jpg".into()),
                 width,
                 height,
@@ -201,10 +238,12 @@ pub fn extract_media_location(media: &[u8]) -> Result<MediaLoc, String> {
             w.long(doc_ah);
             w.int(0);
             Ok(MediaLoc {
-                location: w.build(),
-                preview,
+                file: MediaFile {
+                    location: w.build(),
+                    preview,
+                    size: doc_size,
+                },
                 mime,
-                size: doc_size,
                 filename,
                 // Document attribute layout varies with the Tato schema revision.
                 width: 0,
@@ -242,16 +281,19 @@ fn document_preview(reader: &mut TLReader<'_>) -> Option<Preview> {
         if bytes.len() > MAX_PREVIEW as usize || !is_jpeg(&bytes) {
             return None;
         }
-        return Some(Preview::Embedded(bytes.into()));
+        return Some(Preview::Embedded {
+            bytes: bytes.into(),
+            fallback: None,
+        });
     }
     let size = reader.uint().ok()?;
     if !(1..=MAX_PREVIEW).contains(&size) {
         return None;
     }
-    Some(Preview::Remote {
+    Some(Preview::Remote(RemotePreview {
         location: photo_location(volume, local, secret),
         size,
-    })
+    }))
 }
 
 fn photo_location(volume: i64, local: i32, secret: i64) -> Vec<u8> {
@@ -361,9 +403,9 @@ mod tests {
     fn known_video_document_exposes_its_remote_and_embedded_thumbnails() {
         let document =
             extract_media_location(&video_with_thumbnail(0x87232BC7, types::C_PHOTO_SIZE)).unwrap();
-        assert_ne!(document.location, photo_location(20, 30, 40));
+        assert_ne!(document.file.location, photo_location(20, 30, 40));
         assert!(
-            matches!(document.preview, Some(Preview::Remote { location, size: 8_000 })
+            matches!(document.file.preview, Some(Preview::Remote(RemotePreview { location, size: 8_000 }))
             if location == photo_location(20, 30, 40))
         );
 
@@ -372,11 +414,68 @@ mod tests {
             types::C_PHOTO_CACHED_SIZE,
         ))
         .unwrap();
-        assert!(matches!(embedded.preview, Some(Preview::Embedded(bytes)) if is_jpeg(&bytes)));
+        assert!(
+            matches!(embedded.file.preview, Some(Preview::Embedded { bytes, fallback: None }) if is_jpeg(&bytes))
+        );
 
         let unknown =
             extract_media_location(&video_with_thumbnail(0x87232BC8, types::C_PHOTO_SIZE)).unwrap();
-        assert!(unknown.preview.is_none());
+        assert!(unknown.file.preview.is_none());
+    }
+
+    fn write_photo_size(writer: &mut TLWriter, embedded: Option<&[u8]>) {
+        writer
+            .ctor(if embedded.is_some() {
+                types::C_PHOTO_CACHED_SIZE
+            } else {
+                types::C_PHOTO_SIZE
+            })
+            .string("m")
+            .ctor(types::C_FILE_LOCATION)
+            .int(3)
+            .long(20)
+            .int(30)
+            .long(40);
+        if let Some(bytes) = embedded {
+            writer.uint(96).uint(96).bytes(bytes);
+        } else {
+            writer.uint(320).uint(240).uint(8_000);
+        }
+    }
+
+    #[test]
+    fn photo_keeps_the_remote_size_when_the_preferred_embedded_preview_is_corrupt() {
+        let valid = include_bytes!("../../../gallery-core/src/testdata_demo.jpg").as_slice();
+        let corrupt = [0xff, 0xd8, 0xff, 0xd9];
+        for embedded in [valid, corrupt.as_slice()] {
+            let mut writer = TLWriter::new();
+            writer
+                .ctor(types::C_MEDIA_PHOTO)
+                .int(1)
+                .ctor(0x9288DD29)
+                .int(0)
+                .ulong(16)
+                .ulong(42)
+                .uint(0)
+                .ctor(types::C_VECTOR)
+                .int(2);
+            write_photo_size(&mut writer, Some(embedded));
+            write_photo_size(&mut writer, None);
+            let photo = extract_media_location(&writer.build()).unwrap();
+            let preview = photo.file.preview.unwrap().prefer_embedded();
+            if embedded == valid {
+                assert!(matches!(preview, Preview::Embedded { .. }));
+            } else {
+                assert!(matches!(
+                    preview,
+                    Preview::Remote(RemotePreview { size: 8_000, .. })
+                ));
+            }
+            assert_eq!(
+                (photo.width, photo.height, photo.file.size),
+                (320, 240, 8_000)
+            );
+        }
     }
 
     #[test]

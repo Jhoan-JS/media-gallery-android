@@ -1,6 +1,6 @@
 //! Live Tato handler: AuthKey → MTProto via embedded tatotalk-cli → gallery-ipc ops.
 
-use crate::sources::media_loc::{extract_media_location, fetch_range, is_jpeg, MediaLoc, Preview};
+use crate::sources::media_loc::{extract_media_location, fetch_range, is_jpeg, MediaFile, Preview};
 use gallery_ipc::{
     max_ipc_binary_bytes, validate_account, validate_channel_id, Capabilities, ChannelInfo,
     ConnectorHandler, Identity, IpcError, MediaRow, PageResult, Request, Response, Result,
@@ -18,9 +18,7 @@ pub struct TatoHandler {
     reconnect: bool,
     use_large_ranges: bool,
     caps: Capabilities,
-    /// Resolved `upload.getFile` locations. The next 128 KiB chunks of the same
-    /// file skip `messages.getHistory` (that lookup was once per chunk and stalled playback).
-    file_locs: FileLocCache,
+    file_locs: FileLocations,
     peer_hashes: std::collections::HashMap<String, u64>,
     window: Option<(MediaKey, u64, Vec<u8>)>,
     last_read: Option<(MediaKey, u64)>,
@@ -42,7 +40,7 @@ impl TatoHandler {
             reconnect: false,
             use_large_ranges: true,
             caps: Capabilities::default(),
-            file_locs: FileLocCache::default(),
+            file_locs: FileLocations::default(),
             peer_hashes: Default::default(),
             window: None,
             last_read: None,
@@ -92,7 +90,7 @@ impl TatoHandler {
         self.remote(|conn| resolve_or_name(conn, channel))
     }
 
-    fn media(&mut self, key: &MediaKey) -> Result<MediaLoc> {
+    fn media(&mut self, key: &MediaKey) -> Result<MediaFile> {
         if let Some(media) = self.file_locs.get(key) {
             return Ok(media);
         }
@@ -111,8 +109,9 @@ impl TatoHandler {
         if media.revision != key.2 {
             return Err(IpcError::Other("media revision changed".into()));
         }
-        self.file_locs.insert(key.clone(), media.clone());
-        Ok(media)
+        self.file_locs
+            .remember_active(key.clone(), media.file.clone());
+        Ok(media.file)
     }
 
     fn media_key(&self, req: &Request) -> Result<MediaKey> {
@@ -134,6 +133,27 @@ impl TatoHandler {
         Ok((channel.into(), id.into(), revision.into()))
     }
 
+    fn invalidate_media(&mut self, key: &MediaKey) {
+        self.file_locs.invalidate(key);
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|(cached, _, _)| cached == key)
+        {
+            self.window = None;
+        }
+    }
+
+    fn thumbnail_bytes(&mut self, key: &MediaKey) -> Result<Vec<u8>> {
+        match self.media(key)?.preview.map(Preview::prefer_embedded) {
+            Some(Preview::Embedded { bytes, .. }) => Ok(bytes.to_vec()),
+            Some(Preview::Remote(preview)) => {
+                self.remote(|conn| fetch_range(conn, &preview.location, 0, preview.size))
+            }
+            None => Err(IpcError::ThumbnailUnavailable),
+        }
+    }
+
     fn range_bytes(&mut self, key: &MediaKey, offset: u64, length: u32) -> Result<Vec<u8>> {
         let end = offset
             .checked_add(u64::from(length))
@@ -144,7 +164,7 @@ impl TatoHandler {
             .is_some_and(|(prev, at)| prev == key && *at == offset);
         if let Some((window_key, start, data)) = self.window.as_ref() {
             if window_key == key
-                && self.file_locs.contains(key)
+                && self.file_locs.has_active(key)
                 && offset >= *start
                 && end - start <= data.len() as u64
             {
@@ -153,7 +173,7 @@ impl TatoHandler {
                 return Ok(bytes);
             }
         }
-        if !self.file_locs.contains(key) {
+        if !self.file_locs.has_active(key) {
             self.window = None;
         }
         let media = self.media(key)?;
@@ -174,8 +194,7 @@ impl TatoHandler {
                 Ok(bytes)
             }
             Err(IpcError::Other(error)) if error.contains("FILE_REFERENCE") => {
-                self.file_locs.invalidate(key);
-                self.window = None;
+                self.invalidate_media(key);
                 let current = self.media(key)?;
                 if end > current.size {
                     return Err(IpcError::Other("range outside refreshed media".into()));
@@ -225,7 +244,7 @@ impl ConnectorHandler for TatoHandler {
             })
             .collect();
         // Revalidate locations when the source's dialog list changes.
-        self.file_locs = FileLocCache::default();
+        self.file_locs = FileLocations::default();
         self.window = None;
         self.last_read = None;
         let lookup: std::collections::HashMap<(&str, u32), &str> = entities
@@ -281,74 +300,7 @@ impl ConnectorHandler for TatoHandler {
         w.int(0);
 
         let raw = self.remote(|conn| conn.invoke(&w.build()))?;
-        let msgs = types::parse_messages_container(&raw).map_err(|e| IpcError::Other(e))?;
-
-        let mut items = Vec::new();
-        let mut oldest_real: Option<u32> = None;
-        let mut newest_real: Option<u32> = None;
-        for m in &msgs {
-            oldest_real = Some(match oldest_real {
-                Some(o) => o.min(m.real_id),
-                None => m.real_id,
-            });
-            newest_real = Some(match newest_real {
-                Some(n) => n.max(m.real_id),
-                None => m.real_id,
-            });
-            if m.media_ctor == 0
-                || !matches!(m.media_ctor, types::C_MEDIA_PHOTO | types::C_MEDIA_DOCUMENT)
-            {
-                continue;
-            }
-            let Some(media_bytes) =
-                types::find_message_media(&raw, m.real_id).map_err(|e| IpcError::Other(e))?
-            else {
-                continue;
-            };
-            let loc = match extract_media_location(&media_bytes) {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-            // Gallery Lite catalogue: photos + videos only (skip other documents).
-            if !(loc.mime.starts_with("image/") || loc.mime.starts_with("video/")) {
-                continue;
-            }
-            let name = loc
-                .filename
-                .clone()
-                .or_else(|| {
-                    let t = m.text.trim();
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(t.to_string())
-                    }
-                })
-                .unwrap_or_else(|| format!("msg-{}", m.real_id));
-            items.push(MediaRow {
-                id: m.real_id.to_string(),
-                channel: channel.to_string(),
-                name,
-                mime: loc.mime,
-                size: loc.size,
-                date: i64::from(m.date_unix),
-                width: loc.width,
-                height: loc.height,
-                duration: loc.duration,
-                revision: loc.revision,
-                content_key: loc.content_key,
-            });
-        }
-
-        // Positive next cursor → older history (Android contract).
-        // Empty message batch ⇒ exhausted (None / complete).
-        let next = if msgs.is_empty() {
-            None
-        } else {
-            oldest_real.map(|id| id.to_string())
-        };
-        let newest = newest_real.map(|id| id.to_string());
-
+        let page = decode_catalogue_page(&raw, channel, &mut self.file_locs)?;
         Ok(Response {
             id: req.id,
             ok: true,
@@ -356,24 +308,19 @@ impl ConnectorHandler for TatoHandler {
             identity: None,
             capabilities: None,
             channels: None,
-            page: Some(PageResult {
-                items,
-                next,
-                newest,
-            }),
+            page: Some(page),
             data_hex: None,
         })
     }
 
     fn thumb(&mut self, req: &Request) -> Result<Response> {
         let key = self.media_key(req)?;
-        let preview = self.media(&key)?.preview;
-        let bytes = match preview {
-            Some(Preview::Embedded(bytes)) => bytes.to_vec(),
-            Some(Preview::Remote { location, size }) => {
-                self.remote(|conn| fetch_range(conn, &location, 0, size))?
+        let bytes = match self.thumbnail_bytes(&key) {
+            Err(IpcError::Other(error)) if error.contains("FILE_REFERENCE") => {
+                self.invalidate_media(&key);
+                self.thumbnail_bytes(&key)?
             }
-            None => return Err(IpcError::ThumbnailUnavailable),
+            result => result?,
         };
         if !is_jpeg(&bytes) {
             return Err(IpcError::ThumbnailUnavailable);
@@ -391,6 +338,71 @@ impl ConnectorHandler for TatoHandler {
             .ok_or_else(|| IpcError::Other("length required".into()))?;
         media_response(req.id, self.range_bytes(&key, offset, length)?)
     }
+}
+
+fn decode_catalogue_page(
+    raw: &[u8],
+    channel: &str,
+    locations: &mut FileLocations,
+) -> Result<PageResult> {
+    let messages = types::parse_messages_container(raw).map_err(IpcError::Other)?;
+    let mut items = Vec::new();
+    let mut oldest_real: Option<u32> = None;
+    let mut newest_real: Option<u32> = None;
+    for message in messages {
+        oldest_real = Some(oldest_real.map_or(message.real_id, |id| id.min(message.real_id)));
+        newest_real = Some(newest_real.map_or(message.real_id, |id| id.max(message.real_id)));
+        if !matches!(
+            message.media_ctor,
+            types::C_MEDIA_PHOTO | types::C_MEDIA_DOCUMENT
+        ) {
+            continue;
+        }
+        let Some(media_bytes) =
+            types::find_message_media(raw, message.real_id).map_err(IpcError::Other)?
+        else {
+            continue;
+        };
+        let Ok(loc) = extract_media_location(&media_bytes) else {
+            continue;
+        };
+        if !(loc.mime.starts_with("image/") || loc.mime.starts_with("video/")) {
+            continue;
+        }
+        let name = loc.filename.unwrap_or_else(|| {
+            let text = message.text.trim();
+            if text.is_empty() {
+                format!("msg-{}", message.real_id)
+            } else {
+                text.to_string()
+            }
+        });
+        let id = message.real_id.to_string();
+        let size = loc.file.size;
+        locations.remember_page(
+            (channel.to_string(), id.clone(), loc.revision.clone()),
+            loc.file,
+        );
+        items.push(MediaRow {
+            id,
+            channel: channel.to_string(),
+            name,
+            mime: loc.mime,
+            size,
+            date: i64::from(message.date_unix),
+            width: loc.width,
+            height: loc.height,
+            duration: loc.duration,
+            revision: loc.revision,
+            content_key: loc.content_key,
+        });
+    }
+    // A positive cursor advances to older history. An empty batch exhausts the channel.
+    Ok(PageResult {
+        items,
+        next: oldest_real.map(|id| id.to_string()),
+        newest: newest_real.map(|id| id.to_string()),
+    })
 }
 
 fn aligned_window_len(offset: u64, size: u64, length: u32, sequential: bool) -> u32 {
@@ -422,42 +434,89 @@ fn media_response(id: u64, bytes: Vec<u8>) -> Result<Response> {
     })
 }
 
-/// Small FIFO of file locations so sequential 128 KiB reads do not repeat history RPCs.
+/// Recent catalogue pages and actively used files have independent budgets.
+/// Embedded previews are capped in the parser at 128 KiB per entry.
 #[derive(Debug, Default)]
-struct FileLocCache {
-    slots: Vec<(MediaKey, MediaLoc, Instant)>,
+struct FileLocations {
+    active: FileLocCache<32>,
+    pages: FileLocCache<256>,
 }
 
-impl FileLocCache {
-    fn valid(&self, key: &MediaKey) -> Option<&MediaLoc> {
-        self.slots
-            .iter()
-            .find(|(candidate, _, resolved)| {
-                candidate == key && resolved.elapsed() < LOCATION_LIFETIME
-            })
-            .map(|(_, location, _)| location)
-    }
-
-    fn get(&self, key: &MediaKey) -> Option<MediaLoc> {
-        self.valid(key).cloned()
-    }
-
-    fn contains(&self, key: &MediaKey) -> bool {
-        self.valid(key).is_some()
-    }
-
-    fn insert(&mut self, key: MediaKey, location: MediaLoc) {
-        self.slots.retain(|(candidate, _, resolved)| {
-            candidate != &key && resolved.elapsed() < LOCATION_LIFETIME
-        });
-        self.slots.push((key, location, Instant::now()));
-        if self.slots.len() > 32 {
-            self.slots.remove(0);
+impl FileLocations {
+    fn get(&mut self, key: &MediaKey) -> Option<MediaFile> {
+        if let Some(entry) = self.active.get(key) {
+            return Some(entry.file.clone());
         }
+        let entry = self.pages.get(key)?.clone();
+        let file = entry.file.clone();
+        // The original lookup still governs expiry when a page entry becomes active.
+        self.active.insert(key.clone(), entry);
+        Some(file)
+    }
+
+    fn has_active(&self, key: &MediaKey) -> bool {
+        self.active.get(key).is_some()
+    }
+
+    fn remember_active(&mut self, key: MediaKey, file: MediaFile) {
+        self.active.insert(key, CachedFile::new(file));
+    }
+
+    fn remember_page(&mut self, key: MediaKey, file: MediaFile) {
+        self.pages.insert(key, CachedFile::new(file));
     }
 
     fn invalidate(&mut self, key: &MediaKey) {
-        self.slots.retain(|(candidate, _, _)| candidate != key);
+        self.active.invalidate(key);
+        self.pages.invalidate(key);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedFile {
+    file: MediaFile,
+    resolved: Instant,
+}
+
+impl CachedFile {
+    fn new(file: MediaFile) -> Self {
+        Self {
+            file,
+            resolved: Instant::now(),
+        }
+    }
+
+    fn fresh(&self) -> bool {
+        self.resolved.elapsed() < LOCATION_LIFETIME
+    }
+}
+
+#[derive(Debug, Default)]
+struct FileLocCache<const CAPACITY: usize> {
+    slots: Vec<(MediaKey, CachedFile)>,
+}
+
+impl<const CAPACITY: usize> FileLocCache<CAPACITY> {
+    fn get(&self, key: &MediaKey) -> Option<&CachedFile> {
+        self.slots
+            .iter()
+            .find(|(candidate, entry)| candidate == key && entry.fresh())
+            .map(|(_, entry)| entry)
+    }
+
+    fn insert(&mut self, key: MediaKey, entry: CachedFile) {
+        let now = Instant::now();
+        self.slots.retain(|(candidate, cached)| {
+            candidate != &key && now.duration_since(cached.resolved) < LOCATION_LIFETIME
+        });
+        if self.slots.len() == CAPACITY {
+            self.slots.remove(0);
+        }
+        self.slots.push((key, entry));
+    }
+
+    fn invalidate(&mut self, key: &MediaKey) {
+        self.slots.retain(|(candidate, _)| candidate != key);
     }
 }
 
@@ -506,20 +565,17 @@ fn resolve_account(conn: &mut PotatoConnection) -> std::result::Result<String, S
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned_window_len, FileLocCache, MediaLoc, BLOCK, MAX_WINDOW};
+    use super::{
+        aligned_window_len, decode_catalogue_page, types, FileLocations, MediaFile, Preview,
+        TLWriter, BLOCK, LOCATION_LIFETIME, MAX_WINDOW,
+    };
+    use std::time::Instant;
 
-    fn media(tag: &[u8]) -> MediaLoc {
-        MediaLoc {
+    fn media(tag: &[u8]) -> MediaFile {
+        MediaFile {
             location: tag.to_vec(),
             preview: None,
-            mime: "image/jpeg".into(),
             size: 1,
-            filename: None,
-            width: 1,
-            height: 1,
-            duration: 0,
-            revision: "r1".into(),
-            content_key: None,
         }
     }
 
@@ -549,9 +605,9 @@ mod tests {
 
     #[test]
     fn file_location_is_reused_until_invalidated_and_capped() {
-        let mut cache = FileLocCache::default();
+        let mut cache = FileLocations::default();
         let first = key(1);
-        cache.insert(first.clone(), media(b"loc-1"));
+        cache.remember_active(first.clone(), media(b"loc-1"));
         assert_eq!(
             cache
                 .get(&first)
@@ -559,7 +615,7 @@ mod tests {
                 .map(|loc| loc.location.as_slice()),
             Some(&b"loc-1"[..])
         );
-        cache.insert(first.clone(), media(b"loc-1b"));
+        cache.remember_active(first.clone(), media(b"loc-1b"));
         assert_eq!(
             cache
                 .get(&first)
@@ -571,9 +627,9 @@ mod tests {
         assert!(cache.get(&first).is_none());
 
         for n in 0..40u8 {
-            cache.insert(key(n), media(&[n]));
+            cache.remember_active(key(n), media(&[n]));
         }
-        assert!(cache.slots.len() <= 32);
+        assert!(cache.active.slots.len() <= 32);
         assert!(cache.get(&key(0)).is_none(), "oldest location should drop");
         assert_eq!(
             cache
@@ -582,5 +638,93 @@ mod tests {
                 .map(|loc| loc.location.as_slice()),
             Some(&[39][..])
         );
+    }
+
+    fn page_with_embedded_previews(first: u32) -> Vec<u8> {
+        let mut writer = TLWriter::new();
+        writer
+            .ctor(types::C_MESSAGES_MESSAGES)
+            .ctor(types::C_VECTOR)
+            .int(100);
+        for id in first..first + 100 {
+            writer
+                .ctor(types::C_MESSAGE_V2)
+                .int(0x200)
+                .uint(id)
+                .ctor(types::C_PEER_CHANNEL)
+                .uint(1)
+                .uint(1)
+                .string("")
+                .ctor(types::C_MEDIA_DOCUMENT)
+                .int(1)
+                .ctor(0x87232BC7)
+                .long(i64::from(id))
+                .long(42)
+                .uint(0)
+                .string("video/mp4")
+                .int(10_000)
+                .ctor(types::C_PHOTO_CACHED_SIZE)
+                .string("m")
+                .ctor(types::C_FILE_LOCATION)
+                .int(3)
+                .long(20)
+                .int(30)
+                .long(40)
+                .uint(320)
+                .uint(240)
+                .bytes(&[0xff, 0xd8, 0xff, 0xd9]);
+        }
+        writer.build()
+    }
+
+    #[test]
+    fn catalogue_pages_seed_preview_locations_without_evicting_active_files() {
+        let mut locations = FileLocations::default();
+        let channel = "channel_1";
+        for first_id in [1, 101] {
+            let page = decode_catalogue_page(
+                &page_with_embedded_previews(first_id),
+                channel,
+                &mut locations,
+            )
+            .unwrap();
+            assert_eq!(page.items.len(), 100);
+            for row in page.items {
+                let key = (row.channel, row.id, row.revision);
+                let preview = &locations.pages.get(&key).unwrap().file.preview;
+                assert!(matches!(preview, Some(Preview::Embedded { .. })));
+            }
+        }
+        let first = (channel.into(), "1".into(), "doc:1:10000".into());
+        let saved_at = locations.pages.get(&first).unwrap().resolved;
+        assert!(locations.get(&first).is_some());
+        assert_eq!(locations.active.get(&first).unwrap().resolved, saved_at);
+        assert!(locations
+            .get(&(channel.into(), "1".into(), "doc:1:other".into()))
+            .is_none());
+        assert!(locations
+            .get(&("channel_2".into(), "1".into(), first.2.clone()))
+            .is_none());
+
+        let third = page_with_embedded_previews(201);
+        decode_catalogue_page(&third, channel, &mut locations).unwrap();
+        assert_eq!(locations.pages.slots.len(), 256);
+        assert!(locations.pages.get(&first).is_none());
+        assert!(locations.get(&first).is_some());
+
+        let recent = (channel.into(), "300".into(), "doc:300:10000".into());
+        assert!(locations.get(&recent).is_some());
+        locations.invalidate(&recent);
+        assert!(locations.get(&recent).is_none());
+    }
+
+    #[test]
+    fn expired_page_location_is_not_promoted() {
+        let mut locations = FileLocations::default();
+        let key = key(1);
+        locations.remember_page(key.clone(), media(b"loc"));
+        locations.pages.slots[0].1.resolved = Instant::now() - LOCATION_LIFETIME;
+        assert!(locations.get(&key).is_none());
+        assert!(!locations.has_active(&key));
     }
 }

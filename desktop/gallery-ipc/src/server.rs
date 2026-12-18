@@ -2,6 +2,7 @@
 
 use crate::auth::{connector_proof, fresh_challenge, verify_gallery_proof, InstallSecret};
 use crate::codec::{recv_envelope, send_envelope};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -287,7 +288,7 @@ impl ConnectorServer {
             account: handler.identity()?.account,
             state: Mutex::new(SourceState {
                 handler: Some(handler),
-                waiting_ranges: 0,
+                queue: SourceQueue::default(),
             }),
             available: Condvar::new(),
         });
@@ -296,7 +297,7 @@ impl ConnectorServer {
         loop {
             let mut stream = self.listener.accept()?;
             workers.retain(|worker| !worker.is_finished());
-            if workers.len() >= 12 {
+            if workers.len() >= MAX_SESSIONS {
                 continue;
             }
             let (source, secret, caps) = (Arc::clone(&source), Arc::clone(&secret), caps.clone());
@@ -317,10 +318,54 @@ impl ConnectorServer {
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const SOURCE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SESSIONS: usize = 12;
+const MAX_RANGE_BURST: usize = 3;
+
+/// Each authenticated worker submits at most one request at a time, so the
+/// queue is bounded by MAX_SESSIONS. FIFO order within each class lets pages
+/// and visible previews take turns while short range bursts favor playback.
+#[derive(Default)]
+struct SourceQueue {
+    next_ticket: u64,
+    pending: VecDeque<(u64, bool)>,
+    range_burst: usize,
+}
+
+impl SourceQueue {
+    fn enqueue(&mut self, range: bool) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.pending.push_back((ticket, range));
+        ticket
+    }
+
+    fn next(&self) -> Option<u64> {
+        let prefer_range = self.range_burst < MAX_RANGE_BURST;
+        self.pending
+            .iter()
+            .find(|(_, range)| *range == prefer_range)
+            .or_else(|| self.pending.front())
+            .map(|(ticket, _)| *ticket)
+    }
+
+    fn remove(&mut self, ticket: u64) {
+        self.pending.retain(|(pending, _)| *pending != ticket);
+    }
+
+    fn dispatched(&mut self, ticket: u64, range: bool) {
+        self.remove(ticket);
+        self.range_burst = if range {
+            (self.range_burst + 1).min(MAX_RANGE_BURST)
+        } else {
+            0
+        };
+    }
+}
 
 struct SourceState<H> {
     handler: Option<H>,
-    waiting_ranges: usize,
+    queue: SourceQueue,
 }
 
 struct SourceAccess<H> {
@@ -331,27 +376,33 @@ struct SourceAccess<H> {
 
 impl<H: ConnectorHandler> SourceAccess<H> {
     fn run(&self, req: &Request, caps: &Capabilities) -> Response {
-        if !matches!(req.op, ConnectorOp::Identity) && req.account.as_deref() != Some(&self.account)
-        {
+        if req.op == ConnectorOp::Identity {
+            // The bound identity is fixed for this server and already available
+            // after successful authentication, even when the source is busy.
+            return identity_response(req.id, self.account.clone());
+        }
+        if req.account.as_deref() != Some(&self.account) {
             return failed_response(req.id, "account mismatch".into());
         }
         let wants_range = matches!(req.op, ConnectorOp::Range);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.waiting_ranges += usize::from(wants_range);
+        let ticket = state.queue.enqueue(wants_range);
+        let must_wait =
+            |state: &SourceState<H>| state.handler.is_none() || state.queue.next() != Some(ticket);
         let (mut state, _) = self
             .available
-            .wait_timeout_while(state, Duration::from_secs(5), |state| {
-                state.handler.is_none() || (!wants_range && state.waiting_ranges != 0)
-            })
+            .wait_timeout_while(state, SOURCE_WAIT_TIMEOUT, |state| must_wait(state))
             .unwrap_or_else(|error| error.into_inner());
-        state.waiting_ranges -= usize::from(wants_range);
-        if !wants_range && state.waiting_ranges != 0 {
-            return failed_response(req.id, IpcError::SourceUnavailable.to_string());
-        }
-        let Some(mut handler) = state.handler.take() else {
+        if must_wait(&state) {
+            state.queue.remove(ticket);
             self.available.notify_all();
             return failed_response(req.id, IpcError::SourceUnavailable.to_string());
-        };
+        }
+        state.queue.dispatched(ticket, wants_range);
+        let mut handler = state
+            .handler
+            .take()
+            .expect("source available for this request");
         drop(state);
         let response = dispatch(&mut handler, req, caps);
         self.state
@@ -501,6 +552,19 @@ fn failed_response(id: u64, msg: String) -> Response {
     }
 }
 
+fn identity_response(id: u64, account: String) -> Response {
+    Response {
+        id,
+        ok: true,
+        error: None,
+        identity: Some(Identity { account }),
+        capabilities: None,
+        channels: None,
+        page: None,
+        data_hex: None,
+    }
+}
+
 fn dispatch<H: ConnectorHandler>(
     handler: &mut H,
     req: &Request,
@@ -508,16 +572,7 @@ fn dispatch<H: ConnectorHandler>(
 ) -> Response {
     match req.op {
         ConnectorOp::Identity => match handler.identity() {
-            Ok(identity) => Response {
-                id: req.id,
-                ok: true,
-                error: None,
-                identity: Some(identity),
-                capabilities: None,
-                channels: None,
-                page: None,
-                data_hex: None,
-            },
+            Ok(identity) => identity_response(req.id, identity.account),
             Err(e) => failed_response(req.id, e.to_string()),
         },
         ConnectorOp::Capabilities => {
@@ -600,4 +655,44 @@ fn decode_32(hex_str: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&raw);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_bursts_make_room_for_queued_pages_and_previews_in_order() {
+        let mut queue = SourceQueue::default();
+        let page = queue.enqueue(false);
+        let preview = queue.enqueue(false);
+        for metadata in [page, preview] {
+            for _ in 0..MAX_RANGE_BURST {
+                let range = queue.enqueue(true);
+                assert_eq!(queue.next(), Some(range));
+                queue.dispatched(range, true);
+            }
+            let range = queue.enqueue(true);
+            assert_eq!(queue.next(), Some(metadata));
+            queue.dispatched(metadata, false);
+            assert_eq!(queue.next(), Some(range));
+            queue.remove(range);
+        }
+        assert_eq!(queue.next(), None);
+    }
+
+    #[test]
+    fn removing_a_timed_out_waiter_leaves_other_requests_eligible() {
+        let mut queue = SourceQueue::default();
+        let expired_page = queue.enqueue(false);
+        let preview = queue.enqueue(false);
+        let expired_range = queue.enqueue(true);
+        let range = queue.enqueue(true);
+
+        queue.remove(expired_page);
+        queue.remove(expired_range);
+        assert_eq!(queue.next(), Some(range));
+        queue.dispatched(range, true);
+        assert_eq!(queue.next(), Some(preview));
+    }
 }

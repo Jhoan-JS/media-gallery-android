@@ -16,7 +16,7 @@ use crate::validate::validate_response;
 
 /// Authenticated gallery client session.
 pub struct GalleryClient {
-    stream: IpcStream,
+    stream: Option<IpcStream>,
     capabilities: Capabilities,
     next_id: u64,
 }
@@ -37,7 +37,7 @@ impl GalleryClient {
         let mut stream = connect_until(&ep, deadline, cancel)?;
         let capabilities = handshake_as_gallery(&mut stream, secret)?;
         Ok(Self {
-            stream,
+            stream: Some(stream),
             capabilities,
             next_id: 1,
         })
@@ -178,13 +178,18 @@ impl GalleryClient {
     }
 
     fn call_until(&mut self, deadline: Instant, mut req: Request) -> Result<Response> {
-        self.stream.set_deadline(deadline);
+        // A failed exchange may leave a partial frame or a late reply on the wire.
+        // Only return the stream to the session after receiving a matching response.
+        let mut stream = self.stream.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "IPC session closed")
+        })?;
+        stream.set_deadline(deadline);
         req.id = self.next_id;
         self.next_id += 1;
         let expected_id = req.id;
         let is_thumbnail = matches!(req.op, ConnectorOp::Thumb);
-        send_envelope(&mut self.stream, &Envelope::Request(req))?;
-        match recv_envelope(&mut self.stream)? {
+        send_envelope(&mut stream, &Envelope::Request(req))?;
+        match recv_envelope(&mut stream)? {
             Envelope::Response(resp) => {
                 if resp.id != expected_id {
                     return Err(IpcError::UnexpectedMessage(
@@ -192,6 +197,7 @@ impl GalleryClient {
                     ));
                 }
                 validate_response(&resp, &self.capabilities)?;
+                self.stream = Some(stream);
                 if !resp.ok {
                     let message = resp.error.unwrap_or_else(|| "remote error".into());
                     return Err(
