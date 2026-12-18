@@ -16,3 +16,4 @@ eframe = { workspace = true }
 egui = { workspace = true }
 gallery-core = { workspace = true }
 gallery-ipc = { workspace = true }
+serde_json = { workspace = true }
