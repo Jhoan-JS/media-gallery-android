@@ -239,11 +239,17 @@ fn read_dialog_headers(raw: &[u8], start: usize, count: usize) -> Option<(Vec<Di
 }
 
 fn is_message(ctor: u32) -> bool {
-    // The pinned schema lists this separately from the legacy C_MESSAGE_V2.
+    // The pinned schema lists these separately from the legacy C_MESSAGE_V2.
+    // A dialog's latest message can be a service event or a Tato message tip.
     const MESSAGE_SERVICE: u32 = 0x9E19A1F6;
+    const MESSAGE_TIP: u32 = 0x1BF84D13;
     matches!(
         ctor,
-        types::C_MESSAGE | types::C_MESSAGE_V2 | types::C_MESSAGE_EMPTY | MESSAGE_SERVICE
+        types::C_MESSAGE
+            | types::C_MESSAGE_V2
+            | types::C_MESSAGE_EMPTY
+            | MESSAGE_SERVICE
+            | MESSAGE_TIP
     )
 }
 
@@ -437,6 +443,49 @@ mod tests {
 
         let issue = decode_dialogs(&raw[..raw.len() - 8], "tato:user_99").unwrap_err();
         assert!(issue.ends_with("[users-vector]"));
+    }
+
+    #[test]
+    fn message_tip_can_precede_partial_dialog_tables() {
+        let tip = tatotalk_cli::schema::find_ctor("messageTip").unwrap();
+        assert_eq!(tip, 0x1BF84D13);
+        let raw = reply_with_unlisted_user(tip);
+
+        // The dependency finds the chat table, but the user metadata is absent.
+        // Partial sync must come from the validated tables, not the legacy scan.
+        assert!(types::parse_dialogs_full(&raw).is_ok());
+        let (dialogs, routes) = decode_dialogs(&raw, "tato:user_99").unwrap();
+        assert_eq!(dialogs.len(), 2);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(
+            (routes[0].ptype, routes[0].id, routes[0].access_hash),
+            ("channel", 7, 1234)
+        );
+    }
+
+    #[test]
+    fn unknown_message_constructor_does_not_enable_unverified_partial_routes() {
+        let raw = reply_with_unlisted_user(0xABCD1234);
+        assert_eq!(
+            decode_dialogs(&raw, "tato:user_99").unwrap_err(),
+            "could not verify all dialog routes [messages-vector]"
+        );
+    }
+
+    fn reply_with_unlisted_user(first_message: u32) -> Vec<u8> {
+        let mut w = envelope(
+            types::C_MESSAGES_DIALOGS,
+            &[(types::C_PEER_CHANNEL, 7), (types::C_PEER_USER, 8)],
+        );
+        w.ctor(types::C_VECTOR)
+            .int(1)
+            .ctor(first_message)
+            .int(42)
+            .int(0);
+        w.ctor(types::C_VECTOR).int(1);
+        chat(&mut w, types::C_CHANNEL, 7, 1234, "Synthetic channel");
+        w.ctor(types::C_VECTOR).int(0);
+        w.build()
     }
 
     #[test]
