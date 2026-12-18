@@ -1,5 +1,6 @@
 //! Live Tato handler: AuthKey → MTProto via embedded tatotalk-cli → gallery-ipc ops.
 
+use crate::sources::dialogs::decode_dialogs;
 use crate::sources::media_loc::{
     extract_media_location, fetch_range, is_preview_image, MediaFile, Preview,
 };
@@ -86,6 +87,9 @@ impl TatoHandler {
     }
 
     fn peer(&mut self, channel: &str) -> Result<(String, u64)> {
+        if self.account.strip_prefix("tato:") == Some(channel) && channel.starts_with("user_") {
+            return Ok(("self".into(), 0));
+        }
         if let Some(&access_hash) = self.peer_hashes.get(channel) {
             return Ok((channel.to_owned(), access_hash));
         }
@@ -234,7 +238,7 @@ impl ConnectorHandler for TatoHandler {
     fn channels(&mut self, account: &str) -> Result<Vec<ChannelInfo>> {
         self.check_account(Some(account))?;
         let raw = self.remote(|conn| conn.invoke(&build_get_dialogs_req(200)))?;
-        let (items, entities) = types::parse_dialogs_full(&raw).map_err(|e| IpcError::Other(e))?;
+        let (items, entities) = decode_dialogs(&raw, &self.account).map_err(IpcError::Other)?;
         self.peer_hashes = entities
             .iter()
             .filter(|entity| entity.access_hash != 0 || entity.ptype == "chat")

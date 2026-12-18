@@ -9,6 +9,7 @@
 //! | Telegram | Queued (TED-17) — add `telegram` here later; same IPC ops |
 
 pub mod authkey;
+mod dialogs;
 pub mod media_loc;
 pub mod tato;
 
