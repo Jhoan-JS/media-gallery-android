@@ -5,18 +5,19 @@
 //! decoder only waits for the chunk it is reading. Cancel on leave.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gallery_core::download::Transfer;
 use gallery_core::vault::VaultAccess;
 use gallery_core::{
-    decode_rgba, decode_thumbnail, drive_playback, encode_preview, video_still_png, DownloadQueue,
-    MediaCache, MediaItem, RemoteBytes, RgbaImage, SourceKind, StepOutcome, VaultError,
-    VaultSession, CHUNK_BYTES,
+    decode_rgba, decode_thumbnail, decode_thumbnail_from_reader, drive_playback, encode_preview,
+    video_still_png, DownloadQueue, MediaCache, MediaItem, RemoteBytes, RgbaImage, SourceKind,
+    StepOutcome, VaultError, VaultSession, CHUNK_BYTES,
 };
 
 use crate::ipc_bridge::{check_cancel, IpcRemote, SharedConnector};
@@ -26,8 +27,6 @@ pub type JobGen = u64;
 
 /// Android Lite `State.gridPreviews` — two low-priority workers for grid thumbs.
 const THUMB_WORKERS: usize = 2;
-const PHOTO_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
-const PHOTO_PREVIEW_TIME: Duration = Duration::from_secs(5);
 
 /// Choose whether visible tiles may fall back to reading the media itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,13 +592,14 @@ fn fetch_thumb_rgba(
         return Ok(Some(img));
     }
     if session.source_kind() == SourceKind::Local {
-        return if item.is_video() && matches!(mode, ThumbFetchMode::Fallback { .. }) {
-            cached_video_still(session, cache, item, cancel)
-        } else if item.is_video() {
-            Ok(None)
-        } else {
-            let bytes = cache.read_all(session, &mut VaultOnlyRemote, item)?;
-            decode_thumbnail(&bytes).map(Some)
+        return match mode {
+            ThumbFetchMode::PreviewOnly => Ok(None),
+            ThumbFetchMode::Fallback { .. } if item.is_video() => {
+                cached_video_still(session, cache, item, cancel)
+            }
+            ThumbFetchMode::Fallback { .. } => {
+                fetch_photo_preview(session, cache, &mut VaultOnlyRemote, item, &cancel, true)
+            }
         };
     }
     let mut remote = live_remote(session, connector, Arc::clone(&cancel));
@@ -637,40 +637,125 @@ pub(crate) fn fetch_remote_thumb_rgba<S: RemoteBytes>(
             }
         }
         ThumbFetchMode::Fallback { syncing } => {
-            if !(1..=PHOTO_PREVIEW_BYTES).contains(&item.size)
-                || !matches!(item.mime.as_str(), "image/jpeg" | "image/jpg" | "image/png")
-            {
-                return Ok(None);
-            }
-            let mut bytes = Vec::with_capacity(item.size as usize);
-            let deadline = Instant::now() + PHOTO_PREVIEW_TIME;
-            for index in 0..item.chunks() {
-                check_cancel(&cancel)?;
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "photo preview read timed out",
-                    )
-                    .into());
-                }
-                let block = if syncing {
-                    let Some(block) = cache.cached_chunk(session, item, index)? else {
-                        return Ok(None);
-                    };
-                    block
-                } else {
-                    cache.chunk(session, remote, item, index)?
-                };
-                bytes.extend_from_slice(&block);
-            }
-            check_cancel(&cancel)?;
-            let Ok(img) = decode_thumbnail(&bytes) else {
-                return Ok(None);
-            };
-            let preview = encode_preview(&img)?;
-            cache.store_thumbnail(session, item, &preview)?;
-            Ok(Some(img))
+            fetch_photo_preview(session, cache, remote, item, &cancel, syncing)
         }
+    }
+}
+
+fn fetch_photo_preview<S: RemoteBytes>(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    remote: &mut S,
+    item: &MediaItem,
+    cancel: &AtomicBool,
+    cache_only: bool,
+) -> gallery_core::Result<Option<RgbaImage>> {
+    if item.size == 0 || !item.is_image() {
+        return Ok(None);
+    }
+    let mut reader = PhotoPreviewReader {
+        session,
+        cache,
+        remote,
+        item,
+        cancel,
+        cache_only,
+        next_chunk: 0,
+        block: Vec::new(),
+        consumed: 0,
+        failure: None,
+    };
+    let result = decode_thumbnail_from_reader(&mut reader);
+    match reader.failure {
+        Some(VaultError::ThumbnailUnavailable) => return Ok(None),
+        Some(error) => return Err(error),
+        None => {}
+    }
+    check_cancel(cancel)?;
+    let Ok(image) = result else {
+        return Ok(None);
+    };
+    let preview = encode_preview(&image)?;
+    check_cancel(cancel)?;
+    cache.store_thumbnail(session, item, &preview)?;
+    Ok(Some(image))
+}
+
+/// Sequential image input using vault blocks when available. A missing block
+/// is fetched only on demand, and lives in this reader rather than on disk.
+struct PhotoPreviewReader<'a, S> {
+    session: &'a VaultSession,
+    cache: &'a mut MediaCache,
+    remote: &'a mut S,
+    item: &'a MediaItem,
+    cancel: &'a AtomicBool,
+    cache_only: bool,
+    next_chunk: u32,
+    block: Vec<u8>,
+    consumed: usize,
+    failure: Option<VaultError>,
+}
+
+impl<S: RemoteBytes> PhotoPreviewReader<'_, S> {
+    fn load_chunk(&mut self, length: usize) -> gallery_core::Result<Vec<u8>> {
+        check_cancel(self.cancel)?;
+        let block = match self
+            .cache
+            .cached_chunk(self.session, self.item, self.next_chunk)?
+        {
+            Some(block) => block,
+            None if self.cache_only => return Err(VaultError::ThumbnailUnavailable),
+            None => self.remote.chunk(self.item, self.next_chunk)?,
+        };
+        if block.len() != length {
+            return Err(VaultError::InvalidChunk("incomplete photo preview block"));
+        }
+        check_cancel(self.cancel)?;
+        Ok(block)
+    }
+}
+
+impl<S: RemoteBytes> Read for PhotoPreviewReader<'_, S> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        let input = self.fill_buf()?;
+        let count = input.len().min(output.len());
+        output[..count].copy_from_slice(&input[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl<S: RemoteBytes> BufRead for PhotoPreviewReader<'_, S> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.failure.is_some() {
+            return Err(io::Error::other("photo preview block unavailable"));
+        }
+        if self.consumed == self.block.len() {
+            if self.next_chunk >= self.item.chunks() {
+                return Ok(&[]);
+            }
+            let Some(length) = self.item.chunk_len(self.next_chunk) else {
+                return Ok(&[]);
+            };
+            match self.load_chunk(length as usize) {
+                Ok(block) => self.block = block,
+                Err(error) => {
+                    // Preserve the original retry class when the codec wraps io::Error.
+                    self.failure = Some(error);
+                    return Err(io::Error::other("photo preview block unavailable"));
+                }
+            }
+            self.next_chunk += 1;
+            self.consumed = 0;
+        }
+        Ok(&self.block[self.consumed..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.consumed = (self.consumed + amount).min(self.block.len());
     }
 }
 
@@ -1009,6 +1094,7 @@ mod tests {
         bytes: Vec<u8>,
         chunks: Vec<u32>,
         thumbs: usize,
+        unavailable_chunk: Option<u32>,
     }
 
     impl gallery_core::RemoteBytes for ChunkOnlyRemote {
@@ -1023,6 +1109,12 @@ mod tests {
 
         fn chunk(&mut self, _item: &MediaItem, index: u32) -> gallery_core::Result<Vec<u8>> {
             self.chunks.push(index);
+            if self.unavailable_chunk == Some(index) {
+                return Err(VaultError::Connector {
+                    message: "synthetic connector busy".into(),
+                    retryable: true,
+                });
+            }
             let start = index as usize * CHUNK_BYTES as usize;
             let end = (start + CHUNK_BYTES as usize).min(self.bytes.len());
             self.bytes
@@ -1033,19 +1125,22 @@ mod tests {
     }
 
     #[test]
-    fn visible_photo_fallback_defers_remote_reads_during_sync_and_caches_a_large_jpeg_preview() {
+    fn visible_large_photo_streams_unless_syncing_and_keeps_only_the_preview_on_disk() {
         let jpeg = include_bytes!("../../gallery-core/src/testdata_demo.jpg");
-        // Valid JPEG application segments push the fixture past one encrypted chunk.
+        // Synthetic JPEG application segments push the encoded image over the old limit.
         let mut bytes = jpeg[..2].to_vec();
-        for _ in 0..3 {
+        for _ in 0..40 {
             bytes.extend_from_slice(&[0xff, 0xef, 0xff, 0xff]);
             bytes.resize(bytes.len() + 65533, 0);
         }
         bytes.extend_from_slice(&jpeg[2..]);
-        assert!(bytes.len() > CHUNK_BYTES as usize);
+        assert!(bytes.len() > 2 * 1024 * 1024);
+        let jpeg_chunks = bytes.len().div_ceil(CHUNK_BYTES as usize) as u32;
+        // A decoder should not pull unrelated blocks after the JPEG end marker.
+        bytes.resize(bytes.len() + 2 * CHUNK_BYTES as usize, 0);
 
         let (dir, session) = temp_session();
-        let mut item = MediaItem {
+        let item = MediaItem {
             id: 22,
             size: bytes.len() as u64,
             ..sample_item()
@@ -1072,6 +1167,27 @@ mod tests {
             .is_none());
         }
         assert!(remote.chunks.is_empty());
+        cache.chunk(&session, &mut remote, &item, 0).unwrap();
+        remote.chunks.clear();
+
+        remote.unavailable_chunk = Some(1);
+        assert!(matches!(
+            fetch_remote_thumb_rgba(
+                &session,
+                &mut cache,
+                &item,
+                &mut remote,
+                Arc::clone(&cancel),
+                ThumbFetchMode::Fallback { syncing: false },
+            ),
+            Err(VaultError::Connector {
+                retryable: true,
+                ..
+            })
+        ));
+        assert_eq!(remote.chunks, [1]);
+        remote.unavailable_chunk = None;
+        remote.chunks.clear();
         let img = fetch_remote_thumb_rgba(
             &session,
             &mut cache,
@@ -1087,25 +1203,28 @@ mod tests {
             remote.thumbs, 1,
             "fallback should not repeat the connector thumb"
         );
-        assert_eq!(remote.chunks, (0..item.chunks()).collect::<Vec<_>>());
+        assert_eq!(remote.chunks, (1..jpeg_chunks).collect::<Vec<_>>());
         let preview = cache.cached_preview(&session, &item).unwrap().unwrap();
         assert!(preview.len() <= CHUNK_BYTES as usize);
         assert!(decode_rgba(&preview).is_ok());
 
-        let reads = remote.chunks.len();
-        item.size = PHOTO_PREVIEW_BYTES + 1;
-        assert!(fetch_remote_thumb_rgba(
-            &session,
-            &mut cache,
-            &item,
-            &mut remote,
-            cancel,
-            ThumbFetchMode::Fallback { syncing: false },
-        )
-        .unwrap()
-        .is_none());
-        assert_eq!(remote.chunks.len(), reads);
         drop(session);
+        let reopened = VaultSession::unlock_with_pin(&dir, b"4242").unwrap();
+        let mut reopened_cache = MediaCache::new();
+        assert_eq!(
+            reopened_cache.cached_preview(&reopened, &item).unwrap(),
+            Some(preview)
+        );
+        assert!(reopened_cache
+            .cached_chunk(&reopened, &item, 0)
+            .unwrap()
+            .is_some());
+        assert!(reopened_cache
+            .cached_chunk(&reopened, &item, 1)
+            .unwrap()
+            .is_none());
+        assert!(cached_image_preview(&reopened, &mut reopened_cache, &item).is_some());
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

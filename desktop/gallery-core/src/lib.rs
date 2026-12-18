@@ -35,7 +35,9 @@ pub use download::{
     DownloadRow, DownloadStatus, StepOutcome, Transfer, ERROR_CHANGED, ERROR_NO_SPACE,
 };
 pub use error::{Result, VaultError};
-pub use image_decode::{decode_rgba, decode_thumbnail, encode_preview, RgbaImage};
+pub use image_decode::{
+    decode_rgba, decode_thumbnail, decode_thumbnail_from_reader, encode_preview, RgbaImage,
+};
 pub use media::MediaItem;
 pub use media_cache::{MediaCache, RemoteBytes};
 pub use playback::{drive_playback, video_still_png};

@@ -155,7 +155,19 @@ impl TatoHandler {
     }
 
     fn thumbnail_bytes(&mut self, key: &MediaKey) -> Result<Vec<u8>> {
-        match self.media(key)?.preview.map(Preview::prefer_embedded) {
+        let preview = self.media(key)?.preview;
+        match self.preview_bytes(preview) {
+            Err(IpcError::Other(error)) if error.contains("FILE_REFERENCE") => {
+                self.invalidate_media(key);
+                let preview = self.media(key)?.preview;
+                self.preview_bytes(preview).map_err(preview_fetch_error)
+            }
+            result => result.map_err(preview_fetch_error),
+        }
+    }
+
+    fn preview_bytes(&mut self, preview: Option<Preview>) -> Result<Vec<u8>> {
+        match preview.map(Preview::prefer_embedded) {
             Some(Preview::Embedded { bytes, .. }) => Ok(bytes.to_vec()),
             Some(Preview::Remote(preview)) => {
                 self.remote(|conn| fetch_range(conn, &preview.location, 0, preview.size))
@@ -328,13 +340,7 @@ impl ConnectorHandler for TatoHandler {
 
     fn thumb(&mut self, req: &Request) -> Result<Response> {
         let key = self.media_key(req)?;
-        let bytes = match self.thumbnail_bytes(&key) {
-            Err(IpcError::Other(error)) if error.contains("FILE_REFERENCE") => {
-                self.invalidate_media(&key);
-                self.thumbnail_bytes(&key)?
-            }
-            result => result?,
-        };
+        let bytes = self.thumbnail_bytes(&key)?;
         if !is_preview_image(&bytes) {
             return Err(IpcError::ThumbnailUnavailable);
         }
@@ -350,6 +356,17 @@ impl ConnectorHandler for TatoHandler {
             .length
             .ok_or_else(|| IpcError::Other("length required".into()))?;
         media_response(req.id, self.range_bytes(&key, offset, length)?)
+    }
+}
+
+fn preview_fetch_error(error: IpcError) -> IpcError {
+    match error {
+        // The original's location was resolved. A rejected preview-specific
+        // download can still fall back to reading the original in Gallery.
+        IpcError::Other(message) if !message.contains("FLOOD_WAIT") => {
+            IpcError::ThumbnailUnavailable
+        }
+        error => error,
     }
 }
 
@@ -587,8 +604,9 @@ fn resolve_account(conn: &mut PotatoConnection) -> std::result::Result<String, S
 #[cfg(test)]
 mod tests {
     use super::{
-        aligned_window_len, decode_catalogue_page, direct_peer, types, FileLocations, MediaFile,
-        Preview, TLWriter, BLOCK, LOCATION_LIFETIME, MAX_WINDOW,
+        aligned_window_len, decode_catalogue_page, direct_peer, preview_fetch_error, types,
+        FileLocations, IpcError, MediaFile, Preview, TLWriter, BLOCK, LOCATION_LIFETIME,
+        MAX_WINDOW,
     };
     use std::time::Instant;
 
@@ -608,6 +626,28 @@ mod tests {
         for channel in ["channel_8", "user_8", "chat_0", "chat_invalid"] {
             assert!(direct_peer(account, channel).is_none());
         }
+    }
+
+    #[test]
+    fn remote_preview_rejection_allows_original_fallback_without_masking_retries() {
+        assert!(matches!(
+            preview_fetch_error(IpcError::Other("preview cannot be fetched".into())),
+            IpcError::ThumbnailUnavailable
+        ));
+        assert!(matches!(
+            preview_fetch_error(IpcError::SourceUnavailable),
+            IpcError::SourceUnavailable
+        ));
+        let stale = IpcError::Other("FILE_REFERENCE_EXPIRED".into());
+        assert!(matches!(
+            preview_fetch_error(stale),
+            IpcError::ThumbnailUnavailable
+        ));
+        let limited = IpcError::Other("FLOOD_WAIT_30".into());
+        assert!(
+            matches!(preview_fetch_error(limited), IpcError::Other(message)
+            if message == "FLOOD_WAIT_30")
+        );
     }
 
     #[test]
