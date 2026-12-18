@@ -4,18 +4,19 @@
 //! video playback prefetches the next 128 KiB chunks on an I/O thread while the
 //! decoder only waits for the chunk it is reading. Cancel on leave.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gallery_core::download::Transfer;
 use gallery_core::vault::VaultAccess;
 use gallery_core::{
-    decode_rgba, drive_playback, video_still_png, DownloadQueue, MediaCache, MediaItem,
-    RemoteBytes, RgbaImage, SourceKind, StepOutcome, VaultError, VaultSession, CHUNK_BYTES,
+    decode_rgba, decode_thumbnail, drive_playback, encode_preview, video_still_png, DownloadQueue,
+    MediaCache, MediaItem, RemoteBytes, RgbaImage, SourceKind, StepOutcome, VaultError,
+    VaultSession, CHUNK_BYTES,
 };
 
 use crate::ipc_bridge::{check_cancel, IpcRemote, SharedConnector};
@@ -25,21 +26,28 @@ pub type JobGen = u64;
 
 /// Android Lite `State.gridPreviews` — two low-priority workers for grid thumbs.
 const THUMB_WORKERS: usize = 2;
+const PHOTO_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+const PHOTO_PREVIEW_TIME: Duration = Duration::from_secs(5);
 
 /// Choose whether visible tiles may fall back to reading the media itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbFetchMode {
-    /// Vault / RAM first, then live IPC (normal Library browsing).
-    Live,
-    /// Cached or connector-provided preview while the catalogue is syncing.
+    /// Cached or connector-provided preview.
     PreviewOnly,
+    /// Generate a visible preview from the media. During sync, read vault blocks only.
+    Fallback { syncing: bool },
+}
+
+struct ThumbJob {
+    cancel: Arc<AtomicBool>,
+    mode: ThumbFetchMode,
 }
 
 pub struct MediaJobs {
     thumb_tx: Sender<ThumbOutcome>,
     thumb_rx: Receiver<ThumbOutcome>,
-    /// In-flight thumb jobs keyed by `MediaItem::cache_key` (cancel flags).
-    thumb_inflight: HashMap<String, Arc<AtomicBool>>,
+    /// In-flight thumb jobs keyed by `MediaItem::cache_key`.
+    thumb_inflight: HashMap<String, ThumbJob>,
     viewer_rx: Option<Receiver<ViewerOutcome>>,
     viewer_cancel: Option<Arc<AtomicBool>>,
     viewer_closed: Option<Arc<AtomicBool>>,
@@ -53,6 +61,7 @@ pub struct MediaJobs {
 pub struct ThumbOutcome {
     pub cache_key: String,
     pub image: gallery_core::Result<Option<RgbaImage>>,
+    pub mode: ThumbFetchMode,
 }
 
 pub enum ViewerOutcome {
@@ -163,6 +172,7 @@ impl MediaJobs {
         connector: SharedConnector,
         item: MediaItem,
         mode: ThumbFetchMode,
+        ctx: &egui::Context,
     ) {
         // Keep IPC free while the viewer owns the connector path.
         if self.viewer_busy() {
@@ -175,20 +185,37 @@ impl MediaJobs {
         if self.thumb_inflight.len() >= THUMB_WORKERS {
             return;
         }
+        if matches!(mode, ThumbFetchMode::Fallback { .. })
+            && self
+                .thumb_inflight
+                .values()
+                .any(|job| matches!(job.mode, ThumbFetchMode::Fallback { .. }))
+        {
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.thumb_inflight.insert(key.clone(), Arc::clone(&cancel));
+        self.thumb_inflight.insert(
+            key.clone(),
+            ThumbJob {
+                cancel: Arc::clone(&cancel),
+                mode,
+            },
+        );
         let tx = self.thumb_tx.clone();
+        let ctx = ctx.clone();
         thread::spawn(move || {
-            let image = access.open().and_then(|session| {
-                fetch_thumb_rgba(
-                    &session,
-                    &mut MediaCache::new(),
-                    &item,
-                    connector,
-                    Arc::clone(&cancel),
-                    mode,
-                )
-            });
+            let image = check_cancel(&cancel)
+                .and_then(|()| access.open())
+                .and_then(|session| {
+                    fetch_thumb_rgba(
+                        &session,
+                        &mut MediaCache::new(),
+                        &item,
+                        connector,
+                        Arc::clone(&cancel),
+                        mode,
+                    )
+                });
             let image = if cancel.load(Ordering::Acquire) {
                 Err(VaultError::Locked)
             } else {
@@ -197,14 +224,32 @@ impl MediaJobs {
             let _ = tx.send(ThumbOutcome {
                 cache_key: key,
                 image,
+                mode,
             });
+            ctx.request_repaint();
         });
+    }
+
+    pub fn retain_thumbnails(&self, visible: &HashSet<String>, nearby: &HashSet<String>) {
+        for (key, job) in &self.thumb_inflight {
+            let keep = visible.contains(key)
+                || (job.mode == ThumbFetchMode::PreviewOnly && nearby.contains(key));
+            if !keep {
+                job.cancel.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub fn poll_thumb(&mut self) -> Option<ThumbOutcome> {
         match self.thumb_rx.try_recv() {
-            Ok(out) => {
-                self.thumb_inflight.remove(&out.cache_key);
+            Ok(mut out) => {
+                if self
+                    .thumb_inflight
+                    .remove(&out.cache_key)
+                    .is_some_and(|job| job.cancel.load(Ordering::Acquire))
+                {
+                    out.image = Err(VaultError::Locked);
+                }
                 Some(out)
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -250,9 +295,9 @@ impl MediaJobs {
         generation
     }
 
-    fn cancel_thumbnails(&mut self) {
-        for cancel in self.thumb_inflight.values() {
-            cancel.store(true, Ordering::Release);
+    pub fn cancel_thumbnails(&self) {
+        for job in self.thumb_inflight.values() {
+            job.cancel.store(true, Ordering::Release);
         }
         // Outcomes still arrive on `thumb_rx`; `poll_thumb` clears the slots.
     }
@@ -547,17 +592,14 @@ fn fetch_thumb_rgba(
     if let Some(img) = cached_image_preview(session, cache, item) {
         return Ok(Some(img));
     }
-    if mode == ThumbFetchMode::Live && item.is_video() && cache.has_chunk(session, item, 0) {
-        if let Ok(img) = store_video_still(session, cache, &mut VaultOnlyRemote, item) {
-            return Ok(Some(img));
-        }
-    }
     if session.source_kind() == SourceKind::Local {
-        return if item.is_video() {
+        return if item.is_video() && matches!(mode, ThumbFetchMode::Fallback { .. }) {
+            cached_video_still(session, cache, item, cancel)
+        } else if item.is_video() {
             Ok(None)
         } else {
             let bytes = cache.read_all(session, &mut VaultOnlyRemote, item)?;
-            decode_rgba(&bytes).map(Some)
+            decode_thumbnail(&bytes).map(Some)
         };
     }
     let mut remote = live_remote(session, connector, Arc::clone(&cancel));
@@ -574,42 +616,62 @@ pub(crate) fn fetch_remote_thumb_rgba<S: RemoteBytes>(
     mode: ThumbFetchMode,
 ) -> gallery_core::Result<Option<RgbaImage>> {
     check_cancel(&cancel)?;
-    match remote.thumbnail(item) {
-        Ok(bytes) => {
-            if let Ok(img) = decode_rgba(&bytes) {
-                cache.store_thumbnail(session, item, &bytes)?;
-                return Ok(Some(img));
-            }
-            // Corrupt / non-image thumb bytes — drop and fall through like Android.
-            let _ = cache.discard_thumbnail(session, item);
-        }
-        Err(VaultError::ThumbnailUnavailable) => {}
-        Err(error) => return Err(error),
-    }
-    if mode == ThumbFetchMode::PreviewOnly {
-        return Ok(None);
-    }
-    if item.is_video() {
-        check_cancel(&cancel)?;
-        return store_video_still(session, cache, remote, item).map(Some);
-    }
-    // Android MediaCache.thumbnail: small images fall back to chunk 0 when the
-    // remote preview is missing so the grid does not stay on a permanent blank.
-    if item.size > 0 && item.size <= u64::from(CHUNK_BYTES) {
-        check_cancel(&cancel)?;
-        match cache.chunk(session, remote, item, 0) {
+    match mode {
+        ThumbFetchMode::PreviewOnly => match remote.thumbnail(item) {
             Ok(bytes) => {
-                if let Ok(img) = decode_rgba(&bytes) {
-                    let _ = cache.store_thumbnail(session, item, &bytes);
-                    return Ok(Some(img));
-                }
+                let Ok(img) = decode_thumbnail(&bytes) else {
+                    return Ok(None);
+                };
+                check_cancel(&cancel)?;
+                cache.store_thumbnail(session, item, &bytes)?;
+                Ok(Some(img))
             }
-            Err(VaultError::ThumbnailUnavailable) => {}
-            Err(error) => return Err(error),
+            Err(VaultError::ThumbnailUnavailable) => Ok(None),
+            Err(error) => Err(error),
+        },
+        ThumbFetchMode::Fallback { syncing } if item.is_video() => {
+            if syncing {
+                cached_video_still(session, cache, item, cancel)
+            } else {
+                store_video_still(session, cache, remote, item, cancel).map(Some)
+            }
+        }
+        ThumbFetchMode::Fallback { syncing } => {
+            if !(1..=PHOTO_PREVIEW_BYTES).contains(&item.size)
+                || !matches!(item.mime.as_str(), "image/jpeg" | "image/jpg" | "image/png")
+            {
+                return Ok(None);
+            }
+            let mut bytes = Vec::with_capacity(item.size as usize);
+            let deadline = Instant::now() + PHOTO_PREVIEW_TIME;
+            for index in 0..item.chunks() {
+                check_cancel(&cancel)?;
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "photo preview read timed out",
+                    )
+                    .into());
+                }
+                let block = if syncing {
+                    let Some(block) = cache.cached_chunk(session, item, index)? else {
+                        return Ok(None);
+                    };
+                    block
+                } else {
+                    cache.chunk(session, remote, item, index)?
+                };
+                bytes.extend_from_slice(&block);
+            }
+            check_cancel(&cancel)?;
+            let Ok(img) = decode_thumbnail(&bytes) else {
+                return Ok(None);
+            };
+            let preview = encode_preview(&img)?;
+            cache.store_thumbnail(session, item, &preview)?;
+            Ok(Some(img))
         }
     }
-    // True absence — UI soft-retries (PreviewRequests re-request on rebind).
-    Ok(None)
 }
 
 fn cached_image_preview(
@@ -618,7 +680,7 @@ fn cached_image_preview(
     item: &MediaItem,
 ) -> Option<RgbaImage> {
     let bytes = cache.cached_preview(session, item).ok()??;
-    match decode_rgba(&bytes) {
+    match decode_thumbnail(&bytes) {
         Ok(img) => Some(img),
         Err(_) => {
             let _ = cache.discard_thumbnail(session, item);
@@ -632,11 +694,29 @@ fn store_video_still<S: RemoteBytes>(
     cache: &mut MediaCache,
     remote: &mut S,
     item: &MediaItem,
+    cancel: Arc<AtomicBool>,
 ) -> gallery_core::Result<RgbaImage> {
-    let png = video_still_png(session, cache, remote, item)?;
-    let img = decode_rgba(&png)?;
-    cache.store_thumbnail(session, item, &png)?;
+    let bytes = video_still_png(session, cache, remote, item, Arc::clone(&cancel))?;
+    check_cancel(&cancel)?;
+    let img = decode_thumbnail(&bytes)?;
+    cache.store_thumbnail(session, item, &bytes)?;
     Ok(img)
+}
+
+fn cached_video_still(
+    session: &VaultSession,
+    cache: &mut MediaCache,
+    item: &MediaItem,
+    cancel: Arc<AtomicBool>,
+) -> gallery_core::Result<Option<RgbaImage>> {
+    if !cache.has_chunk(session, item, 0) {
+        return Ok(None);
+    }
+    match store_video_still(session, cache, &mut VaultOnlyRemote, item, cancel) {
+        Ok(image) => Ok(Some(image)),
+        Err(VaultError::Locked) => Err(VaultError::Locked),
+        Err(_) => Ok(None),
+    }
 }
 
 fn run_viewer_job(
@@ -666,10 +746,15 @@ fn run_viewer_job(
             )
             .map(|()| ViewerResult::Stopped)
         } else {
-            cache
-                .read_all(&session, &mut remote, &item)
-                .and_then(|bytes| decode_rgba(&bytes))
-                .map(ViewerResult::Image)
+            let bytes = cache.read_all(&session, &mut remote, &item)?;
+            let image = decode_rgba(&bytes)?;
+            check_cancel(&cancel)?;
+            if cached_image_preview(&session, &mut cache, &item).is_none() {
+                if let Ok(preview) = encode_preview(&image) {
+                    let _ = cache.store_thumbnail(&session, &item, &preview);
+                }
+            }
+            Ok(ViewerResult::Image(image))
         }
     });
     let result = match result {
@@ -826,17 +911,14 @@ fn live_remote(
     session: &VaultSession,
     connector: SharedConnector,
     cancel: Arc<AtomicBool>,
-) -> LiveRemote<IpcRemote, impl FnMut() -> gallery_core::Result<IpcRemote>> {
-    let access = session.worker_access();
-    let local = session.source_kind() == SourceKind::Local;
+) -> LiveRemote<IpcRemote, impl FnMut() -> gallery_core::Result<IpcRemote> + '_> {
     LiveRemote::new(move || {
         check_cancel(&cancel)?;
-        if local {
+        if session.source_kind() == SourceKind::Local {
             return Err(VaultError::InvalidChunk("local file is incomplete"));
         }
         // Tato may have synchronized new channels since this download worker
         // started. Reload the account and routes on every connection.
-        let session = access.open()?;
         let expected =
             session
                 .catalog()
@@ -911,22 +993,22 @@ mod tests {
     }
 
     fn temp_session() -> (std::path::PathBuf, VaultSession) {
+        let nonce = u64::from_le_bytes(gallery_ipc::fresh_challenge()[..8].try_into().unwrap());
         let dir = std::env::temp_dir().join(format!(
-            "gallery-ui-viewer-reclaim-{}-{}",
+            "gallery-ui-media-{}-{nonce:016x}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
         let session = VaultSession::create(&dir, b"4242", None).unwrap();
         (dir, session)
     }
 
-    /// Remote that refuses thumbnails but serves chunk 0 (post-sync miss path).
+    /// Local synthetic media without a connector thumbnail.
+    #[derive(Default)]
     struct ChunkOnlyRemote {
         bytes: Vec<u8>,
+        chunks: Vec<u32>,
+        thumbs: usize,
     }
 
     impl gallery_core::RemoteBytes for ChunkOnlyRemote {
@@ -935,57 +1017,94 @@ mod tests {
         }
 
         fn thumbnail(&mut self, _item: &MediaItem) -> gallery_core::Result<Vec<u8>> {
+            self.thumbs += 1;
             Err(VaultError::ThumbnailUnavailable)
         }
 
         fn chunk(&mut self, _item: &MediaItem, index: u32) -> gallery_core::Result<Vec<u8>> {
-            if index == 0 {
-                Ok(self.bytes.clone())
-            } else {
-                Err(VaultError::InvalidChunk("only chunk 0"))
-            }
+            self.chunks.push(index);
+            let start = index as usize * CHUNK_BYTES as usize;
+            let end = (start + CHUNK_BYTES as usize).min(self.bytes.len());
+            self.bytes
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or(VaultError::InvalidChunk("synthetic chunk index"))
         }
     }
 
     #[test]
-    fn fetch_thumb_uses_chunk0_when_thumbnail_unavailable() {
-        // Fixture JPEG only — no account media. Android MediaCache.thumbnail parity.
+    fn visible_photo_fallback_defers_remote_reads_during_sync_and_caches_a_large_jpeg_preview() {
         let jpeg = include_bytes!("../../gallery-core/src/testdata_demo.jpg");
+        // Valid JPEG application segments push the fixture past one encrypted chunk.
+        let mut bytes = jpeg[..2].to_vec();
+        for _ in 0..3 {
+            bytes.extend_from_slice(&[0xff, 0xef, 0xff, 0xff]);
+            bytes.resize(bytes.len() + 65533, 0);
+        }
+        bytes.extend_from_slice(&jpeg[2..]);
+        assert!(bytes.len() > CHUNK_BYTES as usize);
+
         let (dir, session) = temp_session();
-        let item = MediaItem {
+        let mut item = MediaItem {
             id: 22,
-            channel: 1,
-            name: "via-fetch.jpg".into(),
-            mime: "image/jpeg".into(),
-            size: jpeg.len() as u64,
-            date: 0,
-            width: 1,
-            height: 1,
-            duration: 0,
-            revision: "ff".into(),
-            content_key: String::new(),
+            size: bytes.len() as u64,
+            ..sample_item()
         };
-        assert!(item.size <= u64::from(CHUNK_BYTES));
         let cancel = Arc::new(AtomicBool::new(false));
         let mut cache = MediaCache::new();
         let mut remote = ChunkOnlyRemote {
-            bytes: jpeg.to_vec(),
+            bytes,
+            ..Default::default()
         };
+        for mode in [
+            ThumbFetchMode::PreviewOnly,
+            ThumbFetchMode::Fallback { syncing: true },
+        ] {
+            assert!(fetch_remote_thumb_rgba(
+                &session,
+                &mut cache,
+                &item,
+                &mut remote,
+                Arc::clone(&cancel),
+                mode,
+            )
+            .unwrap()
+            .is_none());
+        }
+        assert!(remote.chunks.is_empty());
         let img = fetch_remote_thumb_rgba(
             &session,
             &mut cache,
             &item,
             &mut remote,
-            cancel,
-            ThumbFetchMode::Live,
+            Arc::clone(&cancel),
+            ThumbFetchMode::Fallback { syncing: false },
         )
         .unwrap()
-        .expect("chunk0 fallback preview");
+        .expect("multi-chunk fallback preview");
         assert!(!img.pixels.is_empty());
-        assert!(
-            cache.cached_preview(&session, &item).unwrap().is_some(),
-            "fallback preview should be vault-cached for later paints"
+        assert_eq!(
+            remote.thumbs, 1,
+            "fallback should not repeat the connector thumb"
         );
+        assert_eq!(remote.chunks, (0..item.chunks()).collect::<Vec<_>>());
+        let preview = cache.cached_preview(&session, &item).unwrap().unwrap();
+        assert!(preview.len() <= CHUNK_BYTES as usize);
+        assert!(decode_rgba(&preview).is_ok());
+
+        let reads = remote.chunks.len();
+        item.size = PHOTO_PREVIEW_BYTES + 1;
+        assert!(fetch_remote_thumb_rgba(
+            &session,
+            &mut cache,
+            &item,
+            &mut remote,
+            cancel,
+            ThumbFetchMode::Fallback { syncing: false },
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(remote.chunks.len(), reads);
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1002,7 +1121,7 @@ mod tests {
                 &mut cache,
                 &item,
                 // An attempted chunk read would fail due to an invalid length.
-                &mut ChunkOnlyRemote { bytes: Vec::new() },
+                &mut ChunkOnlyRemote::default(),
                 Arc::new(AtomicBool::new(false)),
                 ThumbFetchMode::PreviewOnly,
             )
@@ -1011,6 +1130,70 @@ mod tests {
         }
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visible_video_uses_cached_chunks_for_a_still_during_sync() {
+        let bytes = include_bytes!("../../gallery-core/src/testdata_tiny.mp4");
+        let (dir, session) = temp_session();
+        let item = MediaItem {
+            mime: "video/mp4".into(),
+            size: bytes.len() as u64,
+            ..sample_item()
+        };
+        let mut cache = MediaCache::new();
+        let mut remote = ChunkOnlyRemote {
+            bytes: bytes.to_vec(),
+            ..Default::default()
+        };
+        for index in 0..item.chunks() {
+            cache.chunk(&session, &mut remote, &item, index).unwrap();
+        }
+        let mut remote = ChunkOnlyRemote::default();
+        let preview = fetch_remote_thumb_rgba(
+            &session,
+            &mut cache,
+            &item,
+            &mut remote,
+            Arc::new(AtomicBool::new(false)),
+            ThumbFetchMode::Fallback { syncing: true },
+        )
+        .unwrap();
+        assert!(preview.is_some());
+        assert!(remote.chunks.is_empty());
+        assert_eq!(remote.thumbs, 0);
+        assert!(cache.cached_preview(&session, &item).unwrap().is_some());
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_fallback_keeps_its_slot_until_the_result_is_ignored() {
+        let mut jobs = MediaJobs::new();
+        let mode = ThumbFetchMode::Fallback { syncing: false };
+        let key = String::from("previously-visible");
+        jobs.thumb_inflight.insert(
+            key.clone(),
+            ThumbJob {
+                cancel: Arc::new(AtomicBool::new(false)),
+                mode,
+            },
+        );
+        jobs.thumb_tx
+            .send(ThumbOutcome {
+                cache_key: key.clone(),
+                image: Ok(None),
+                mode,
+            })
+            .unwrap();
+
+        jobs.retain_thumbnails(&HashSet::new(), &HashSet::from([key]));
+        assert_eq!(jobs.thumb_slots_free(), THUMB_WORKERS - 1);
+        assert!(matches!(
+            jobs.poll_thumb().unwrap().image,
+            Err(VaultError::Locked)
+        ));
+        assert_eq!(jobs.thumb_slots_free(), THUMB_WORKERS);
     }
 
     #[test]
@@ -1051,18 +1234,21 @@ mod tests {
             crate::connector_spawn::ConnectorSupervisor::new(),
         ));
         let mut jobs = MediaJobs::new();
+        let ctx = egui::Context::default();
         let started = Instant::now();
         jobs.start_thumb(
             session.worker_access(),
             Arc::clone(&connector),
             a.clone(),
-            ThumbFetchMode::Live,
+            ThumbFetchMode::PreviewOnly,
+            &ctx,
         );
         jobs.start_thumb(
             session.worker_access(),
             Arc::clone(&connector),
             b.clone(),
-            ThumbFetchMode::Live,
+            ThumbFetchMode::PreviewOnly,
+            &ctx,
         );
         assert_eq!(jobs.thumb_slots_free(), 0);
         assert!(jobs.thumb_inflight(&a.cache_key()));

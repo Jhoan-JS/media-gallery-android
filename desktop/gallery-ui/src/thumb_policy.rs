@@ -1,8 +1,4 @@
-//! Grid thumb failure policy — Android `PreviewRequests` parity.
-//!
-//! Recoverable misses must soft-retry with backoff (mid-sync IPC contention and
-//! post-sync ThumbnailUnavailable). Only clearly permanent connector errors
-//! become a hard miss.
+//! Retry temporarily failed grid work separately from a completed preview miss.
 
 use std::time::Duration;
 
@@ -21,12 +17,12 @@ pub enum ThumbDisposition {
     Ignore,
     /// Soft miss — schedule another attempt after `after`.
     SoftRetry { attempt: u8, after: Duration },
+    /// The current stage completed without a preview. The grid may try a fallback.
+    Absent,
     /// Permanent failure (wrong account, etc.).
     HardMiss,
 }
 
-/// Classify a finished thumb job the way Android re-requests visible tiles after
-/// `deliver(null)` instead of blacklisting the cache key forever.
 pub fn disposition_for_thumb_result(
     result: &gallery_core::Result<Option<RgbaImage>>,
     prior_attempts: u8,
@@ -34,15 +30,11 @@ pub fn disposition_for_thumb_result(
     match result {
         Ok(Some(_)) => ThumbDisposition::Ready,
         Err(VaultError::Locked) => ThumbDisposition::Ignore,
+        Ok(None) | Err(VaultError::ThumbnailUnavailable) => ThumbDisposition::Absent,
         Err(VaultError::Connector {
             retryable: false, ..
         }) => ThumbDisposition::HardMiss,
-        Ok(None)
-        | Err(VaultError::ThumbnailUnavailable)
-        | Err(VaultError::Connector {
-            retryable: true, ..
-        })
-        | Err(_) => {
+        Err(_) => {
             let attempt = prior_attempts.saturating_add(1);
             ThumbDisposition::SoftRetry {
                 attempt,
@@ -56,12 +48,6 @@ pub fn soft_backoff(attempt: u8) -> Duration {
     let shift = attempt.saturating_sub(1).min(4);
     let ms = (THUMB_SOFT_BACKOFF_START_MS << shift).min(THUMB_SOFT_BACKOFF_CAP_MS);
     Duration::from_millis(ms)
-}
-
-/// Soft-failed tiles still show the “No preview” caption while waiting to retry
-/// (Android sets `lib_thumbnail_unavailable` when `deliver` gets null).
-pub fn show_no_preview_label(hard_miss: bool, soft_attempts: Option<u8>) -> bool {
-    hard_miss || soft_attempts.is_some_and(|n| n > 0)
 }
 
 #[cfg(test)]
@@ -94,20 +80,18 @@ mod tests {
     }
 
     #[test]
-    fn absent_remote_preview_soft_retries_for_post_sync_backfill() {
+    fn completed_preview_absence_can_advance_to_the_next_stage() {
         let none: gallery_core::Result<Option<RgbaImage>> = Ok(None);
         let unavailable: gallery_core::Result<Option<RgbaImage>> =
             Err(VaultError::ThumbnailUnavailable);
-        assert!(matches!(
+        assert_eq!(
             disposition_for_thumb_result(&none, 0),
-            ThumbDisposition::SoftRetry { attempt: 1, .. }
-        ));
-        assert!(matches!(
+            ThumbDisposition::Absent
+        );
+        assert_eq!(
             disposition_for_thumb_result(&unavailable, 0),
-            ThumbDisposition::SoftRetry { attempt: 1, .. }
-        ));
-        assert!(show_no_preview_label(false, Some(1)));
-        assert!(!show_no_preview_label(false, None));
+            ThumbDisposition::Absent
+        );
     }
 
     #[test]
@@ -120,7 +104,6 @@ mod tests {
             disposition_for_thumb_result(&err, 0),
             ThumbDisposition::HardMiss
         );
-        assert!(show_no_preview_label(true, None));
     }
 
     #[test]

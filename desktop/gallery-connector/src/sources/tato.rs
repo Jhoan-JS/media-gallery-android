@@ -1,6 +1,8 @@
 //! Live Tato handler: AuthKey → MTProto via embedded tatotalk-cli → gallery-ipc ops.
 
-use crate::sources::media_loc::{extract_media_location, fetch_range, is_jpeg, MediaFile, Preview};
+use crate::sources::media_loc::{
+    extract_media_location, fetch_range, is_preview_image, MediaFile, Preview,
+};
 use gallery_ipc::{
     max_ipc_binary_bytes, validate_account, validate_channel_id, Capabilities, ChannelInfo,
     ConnectorHandler, Identity, IpcError, MediaRow, PageResult, Request, Response, Result,
@@ -322,7 +324,7 @@ impl ConnectorHandler for TatoHandler {
             }
             result => result?,
         };
-        if !is_jpeg(&bytes) {
+        if !is_preview_image(&bytes) {
             return Err(IpcError::ThumbnailUnavailable);
         }
         media_response(req.id, bytes)

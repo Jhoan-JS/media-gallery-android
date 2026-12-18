@@ -20,10 +20,10 @@ use gallery_core::{
 };
 
 use crate::ipc_bridge::IpcRemote;
-use crate::media_jobs::{DownloadCommand, MediaJobs, ViewerOutcome, ViewerResult};
-use crate::thumb_policy::{
-    disposition_for_thumb_result, show_no_preview_label, ThumbDisposition,
+use crate::media_jobs::{
+    DownloadCommand, MediaJobs, ThumbFetchMode, ThumbOutcome, ViewerOutcome, ViewerResult,
 };
+use crate::thumb_policy::{disposition_for_thumb_result, ThumbDisposition};
 use crate::viewport_state::LocalViewports;
 
 /// Background Connect Tato / catalog sync events (Android `SYNC_CHANGED` parity).
@@ -37,6 +37,12 @@ enum ConnectEvent {
         requested_from: SourceKind,
         result: gallery_core::Result<(usize, usize)>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThumbFallback {
+    Pending,
+    AfterSync,
 }
 
 /// Debounce Library refresh while pages land (Android MainActivity ~250 ms).
@@ -121,6 +127,8 @@ pub struct GalleryApp {
     thumb_textures: HashMap<String, TextureHandle>,
     /// Keys that failed decode / fetch — show placeholder, do not spin forever.
     thumb_miss: HashMap<String, ()>,
+    /// Items without a source preview that can get one from the original.
+    thumb_fallback: HashMap<String, ThumbFallback>,
     viewer_item: Option<MediaItem>,
     viewer_texture: Option<TextureHandle>,
     viewer_note: String,
@@ -195,6 +203,7 @@ impl GalleryApp {
             grid: None,
             thumb_textures: HashMap::new(),
             thumb_miss: HashMap::new(),
+            thumb_fallback: HashMap::new(),
             viewer_item: None,
             viewer_texture: None,
             viewer_note: String::new(),
@@ -507,6 +516,7 @@ impl GalleryApp {
     }
 
     fn shell_ui(&mut self, ctx: &egui::Context) {
+        self.thumb_retain.clear();
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && !matches!(self.overlay, Overlay::Viewer | Overlay::None)
         {
@@ -583,6 +593,10 @@ impl GalleryApp {
                 }
                 Overlay::None => self.destination_body(ui),
             });
+        if self.thumb_retain.is_empty() {
+            self.media_jobs
+                .retain_thumbnails(&self.thumb_retain, &self.thumb_retain);
+        }
     }
 
     fn nav_destinations(&mut self, ui: &mut egui::Ui) {
@@ -592,12 +606,12 @@ impl GalleryApp {
                 dest,
                 self.destination == dest && !matches!(self.overlay, Overlay::Settings),
             ) {
-                self.switch_destination(dest);
+                self.switch_destination(ui.ctx(), dest);
             }
         }
     }
 
-    fn switch_destination(&mut self, dest: Destination) {
+    fn switch_destination(&mut self, ctx: &egui::Context, dest: Destination) {
         if dest == self.destination && matches!(self.overlay, Overlay::None) {
             return;
         }
@@ -619,7 +633,7 @@ impl GalleryApp {
             && self.unlocked
             && self.connect_rx.is_none()
         {
-            self.connect_tato();
+            self.connect_tato(ctx, false);
         }
     }
 
@@ -637,7 +651,7 @@ impl GalleryApp {
                     )
                     .is_some()
                     {
-                        self.switch_destination(Destination::Library);
+                        self.switch_destination(ui.ctx(), Destination::Library);
                     }
                 } else {
                     self.media_grid(ui, MediaScope::Saved);
@@ -729,7 +743,7 @@ impl GalleryApp {
             )
             .is_some()
             {
-                self.switch_destination(Destination::Library);
+                self.switch_destination(ui.ctx(), Destination::Library);
             }
             return;
         }
@@ -1053,7 +1067,7 @@ impl GalleryApp {
                 )
             };
             if let Some(action) = action {
-                self.run_action(action);
+                self.run_action(ui.ctx(), action);
             }
         } else {
             self.media_grid(ui, MediaScope::Library);
@@ -1072,7 +1086,7 @@ impl GalleryApp {
             )
             .is_some()
             {
-                self.run_action(Action::ClearSearch);
+                self.run_action(ui.ctx(), Action::ClearSearch);
             }
             return;
         }
@@ -1172,6 +1186,7 @@ impl GalleryApp {
                                 }
                             } else if !self.thumb_miss.contains_key(&key)
                                 && !self.thumb_textures.contains_key(&key)
+                                && self.thumb_fallback.get(&key) != Some(&ThumbFallback::AfterSync)
                                 && !self.media_jobs.thumb_inflight(&key)
                                 && thumb_retry_due(ui.ctx(), self.thumb_retry.get(&key))
                             {
@@ -1198,11 +1213,7 @@ impl GalleryApp {
                                     32.,
                                     color(theme::MUTED),
                                 );
-                                let soft = self.thumb_retry.get(&key).map(|(n, _)| *n);
-                                if show_no_preview_label(
-                                    self.thumb_miss.contains_key(&key),
-                                    soft,
-                                ) {
+                                if self.thumb_miss.contains_key(&key) {
                                     p.text(
                                         rect.center() + egui::vec2(0., 28.),
                                         egui::Align2::CENTER_CENTER,
@@ -1307,6 +1318,7 @@ impl GalleryApp {
             self.toast = format!("Library query failed: {error}");
         }
         // Prefetch a couple of rows below the viewport (Android idle +6 items).
+        let mut nearby_keys = HashSet::new();
         if let Some(grid) = self.grid.as_ref() {
             let ahead_end = (painted_end + cols * THUMB_PREFETCH_ROWS)
                 .min(grid.first + grid.items.len())
@@ -1316,20 +1328,24 @@ impl GalleryApp {
                 let to = ahead_end.saturating_sub(grid.first).min(grid.items.len());
                 for item in &grid.items[from..to] {
                     let key = item.cache_key();
-                    if self.thumb_wanted(ui.ctx(), &key)
+                    if !visible_keys.contains(&key)
+                        && self.thumb_wanted(ui.ctx(), &key)
+                        && !self.thumb_fallback.contains_key(&key)
                         && !self.media_jobs.thumb_inflight(&key)
-                        && !needed_thumbs.iter().any(|i| i.cache_key() == key)
                     {
                         needed_thumbs.push(item.clone());
                     }
+                    nearby_keys.insert(key);
                 }
             }
         }
+        self.media_jobs
+            .retain_thumbnails(&visible_keys, &nearby_keys);
         self.thumb_retain = visible_keys;
         if let Some(item) = open {
             self.open_viewer(ui.ctx(), item);
         } else {
-            self.prefetch_thumbs(needed_thumbs);
+            self.prefetch_thumbs(ui.ctx(), needed_thumbs);
         }
     }
 
@@ -1363,7 +1379,7 @@ impl GalleryApp {
                     .clicked()
                     && self.connect_rx.is_none()
                 {
-                    self.connect_tato();
+                    self.connect_tato(ui.ctx(), false);
                 }
                 if self.source.is_local()
                     && self.media_count > 0
@@ -1473,7 +1489,7 @@ impl GalleryApp {
             if self.connect_rx.is_some() {
                 ui.spinner();
             } else if accent_button(ui, "Connect Tato", egui::vec2(150., TOUCH)).clicked() {
-                self.connect_tato();
+                self.connect_tato(ui.ctx(), true);
             }
             if !self.toast.is_empty() {
                 ui.label(RichText::new(&self.toast).color(color(theme::MUTED)));
@@ -1952,6 +1968,7 @@ impl GalleryApp {
         self.grid = None;
         self.thumb_textures.clear();
         self.thumb_miss.clear();
+        self.thumb_fallback.clear();
         self.thumb_retry.clear();
         self.thumb_order.clear();
         self.thumb_retain.clear();
@@ -2036,7 +2053,7 @@ impl GalleryApp {
     }
 
     /// Fill the Android-sized grid preview pool as catalogue tiles appear.
-    fn prefetch_thumbs(&mut self, needed: Vec<MediaItem>) {
+    fn prefetch_thumbs(&mut self, ctx: &egui::Context, needed: Vec<MediaItem>) {
         if self.media_jobs.viewer_busy() {
             return;
         }
@@ -2045,22 +2062,25 @@ impl GalleryApp {
         };
         let access = session.worker_access();
         let connector = Arc::clone(&self.connector);
-        // Keep media-range fallbacks out of the shared connector during sync.
-        let mode = if self.connect_rx.is_some() {
-            crate::media_jobs::ThumbFetchMode::PreviewOnly
-        } else {
-            crate::media_jobs::ThumbFetchMode::Live
-        };
+        let syncing = self.connect_rx.is_some();
         for item in needed {
             if self.media_jobs.thumb_slots_free() == 0 {
                 break;
             }
+            let key = item.cache_key();
+            let mode = match self.thumb_fallback.get(&key) {
+                None => ThumbFetchMode::PreviewOnly,
+                Some(ThumbFallback::Pending) if self.thumb_retain.contains(&key) => {
+                    ThumbFetchMode::Fallback { syncing }
+                }
+                Some(_) => continue,
+            };
             self.media_jobs
-                .start_thumb(access.clone(), Arc::clone(&connector), item, mode);
+                .start_thumb(access.clone(), Arc::clone(&connector), item, mode, ctx);
         }
     }
 
-    fn connect_tato(&mut self) {
+    fn connect_tato(&mut self, ctx: &egui::Context, show_library: bool) {
         if self.connect_rx.is_some() {
             return;
         }
@@ -2078,20 +2098,31 @@ impl GalleryApp {
             }
             self.destination = Destination::Library;
         }
+        if show_library && self.destination != Destination::Library {
+            self.persist_active_viewport();
+            self.destination = Destination::Library;
+            self.overlay = Overlay::None;
+        }
         let Some(session) = self.session.as_ref() else {
             self.toast = "Unlock the vault first.".into();
             return;
         };
         let access = session.worker_access();
         let (tx, rx) = mpsc::channel();
+        self.media_jobs.cancel_thumbnails();
+        self.thumb_miss.clear();
+        self.thumb_fallback.clear();
+        self.thumb_retry.clear();
         self.connect_rx = Some(rx);
         self.sync_ui_at = None;
         self.sync_ui_dirty = false;
         self.toast = "Connecting to Tato and updating the library…".into();
         let connector = Arc::clone(&self.connector);
         let cancel = self.media_jobs.background_cancel();
+        let ctx = ctx.clone();
         thread::spawn(move || {
             let progress_tx = tx.clone();
+            let mut first_page = true;
             let result = access.open().and_then(|session| {
                 let tato = session.for_source(SourceKind::Tato)?;
                 let mut remote = IpcRemote::connect(&connector, Arc::clone(&cancel))?;
@@ -2103,6 +2134,10 @@ impl GalleryApp {
                             channels: progress.channels,
                             media: progress.media,
                         });
+                        if first_page && progress.media > 0 {
+                            first_page = false;
+                            ctx.request_repaint();
+                        }
                     },
                     || IpcRemote::connect(&connector, Arc::clone(&cancel)),
                 )
@@ -2111,6 +2146,7 @@ impl GalleryApp {
                 requested_from,
                 result,
             });
+            ctx.request_repaint();
         });
     }
 
@@ -2145,6 +2181,9 @@ impl GalleryApp {
             self.sync_ui_dirty = false;
             self.thumb_miss.clear();
             self.thumb_retry.clear();
+            for stage in self.thumb_fallback.values_mut() {
+                *stage = ThumbFallback::Pending;
+            }
             self.refresh_library_after_sync_progress();
             match result {
                 Ok((channels, media)) => {
@@ -2182,6 +2221,7 @@ impl GalleryApp {
     }
 
     fn open_viewer(&mut self, ctx: &egui::Context, item: MediaItem) {
+        self.clear_thumb_status(&item.cache_key());
         self.save_playback();
         self.media_jobs.cancel_viewer();
         self.viewer_generation = 0;
@@ -2318,41 +2358,63 @@ impl GalleryApp {
         self.grid = None;
     }
 
-    fn poll_media_jobs(&mut self, ctx: &egui::Context) {
-        let mut got_thumb = false;
-        while let Some(out) = self.media_jobs.poll_thumb() {
-            got_thumb = true;
-            let key = out.cache_key;
-            let prior = self.thumb_retry.get(&key).map(|(n, _)| *n).unwrap_or(0);
-            match disposition_for_thumb_result(&out.image, prior) {
-                ThumbDisposition::Ready => {
-                    self.thumb_retry.remove(&key);
-                    self.thumb_miss.remove(&key);
-                    if let Ok(Some(img)) = out.image {
-                        if let Some(texture) = texture_from_rgba(ctx, "grid-thumbnail", &img) {
-                            let retain = self.thumb_retain.clone();
-                            self.remember_thumb_texture(key, texture, &retain);
-                        }
+    fn clear_thumb_status(&mut self, key: &str) {
+        self.thumb_retry.remove(key);
+        self.thumb_miss.remove(key);
+        self.thumb_fallback.remove(key);
+    }
+
+    fn apply_thumb_outcome(&mut self, ctx: &egui::Context, out: ThumbOutcome) {
+        let key = out.cache_key;
+        let prior = self.thumb_retry.get(&key).map(|(n, _)| *n).unwrap_or(0);
+        match disposition_for_thumb_result(&out.image, prior) {
+            ThumbDisposition::Ready => {
+                self.clear_thumb_status(&key);
+                if let Ok(Some(img)) = out.image {
+                    if let Some(texture) = texture_from_rgba(ctx, "grid-thumbnail", &img) {
+                        let retain = self.thumb_retain.clone();
+                        self.remember_thumb_texture(key, texture, &retain);
                     }
                 }
-                ThumbDisposition::Ignore => {}
-                ThumbDisposition::SoftRetry { attempt, after } => {
-                    // Mid-sync SourceUnavailable and post-sync ThumbnailUnavailable
-                    // keep retrying (Android re-requests on rebind) instead of a
-                    // permanent blank / "No preview" blacklist.
-                    self.thumb_miss.remove(&key);
-                    self.thumb_retry
-                        .insert(key, (attempt, Instant::now() + after));
-                    ctx.request_repaint_after(after);
-                }
-                ThumbDisposition::HardMiss => {
-                    self.thumb_retry.remove(&key);
-                    self.thumb_miss.insert(key, ());
+            }
+            ThumbDisposition::Ignore => {}
+            ThumbDisposition::SoftRetry { attempt, after } => {
+                self.thumb_miss.remove(&key);
+                self.thumb_retry
+                    .insert(key, (attempt, Instant::now() + after));
+                ctx.request_repaint_after(after);
+            }
+            ThumbDisposition::Absent => {
+                self.thumb_retry.remove(&key);
+                match out.mode {
+                    ThumbFetchMode::PreviewOnly => {
+                        self.thumb_fallback.insert(key, ThumbFallback::Pending);
+                    }
+                    ThumbFetchMode::Fallback { syncing: true } => {
+                        let stage = if self.connect_rx.is_some() {
+                            ThumbFallback::AfterSync
+                        } else {
+                            ThumbFallback::Pending
+                        };
+                        self.thumb_fallback.insert(key, stage);
+                    }
+                    ThumbFetchMode::Fallback { syncing: false } => {
+                        self.thumb_fallback.remove(&key);
+                        self.thumb_miss.insert(key, ());
+                    }
                 }
             }
+            ThumbDisposition::HardMiss => {
+                self.thumb_retry.remove(&key);
+                self.thumb_fallback.remove(&key);
+                self.thumb_miss.insert(key, ());
+            }
         }
-        if got_thumb {
-            ctx.request_repaint();
+    }
+
+    fn poll_media_jobs(&mut self, ctx: &egui::Context) {
+        while let Some(out) = self.media_jobs.poll_thumb() {
+            self.apply_thumb_outcome(ctx, out);
         }
 
         while let Some(out) = self.media_jobs.poll_viewer() {
@@ -2403,6 +2465,9 @@ impl GalleryApp {
                     }
                     match result {
                         ViewerResult::Image(img) => {
+                            if let Some(item) = &self.viewer_item {
+                                self.clear_thumb_status(&item.cache_key());
+                            }
                             if let Some(tex) = texture_from_rgba(ctx, "viewer", &img) {
                                 self.viewer_texture = Some(tex);
                                 self.viewer_note.clear();
@@ -2499,6 +2564,7 @@ impl GalleryApp {
         self.grid = None;
         self.thumb_textures.clear();
         self.thumb_miss.clear();
+        self.thumb_fallback.clear();
         self.thumb_order.clear();
         self.thumb_retry.clear();
         self.thumb_retain.clear();
@@ -2741,10 +2807,10 @@ impl GalleryApp {
         self.send_download(command);
     }
 
-    fn run_action(&mut self, action: Action) {
+    fn run_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
-            Action::Browse => self.switch_destination(Destination::Library),
-            Action::ConnectTato => self.connect_tato(),
+            Action::Browse => self.switch_destination(ctx, Destination::Library),
+            Action::ConnectTato => self.connect_tato(ctx, true),
             Action::OpenImport => {
                 self.select_source(SourceKind::Local);
                 self.overlay = Overlay::Import;
@@ -3287,6 +3353,44 @@ mod presentation_tests {
             assert!((uv.width() * size.x - uv.height() * size.y).abs() < 0.001);
             assert_eq!(uv.width().max(uv.height()), 1.);
         }
+    }
+
+    #[test]
+    fn thumbnails_try_cached_fallback_during_sync_and_retry_it_afterward() {
+        let ctx = egui::Context::default();
+        let root =
+            std::env::temp_dir().join(format!("gallery-thumb-lifecycle-{}", std::process::id()));
+        let mut app = GalleryApp::with_context(&ctx, root);
+        let (tx, rx) = mpsc::channel();
+        app.connect_rx = Some(rx);
+
+        let key = "fixture:1:1:v1";
+        let absent = |mode| ThumbOutcome {
+            cache_key: key.into(),
+            image: Ok(None),
+            mode,
+        };
+        app.apply_thumb_outcome(&ctx, absent(ThumbFetchMode::PreviewOnly));
+        assert_eq!(app.thumb_fallback[key], ThumbFallback::Pending);
+        app.apply_thumb_outcome(&ctx, absent(ThumbFetchMode::Fallback { syncing: true }));
+        assert_eq!(app.thumb_fallback[key], ThumbFallback::AfterSync);
+        assert!(!app.thumb_miss.contains_key(key));
+
+        tx.send(ConnectEvent::Done {
+            requested_from: SourceKind::Tato,
+            result: Ok((1, 1)),
+        })
+        .unwrap();
+        app.poll_connect_job(&ctx);
+        assert_eq!(app.thumb_fallback[key], ThumbFallback::Pending);
+
+        // A queued cache-only result may reach the UI just after Done.
+        app.apply_thumb_outcome(&ctx, absent(ThumbFetchMode::Fallback { syncing: true }));
+        assert_eq!(app.thumb_fallback[key], ThumbFallback::Pending);
+        assert!(!app.thumb_miss.contains_key(key));
+        app.apply_thumb_outcome(&ctx, absent(ThumbFetchMode::Fallback { syncing: false }));
+        assert!(!app.thumb_fallback.contains_key(key));
+        assert!(app.thumb_miss.contains_key(key));
     }
 
     #[test]

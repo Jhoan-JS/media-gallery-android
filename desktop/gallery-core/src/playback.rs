@@ -407,11 +407,14 @@ pub fn video_still_png<S: RemoteBytes>(
     cache: &mut MediaCache,
     remote: &mut S,
     item: &MediaItem,
+    cancel: Arc<AtomicBool>,
 ) -> Result<Vec<u8>> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(VaultError::Locked);
+    }
     if !item.is_video() {
         return Err(VaultError::Catalog("not a video".into()));
     }
-    let cancel = Arc::new(AtomicBool::new(false));
     let source = PreviewByteSource {
         vault,
         cache,
@@ -442,7 +445,10 @@ struct PreviewByteSource<'a, S: RemoteBytes> {
 
 impl<'a, S: RemoteBytes> PreviewByteSource<'a, S> {
     fn note(&mut self, index: u32) -> Result<()> {
-        if self.cancel.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(VaultError::Locked);
+        }
+        if Instant::now() >= self.deadline {
             return Err(VaultError::Catalog("video still timed out".into()));
         }
         if !self.visited.insert(index) {
@@ -469,16 +475,25 @@ impl<'a, S: RemoteBytes> ByteSource for PreviewByteSource<'a, S> {
         if out.is_empty() || position >= self.item.size {
             return Ok(0);
         }
-        let end_pos = (position + out.len() as u64)
-            .min(self.item.size)
-            .saturating_sub(1);
-        let first = (position / u64::from(CHUNK_BYTES)) as u32;
-        let last = (end_pos / u64::from(CHUNK_BYTES)) as u32;
-        for index in first..=last {
+        let end = position
+            .saturating_add(out.len() as u64)
+            .min(self.item.size);
+        let mut read = 0;
+        while position + (read as u64) < end {
+            let current = position + read as u64;
+            let block_size = u64::from(CHUNK_BYTES);
+            let index = (current / block_size) as u32;
             self.note(index)?;
+            let count = (end - current).min(block_size - current % block_size) as usize;
+            read += self.cache.read_at(
+                self.vault,
+                self.remote,
+                &self.item,
+                current,
+                &mut out[read..read + count],
+            )?;
         }
-        self.cache
-            .read_at(self.vault, self.remote, &self.item, position, out)
+        Ok(read)
     }
 }
 
@@ -885,7 +900,25 @@ mod tests {
             release: None,
         };
         let mut cache = MediaCache::new();
-        let png = video_still_png(&vault, &mut cache, &mut source, &item).unwrap();
+        assert!(matches!(
+            video_still_png(
+                &vault,
+                &mut cache,
+                &mut source,
+                &item,
+                Arc::new(AtomicBool::new(true)),
+            ),
+            Err(VaultError::Locked)
+        ));
+        assert!(fetched.lock().unwrap().is_empty());
+        let png = video_still_png(
+            &vault,
+            &mut cache,
+            &mut source,
+            &item,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
         let image = decode_rgba(&png).unwrap();
         assert!(image.width >= 1 && image.height >= 1);
         assert!(image.width <= 384 && image.height <= 384);

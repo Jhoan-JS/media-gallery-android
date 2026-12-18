@@ -15,6 +15,15 @@ pub struct RgbaImage {
 
 /// Decode JPEG or PNG bytes into RGBA8. Rejects empty / oversized payloads.
 pub fn decode_rgba(bytes: &[u8]) -> Result<RgbaImage> {
+    decode_image(bytes, VIEWER_EDGE)
+}
+
+/// Decode a grid preview without retaining a viewer-sized RGBA texture.
+pub fn decode_thumbnail(bytes: &[u8]) -> Result<RgbaImage> {
+    decode_image(bytes, PREVIEW_EDGE)
+}
+
+fn decode_image(bytes: &[u8], edge: u32) -> Result<RgbaImage> {
     if bytes.is_empty() {
         return Err(VaultError::InvalidChunk("empty image"));
     }
@@ -23,18 +32,18 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<RgbaImage> {
         return Err(VaultError::Catalog("image too large to decode".into()));
     }
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']) {
-        return decode_png(bytes);
+        return decode_png(bytes, edge);
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        return decode_jpeg(bytes);
+        return decode_jpeg(bytes, edge);
     }
     // Some connectors omit a sniffable header; try JPEG then PNG.
-    decode_jpeg(bytes)
-        .or_else(|_| decode_png(bytes))
+    decode_jpeg(bytes, edge)
+        .or_else(|_| decode_png(bytes, edge))
         .map_err(|_| VaultError::Catalog("format not decoded as image (need JPEG or PNG)".into()))
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
+fn decode_jpeg(bytes: &[u8], edge: u32) -> Result<RgbaImage> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_max_decoding_buffer_size(64 * 1024 * 1024);
     decoder
@@ -44,9 +53,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
         .info()
         .ok_or_else(|| VaultError::Catalog("jpeg missing info".into()))?;
     let longest = u32::from(info.width.max(info.height));
-    if longest > VIEWER_EDGE {
-        let width = ((u32::from(info.width) * VIEWER_EDGE / longest).max(1)) as u16;
-        let height = ((u32::from(info.height) * VIEWER_EDGE / longest).max(1)) as u16;
+    if longest > edge {
+        let width = ((u32::from(info.width) * edge / longest).max(1)) as u16;
+        let height = ((u32::from(info.height) * edge / longest).max(1)) as u16;
         decoder
             .scale(width, height)
             .map_err(|e| VaultError::Catalog(format!("jpeg scale: {e}")))?;
@@ -81,11 +90,11 @@ fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage> {
             height,
             pixels: rgba,
         },
-        VIEWER_EDGE,
+        edge,
     ))
 }
 
-fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
+fn decode_png(bytes: &[u8], edge: u32) -> Result<RgbaImage> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
@@ -133,7 +142,7 @@ fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
             height,
             pixels: rgba,
         },
-        VIEWER_EDGE,
+        edge,
     ))
 }
 
@@ -251,6 +260,20 @@ mod tests {
         let img = decode_rgba(bytes).unwrap();
         assert_eq!((img.width, img.height), (1, 1));
         assert_eq!(img.pixels.len(), 4);
+    }
+
+    #[test]
+    fn grid_thumbnail_downscales_a_large_compressed_jpeg() {
+        let image = RgbaImage {
+            width: 1280,
+            height: 640,
+            pixels: vec![128; 1280 * 640 * 4],
+        };
+        let bytes = encode_jpeg(&image, 80).unwrap();
+        assert!(bytes.len() <= crate::CHUNK_BYTES as usize);
+        let thumbnail = decode_thumbnail(&bytes).unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (384, 192));
+        assert_eq!(decode_rgba(&bytes).unwrap().width, 1280);
     }
 
     #[test]
