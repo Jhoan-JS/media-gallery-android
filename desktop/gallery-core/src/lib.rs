@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod download;
 pub mod error;
 pub mod image_decode;
+pub mod library_filter;
 pub mod media;
 pub mod media_cache;
 pub mod playback;
@@ -37,6 +38,9 @@ pub use download::{
 pub use error::{Result, VaultError};
 pub use image_decode::{
     decode_rgba, decode_thumbnail, decode_thumbnail_from_reader, encode_preview, RgbaImage,
+};
+pub use library_filter::{
+    playback_checkpoint, playback_resume, LibraryFilter, LibraryRow, PlaybackWatch,
 };
 pub use media::MediaItem;
 pub use media_cache::{MediaCache, RemoteBytes};

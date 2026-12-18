@@ -5,13 +5,14 @@
 
 use std::collections::HashMap;
 
-use gallery_core::{query_key_for, Destination, SourceKind, VaultSession};
+use gallery_core::{query_key_for, Destination, LibraryFilter, SourceKind, VaultSession};
 
 /// In-memory view state for one destination on this PC.
 #[derive(Debug, Clone, Default)]
 pub struct DestinationView {
     pub search: String,
     pub videos_only: bool,
+    pub filter: LibraryFilter,
     pub scroll_offset: f32,
     pub anchor_offset: f32,
     pub anchor_channel: i64,
@@ -65,13 +66,30 @@ impl LocalViewports {
                 .flatten()
                 .unwrap_or_default();
             slot.videos_only = catalog.setting(&filter_key).ok().flatten().as_deref() == Some("1");
+            let packed_key = format!(
+                "desktop:{}:{}:library-filter",
+                source.key(),
+                dest_slug(dest)
+            );
+            slot.filter = catalog
+                .setting(&packed_key)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_else(|| LibraryFilter::from_legacy(&slot.search, slot.videos_only));
+            slot.filter.query = slot.search.clone();
+            if slot.videos_only {
+                slot.filter.type_filter = 2;
+            }
             let key = viewport_key(source, dest, slot);
-            let legacy = query_key_for(source.key(), dest_slug(dest), "");
+            let search_legacy = query_key_for(source.key(), dest_slug(dest), slot.search.trim());
+            let empty_legacy = query_key_for(source.key(), dest_slug(dest), "");
             let saved = catalog
                 .viewport(&key)
                 .ok()
                 .flatten()
-                .or_else(|| catalog.viewport(&legacy).ok().flatten());
+                .or_else(|| catalog.viewport(&search_legacy).ok().flatten())
+                .or_else(|| catalog.viewport(&empty_legacy).ok().flatten());
             if let Some(vp) = saved {
                 slot.list_position = vp.position;
                 slot.anchor_channel = vp.channel;
@@ -91,12 +109,31 @@ impl LocalViewports {
         dest: Destination,
         session: &VaultSession,
     ) -> gallery_core::Result<()> {
-        let view = self.view(source, dest);
+        let mut view = self.view(source, dest);
+        view.filter.query = view.search.clone();
+        if view.videos_only {
+            view.filter.type_filter = 2;
+        }
         let catalog = session.catalog();
         let search_key = format!("desktop:{}:{}:search", source.key(), dest_slug(dest));
         let filter_key = format!("desktop:{}:{}:videos", source.key(), dest_slug(dest));
         catalog.set_setting(&search_key, &view.search)?;
-        catalog.set_setting(&filter_key, if view.videos_only { "1" } else { "0" })?;
+        catalog.set_setting(
+            &filter_key,
+            if view.filter.videos_only() || view.videos_only {
+                "1"
+            } else {
+                "0"
+            },
+        )?;
+        let packed_key = format!(
+            "desktop:{}:{}:library-filter",
+            source.key(),
+            dest_slug(dest)
+        );
+        if let Ok(raw) = serde_json::to_string(&view.filter) {
+            catalog.set_setting(&packed_key, &raw)?;
+        }
         catalog.save_viewport(
             &viewport_key(source, dest, &view),
             view.anchor_channel,
@@ -112,11 +149,15 @@ impl LocalViewports {
 }
 
 fn viewport_key(source: SourceKind, dest: Destination, view: &DestinationView) -> String {
-    let filter = if view.videos_only { "videos" } else { "all" };
+    let mut filter = view.filter.clone();
+    filter.query = view.search.clone();
+    if view.videos_only {
+        filter.type_filter = 2;
+    }
     query_key_for(
         source.key(),
         dest_slug(dest),
-        &format!("{filter}:{}", view.search.trim()),
+        &format!("{}:{}", filter.key(), view.search.trim()),
     )
 }
 
@@ -148,6 +189,7 @@ mod tests {
         let view = saved.view_mut(SourceKind::Tato, Destination::Library);
         view.search = "vídeo".into();
         view.videos_only = true;
+        view.filter.type_filter = 2;
         view.anchor_channel = 2;
         view.anchor_id = 3;
         view.anchor_offset = 25.;
@@ -160,6 +202,7 @@ mod tests {
         let view = reopened.view(SourceKind::Tato, Destination::Library);
         assert_eq!(view.search, "vídeo");
         assert!(view.videos_only);
+        assert_eq!(view.filter.type_filter, 2);
         assert_eq!(
             (view.anchor_channel, view.anchor_id, view.list_position),
             (2, 3, 512)

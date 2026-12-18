@@ -15,8 +15,9 @@ use gallery_core::catalog::MediaScope;
 use gallery_core::download::Transfer;
 use gallery_core::{
     format_bytes, percent, remaining_label, theme, vault_exists, Destination, DownloadRow,
-    DownloadStatus, MediaItem, RgbaImage, SessionLockPrefs, SourceKind, VaultError, VaultSession,
-    ERROR_CHANGED, ERROR_NO_SPACE, STRICT_PASSPHRASE_MIN_LEN,
+    DownloadStatus, LibraryFilter, LibraryRow, MediaItem, PlaybackWatch, RgbaImage,
+    SessionLockPrefs, SourceKind, VaultError, VaultSession, ERROR_CHANGED, ERROR_NO_SPACE,
+    STRICT_PASSPHRASE_MIN_LEN,
 };
 
 use crate::ipc_bridge::{IpcRemote, SyncSummary};
@@ -29,10 +30,7 @@ use crate::viewport_state::LocalViewports;
 /// Background Connect Tato / catalog sync events (Android `SYNC_CHANGED` parity).
 enum ConnectEvent {
     /// Pages committed to the vault — UI may refresh the grid now.
-    Progress {
-        channels: usize,
-        media: usize,
-    },
+    Progress { channels: usize, media: usize },
     Done {
         requested_from: SourceKind,
         result: gallery_core::Result<SyncSummary>,
@@ -89,11 +87,15 @@ struct GridPage {
     scope: MediaScope,
     query: String,
     videos_only: bool,
+    filter_key: String,
     total: usize,
     first: usize,
     items: Vec<MediaItem>,
+    rows: Vec<LibraryRow>,
     tile_pitch: f32,
 }
+
+const SELECT_LIMIT: usize = 1000;
 
 pub struct GalleryApp {
     destination: Destination,
@@ -162,6 +164,13 @@ pub struct GalleryApp {
     /// Cache keys currently painted — never evict these from GPU textures.
     thumb_retain: HashSet<String>,
     playback_checkpoint: Instant,
+    selected: Vec<MediaItem>,
+    select_anchor: Option<usize>,
+    focus_index: Option<usize>,
+    playback_watch: PlaybackWatch,
+    watch_started: Instant,
+    viewed_queued: bool,
+    last_grid_cols: usize,
 }
 
 impl GalleryApp {
@@ -231,6 +240,13 @@ impl GalleryApp {
             thumb_order: VecDeque::new(),
             thumb_retain: HashSet::new(),
             playback_checkpoint: Instant::now(),
+            selected: Vec::new(),
+            select_anchor: None,
+            focus_index: None,
+            playback_watch: PlaybackWatch::default(),
+            watch_started: Instant::now(),
+            viewed_queued: false,
+            last_grid_cols: 4,
         }
     }
 }
@@ -523,6 +539,19 @@ impl GalleryApp {
             self.overlay = Overlay::None;
             self.settings_phrase.clear();
             self.settings_phrase_confirm.clear();
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && matches!(self.overlay, Overlay::None)
+            && !self.selected.is_empty()
+        {
+            self.clear_selection();
+        }
+        if matches!(self.overlay, Overlay::None)
+            && matches!(
+                self.destination,
+                Destination::Library | Destination::Saved | Destination::Downloads
+            )
+        {
+            self.handle_grid_keys(ctx);
         }
         let rect = ctx.screen_rect();
         let wide = rect.width() >= RAIL_MIN_WIDTH && rect.height() >= RAIL_MIN_HEIGHT;
@@ -1031,7 +1060,11 @@ impl GalleryApp {
         }
         ui.add_space(12.);
         let view = self.viewports.view(self.source, Destination::Library);
-        if count == 0 && view.search.trim().is_empty() && !view.videos_only {
+        if count == 0
+            && view.search.trim().is_empty()
+            && view.filter.active_count() == 0
+            && !view.videos_only
+        {
             if self.connect_rx.is_some() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(48.);
@@ -1072,6 +1105,7 @@ impl GalleryApp {
         } else {
             self.media_grid(ui, MediaScope::Library);
         }
+        self.selection_bar(ui);
     }
 
     fn media_grid(&mut self, ui: &mut egui::Ui, scope: MediaScope) {
@@ -1091,9 +1125,18 @@ impl GalleryApp {
             return;
         }
         let view = self.viewports.view(self.source, dest);
+        let filter = {
+            let mut filter = view.filter.clone();
+            filter.query = view.search.clone();
+            if view.videos_only && filter.type_filter == 0 {
+                filter.type_filter = 2;
+            }
+            filter
+        };
         let gap = 6.;
         let width = ui.available_width().floor().max(60.);
         let cols = ((width + gap) / 164.).floor().max(1.) as usize;
+        self.last_grid_cols = cols;
         let side = ((width - gap * (cols - 1) as f32) / cols as f32).max(1.);
         let pitch = side + gap;
         let Some(grid) = self.grid.as_mut() else {
@@ -1105,13 +1148,7 @@ impl GalleryApp {
             if view.anchor_id > 0 {
                 let position = session
                     .catalog()
-                    .media_position(
-                        scope,
-                        &grid.query,
-                        grid.videos_only,
-                        view.anchor_channel,
-                        view.anchor_id,
-                    )
+                    .library_position(scope, &filter, view.anchor_channel, view.anchor_id)
                     .ok()
                     .flatten()
                     .unwrap_or(view.list_position);
@@ -1121,6 +1158,7 @@ impl GalleryApp {
             grid.tile_pitch = pitch;
         }
         let mut open = None;
+        let mut select_click: Option<(usize, MediaItem, bool, bool)> = None;
         let mut needed_thumbs: Vec<MediaItem> = Vec::new();
         let mut visible_keys = HashSet::new();
         let mut painted_end = 0usize;
@@ -1140,16 +1178,16 @@ impl GalleryApp {
                 if start < grid.first || end > grid.first + grid.items.len() {
                     let first = start / 128 * 128;
                     let limit = (end - first).max(128);
-                    match session.catalog().query_media(
+                    match session.catalog().query_library(
                         scope,
-                        &grid.query,
-                        grid.videos_only,
+                        &filter,
                         limit as i64,
                         first as i64,
                     ) {
-                        Ok(items) => {
+                        Ok(rows) => {
                             grid.first = first;
-                            grid.items = items;
+                            grid.items = rows.iter().map(|row| row.item.clone()).collect();
+                            grid.rows = rows;
                         }
                         Err(error) => {
                             query_error = Some(error);
@@ -1159,9 +1197,17 @@ impl GalleryApp {
                 }
                 let first = start.saturating_sub(grid.first).min(grid.items.len());
                 let last = end.saturating_sub(grid.first).min(grid.items.len());
+                let mut tile_index = first;
                 for row in grid.items[first..last].chunks(cols) {
                     ui.horizontal(|ui| {
                         for item in row {
+                            let index = grid.first + tile_index;
+                            tile_index += 1;
+                            let mark = grid.rows.get(tile_index.saturating_sub(1)).cloned();
+                            let selected = self
+                                .selected
+                                .iter()
+                                .any(|chosen| chosen.cache_key() == item.cache_key());
                             let (rect, response) =
                                 ui.allocate_exact_size(Vec2::splat(side), Sense::click());
                             if !ui.is_rect_visible(rect) {
@@ -1179,8 +1225,7 @@ impl GalleryApp {
                             visible_keys.insert(key.clone());
                             if self.thumb_textures.contains_key(&key) {
                                 // Touch LRU via fields only — avoid &mut self while grid is borrowed.
-                                if let Some(pos) = self.thumb_order.iter().position(|k| k == &key)
-                                {
+                                if let Some(pos) = self.thumb_order.iter().position(|k| k == &key) {
                                     self.thumb_order.remove(pos);
                                     self.thumb_order.push_back(key.clone());
                                 }
@@ -1222,6 +1267,42 @@ impl GalleryApp {
                                         color(theme::MUTED),
                                     );
                                 }
+                            }
+                            if selected {
+                                p.rect_filled(rect, 8., Color32::from_black_alpha(90));
+                                let badge =
+                                    egui::Rect::from_center_size(rect.center(), Vec2::splat(28.));
+                                p.circle_filled(badge.center(), 14., color(theme::ACCENT));
+                                draw(p, Icon::Check, badge.center(), 14., color(theme::ON_ACCENT));
+                            }
+                            if mark.as_ref().is_some_and(LibraryRow::show_viewed_mark) {
+                                let seen = egui::Rect::from_min_size(
+                                    rect.min + Vec2::splat(8.),
+                                    egui::vec2(58., 20.),
+                                );
+                                p.rect_filled(seen, 4., Color32::from_black_alpha(200));
+                                p.text(
+                                    seen.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Viewed",
+                                    egui::FontId::proportional(11.),
+                                    color(theme::TEXT),
+                                );
+                            }
+                            if let Some(mark) = mark.as_ref().filter(|row| row.in_progress()) {
+                                let bar = egui::Rect::from_min_max(
+                                    rect.left_bottom() + egui::vec2(0., -3.),
+                                    rect.right_bottom(),
+                                );
+                                p.rect_filled(bar, 0., Color32::from_black_alpha(120));
+                                let fill = egui::Rect::from_min_size(
+                                    bar.min,
+                                    egui::vec2(
+                                        bar.width() * f32::from(mark.progress_percent()) / 100.,
+                                        bar.height(),
+                                    ),
+                                );
+                                p.rect_filled(fill, 0., color(theme::ACCENT));
                             }
                             if item.is_video() {
                                 let time = if item.duration > 0 {
@@ -1290,7 +1371,16 @@ impl GalleryApp {
                                 );
                             }
                             if response.clicked() {
-                                open = Some(item.clone());
+                                let mods = ui.input(|i| i.modifiers);
+                                select_click = Some((
+                                    index,
+                                    item.clone(),
+                                    mods.ctrl || mods.command,
+                                    mods.shift,
+                                ));
+                            }
+                            if response.secondary_clicked() {
+                                select_click = Some((index, item.clone(), true, false));
                             }
                             response.on_hover_text(format!(
                                 "{} · {}",
@@ -1342,10 +1432,20 @@ impl GalleryApp {
         self.media_jobs
             .retain_thumbnails(&visible_keys, &nearby_keys);
         self.thumb_retain = visible_keys;
-        if let Some(item) = open {
+        if let Some((index, item, toggle, range)) = select_click {
+            if range || toggle || !self.selected.is_empty() {
+                self.apply_select_click(index, item, range);
+            } else {
+                self.focus_index = Some(index);
+                self.open_viewer(ui.ctx(), item);
+            }
+        } else if let Some(item) = open {
             self.open_viewer(ui.ctx(), item);
         } else {
             self.prefetch_thumbs(ui.ctx(), needed_thumbs);
+        }
+        if matches!(scope, MediaScope::Saved | MediaScope::Offline) {
+            self.selection_bar(ui);
         }
     }
 
@@ -1399,11 +1499,19 @@ impl GalleryApp {
         ui.add_space(8.);
         let view = self.viewports.view_mut(self.source, Destination::Library);
         ui.horizontal(|ui| {
-            let label = if view.videos_only {
-                "Videos"
+            let active = view.filter.active_count();
+            let label_owned = if view.filter.videos_only() || view.videos_only {
+                if active > 1 {
+                    format!("Videos · {active}")
+                } else {
+                    "Videos".into()
+                }
+            } else if active > 0 {
+                format!("Filters · {active}")
             } else {
-                "Filters"
+                "Filters".into()
             };
+            let label = label_owned.as_str();
             let text = ui.painter().layout_no_wrap(
                 label.into(),
                 egui::FontId::proportional(15.),
@@ -1462,8 +1570,33 @@ impl GalleryApp {
                     view.reset_position();
                 }
             }
-            if tool(ui, Icon::Tune, label, view.videos_only, false).clicked() {
+            if tool(
+                ui,
+                Icon::Tune,
+                label,
+                view.filter.active_count() > 0 || view.videos_only,
+                false,
+            )
+            .clicked()
+            {
                 self.overlay = Overlay::Filters;
+            }
+        });
+        ui.horizontal(|ui| {
+            if quiet_button(
+                ui,
+                if self.selected.is_empty() {
+                    "Select"
+                } else {
+                    "Selecting"
+                },
+            )
+            .clicked()
+            {
+                let index = self.focus_index.unwrap_or(0);
+                if let Some(item) = self.item_at(index) {
+                    self.apply_select_click(index, item, false);
+                }
             }
         });
     }
@@ -1799,42 +1932,163 @@ impl GalleryApp {
     }
 
     fn filters_panel(&mut self, ui: &mut egui::Ui) {
-        self.directory_header(ui, "Filters", self.source.label());
-        let view = self.viewports.view_mut(self.source, Destination::Library);
-        ui.label(RichText::new("Media type").size(16.));
-        ui.add_space(8.);
-        ui.horizontal(|ui| {
-            for (value, label) in [(false, "All media"), (true, "Videos only")] {
-                let selected = view.videos_only == value;
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(label).size(15.).color(color(if selected {
-                                theme::ACCENT
-                            } else {
-                                theme::TEXT
-                            })),
-                        )
-                        .selected(selected)
-                        .fill(color(if selected {
-                            theme::SELECTED
-                        } else {
-                            theme::SURFACE_RAISED
-                        }))
-                        .min_size(egui::vec2(124., TOUCH))
-                        .rounding(18.),
-                    )
-                    .clicked()
-                {
-                    view.videos_only = value;
-                    view.reset_position();
+        self.directory_header(ui, "Filter and sort", self.source.label());
+        let mut reset = false;
+        let mut done = false;
+        {
+            let view = self.viewports.view_mut(self.source, Destination::Library);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                filter_combo(
+                    ui,
+                    "File type",
+                    &mut view.filter.type_filter,
+                    &[(0, "All files"), (1, "Images"), (2, "Videos")],
+                );
+                filter_combo(
+                    ui,
+                    "Sort order",
+                    &mut view.filter.sort,
+                    &[
+                        (0, "Newest first"),
+                        (1, "Oldest first"),
+                        (2, "Largest first"),
+                        (3, "Smallest first"),
+                        (4, "Longest videos first"),
+                        (5, "Name · A–Z"),
+                        (6, "Last opened"),
+                    ],
+                );
+                filter_combo(
+                    ui,
+                    "Archive",
+                    &mut view.filter.archive,
+                    &[
+                        (0, "Library"),
+                        (1, "Archived only"),
+                        (2, "Include archived"),
+                    ],
+                );
+                filter_combo(
+                    ui,
+                    "Watch status",
+                    &mut view.filter.watched,
+                    &[(0, "All"), (1, "Unwatched videos"), (2, "Watched videos")],
+                );
+                filter_combo(
+                    ui,
+                    "Availability",
+                    &mut view.filter.availability,
+                    &[(0, "All"), (1, "Saved offline"), (2, "Not saved")],
+                );
+                ui.checkbox(&mut view.filter.duplicates, "Duplicates only");
+                ui.add_space(8.);
+                ui.label(RichText::new("Date").size(14.).color(color(theme::MUTED)));
+                ui.horizontal_wrapped(|ui| {
+                    if quiet_button(ui, "Any time").clicked() {
+                        apply_date_preset(&mut view.filter, 0);
+                    }
+                    if quiet_button(ui, "Last 7 days").clicked() {
+                        apply_date_preset(&mut view.filter, 1);
+                    }
+                    if quiet_button(ui, "Last 30 days").clicked() {
+                        apply_date_preset(&mut view.filter, 2);
+                    }
+                    if quiet_button(ui, "This year").clicked() {
+                        apply_date_preset(&mut view.filter, 3);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("From");
+                    ui.add(egui::DragValue::new(&mut view.filter.from).speed(3600));
+                    ui.label("Until");
+                    ui.add(egui::DragValue::new(&mut view.filter.until).speed(3600));
+                });
+                ui.label(
+                    RichText::new("Date values are unix seconds, matching Android.")
+                        .size(12.)
+                        .color(color(theme::MUTED)),
+                );
+                filter_combo(
+                    ui,
+                    "Orientation",
+                    &mut view.filter.shape,
+                    &[(0, "Any"), (1, "Landscape"), (2, "Portrait"), (3, "Square")],
+                );
+                filter_combo(
+                    ui,
+                    "Format",
+                    &mut view.filter.format,
+                    &[
+                        (0, "Any"),
+                        (1, "JPEG"),
+                        (2, "PNG"),
+                        (3, "WebP"),
+                        (4, "GIF"),
+                        (5, "MP4"),
+                        (6, "WebM"),
+                        (7, "MKV"),
+                    ],
+                );
+                ui.label(
+                    RichText::new("Size (MiB)")
+                        .size(14.)
+                        .color(color(theme::MUTED)),
+                );
+                let mut min_mib = view.filter.min_bytes / 1_048_576;
+                let mut max_mib = view.filter.max_bytes / 1_048_576;
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut min_mib)
+                            .prefix("Min ")
+                            .range(0..=1_000_000),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut max_mib)
+                            .prefix("Max ")
+                            .range(0..=1_000_000),
+                    );
+                });
+                view.filter.min_bytes = min_mib.saturating_mul(1_048_576);
+                view.filter.max_bytes = max_mib.saturating_mul(1_048_576);
+                ui.label(
+                    RichText::new("Duration (seconds)")
+                        .size(14.)
+                        .color(color(theme::MUTED)),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut view.filter.min_seconds).prefix("Min "));
+                    ui.add(egui::DragValue::new(&mut view.filter.max_seconds).prefix("Max "));
+                });
+                if let Err(error) = view.filter.check() {
+                    ui.label(RichText::new(error.to_string()).color(color(theme::MUTED)));
                 }
+                view.videos_only = view.filter.videos_only();
+            });
+        }
+        ui.add_space(16.);
+        ui.horizontal(|ui| {
+            if quiet_button(ui, "Reset").clicked() {
+                reset = true;
+            }
+            if accent_button(ui, "Done", egui::vec2(120., TOUCH)).clicked() {
+                done = true;
             }
         });
-        ui.add_space(22.);
-        if accent_button(ui, "Done", egui::vec2(120., TOUCH)).clicked() {
-            self.overlay = Overlay::None;
-            self.persist_active_viewport();
+        if reset {
+            let view = self.viewports.view_mut(self.source, Destination::Library);
+            view.filter = LibraryFilter::default();
+            view.videos_only = false;
+            view.reset_position();
+        }
+        if done {
+            let view = self.viewports.view_mut(self.source, Destination::Library);
+            if view.filter.check().is_ok() {
+                view.reset_position();
+                self.overlay = Overlay::None;
+                self.persist_active_viewport();
+            } else {
+                self.toast = "Review the ranges and filters.".into();
+            }
         }
     }
 
@@ -1980,32 +2234,40 @@ impl GalleryApp {
         self.toast.clear();
     }
 
+    fn current_filter(&self) -> LibraryFilter {
+        let view = self.viewports.view(self.source, self.destination);
+        let mut filter = view.filter.clone();
+        filter.query = view.search.clone();
+        if view.videos_only && filter.type_filter == 0 {
+            filter.type_filter = 2;
+        }
+        filter
+    }
+
     fn prepare_grid(&mut self, scope: MediaScope) -> usize {
         let view = self.viewports.view(self.source, self.destination);
+        let filter = self.current_filter();
+        let filter_key = filter.key();
         if let Some(grid) = &self.grid {
-            if grid.scope == scope
-                && grid.query == view.search
-                && grid.videos_only == view.videos_only
-            {
+            if grid.scope == scope && grid.filter_key == filter_key {
                 return grid.total;
             }
         }
         let Some(session) = self.session.as_ref() else {
             return 0;
         };
-        match session
-            .catalog()
-            .count_media(scope, &view.search, view.videos_only)
-        {
+        match session.catalog().count_library(scope, &filter) {
             Ok(total) => {
                 let total = total.max(0) as usize;
                 self.grid = Some(GridPage {
                     scope,
                     query: view.search,
-                    videos_only: view.videos_only,
+                    videos_only: filter.videos_only(),
+                    filter_key,
                     total,
                     first: 0,
                     items: Vec::new(),
+                    rows: Vec::new(),
                     tile_pitch: 0.,
                 });
                 total
@@ -2235,6 +2497,17 @@ impl GalleryApp {
         self.toast.clear();
         self.viewer_texture = None;
         self.viewer_note.clear();
+        if let Some(session) = self.session.as_ref() {
+            let _ = session.catalog().mark_opened(&item);
+        }
+        self.playback_watch = PlaybackWatch::default();
+        self.watch_started = Instant::now();
+        self.viewed_queued = item.is_video()
+            && self
+                .session
+                .as_ref()
+                .and_then(|session| session.catalog().library_row(&item).ok().flatten())
+                .is_some_and(|row| row.viewed);
         self.video_start_ms = self
             .session
             .as_ref()
@@ -2243,6 +2516,7 @@ impl GalleryApp {
         self.video_pts_ms = self.video_start_ms;
         self.playback_checkpoint = Instant::now();
         self.video_duration_ms = u64::from(item.duration).saturating_mul(1000);
+        self.playback_watch.duration(self.video_duration_ms);
         self.video_playing = item.is_video();
         self.video_buffering = item.is_video();
         self.video_ended = false;
@@ -2286,6 +2560,7 @@ impl GalleryApp {
         self.video_start_ms = target_ms;
         self.video_ended = false;
         self.video_buffering = true;
+        self.playback_watch.reset_sample();
         self.media_jobs.seek_video(target_ms);
     }
 
@@ -2309,9 +2584,12 @@ impl GalleryApp {
     fn save_playback(&self) {
         if let (Some(session), Some(item)) = (&self.session, &self.viewer_item) {
             if item.is_video() && self.video_duration_ms > 0 && self.viewer_texture.is_some() {
-                let position =
-                    (!self.video_ended && self.video_pts_ms > 0).then_some(self.video_pts_ms);
-                let _ = session.catalog().save_playback_position(item, position);
+                let _ = session.catalog().save_playback(
+                    item,
+                    self.video_pts_ms,
+                    self.video_duration_ms,
+                    self.video_ended,
+                );
             }
         }
     }
@@ -2329,6 +2607,9 @@ impl GalleryApp {
         self.video_buffering = false;
         self.video_ended = false;
         self.video_drag_ms = None;
+        self.playback_watch = PlaybackWatch::default();
+        self.viewed_queued = false;
+        self.grid = None;
         // The grid reads its per-source scroll offset when the viewer closes.
     }
 
@@ -2342,23 +2623,26 @@ impl GalleryApp {
             self.grid = None;
             return;
         };
+        let mut filter = view.filter.clone();
+        filter.query = view.search.clone();
+        if view.videos_only && filter.type_filter == 0 {
+            filter.type_filter = 2;
+        }
         let Ok(total) = session
             .catalog()
-            .count_media(MediaScope::Library, &view.search, view.videos_only)
+            .count_library(MediaScope::Library, &filter)
         else {
             self.grid = None;
             return;
         };
         let total = total.max(0) as usize;
         if let Some(grid) = self.grid.as_mut() {
-            if grid.scope == MediaScope::Library
-                && grid.query == view.search
-                && grid.videos_only == view.videos_only
-            {
+            if grid.scope == MediaScope::Library && grid.filter_key == filter.key() {
                 grid.total = total;
                 // Rows from another channel can change the order inside this
                 // window. Re-query them while retaining textures and scroll.
                 grid.items.clear();
+                grid.rows.clear();
                 return;
             }
         }
@@ -2452,6 +2736,19 @@ impl GalleryApp {
                     }
                     self.video_buffering = update.buffering;
                     self.video_ended = update.ended;
+                    self.playback_watch.duration(self.video_duration_ms);
+                    if !self.viewed_queued
+                        && self.playback_watch.sample(
+                            self.watch_started.elapsed().as_millis() as u64,
+                            self.video_pts_ms,
+                            self.video_playing && !self.video_buffering,
+                        )
+                    {
+                        if let (Some(session), Some(item)) = (&self.session, &self.viewer_item) {
+                            let _ = session.catalog().mark_viewed(item, true);
+                            self.viewed_queued = true;
+                        }
+                    }
                     if update.ended {
                         let was_playing = self.video_playing;
                         self.video_playing = false;
@@ -2585,6 +2882,9 @@ impl GalleryApp {
         self.video_buffering = false;
         self.video_ended = false;
         self.video_drag_ms = None;
+        self.clear_selection();
+        self.playback_watch = PlaybackWatch::default();
+        self.viewed_queued = false;
         let strict = VaultSession::strict_enabled(&self.vault_root);
         self.status = if strict {
             "Vault locked. Enter strict passphrase to unlock. There is no recovery.".into()
@@ -2814,6 +3114,249 @@ impl GalleryApp {
         self.send_download(command);
     }
 
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.select_anchor = None;
+    }
+
+    fn grid_scope(&self) -> Option<MediaScope> {
+        match self.destination {
+            Destination::Library => Some(MediaScope::Library),
+            Destination::Saved => Some(MediaScope::Saved),
+            Destination::Downloads if self.offline_tab => Some(MediaScope::Offline),
+            _ => None,
+        }
+    }
+
+    fn item_at(&self, index: usize) -> Option<MediaItem> {
+        if let Some(grid) = self.grid.as_ref() {
+            if let Some(item) = index
+                .checked_sub(grid.first)
+                .and_then(|offset| grid.items.get(offset))
+            {
+                return Some(item.clone());
+            }
+        }
+        let scope = self.grid_scope()?;
+        let session = self.session.as_ref()?;
+        session
+            .catalog()
+            .query_library(scope, &self.current_filter(), 1, index as i64)
+            .ok()
+            .and_then(|rows| rows.into_iter().next().map(|row| row.item))
+    }
+
+    fn apply_select_click(&mut self, index: usize, item: MediaItem, range: bool) {
+        self.focus_index = Some(index);
+        if range {
+            if let Some(anchor) = self.select_anchor {
+                let (start, end) = if anchor <= index {
+                    (anchor, index)
+                } else {
+                    (index, anchor)
+                };
+                for at in start..=end {
+                    if self.selected.len() >= SELECT_LIMIT {
+                        self.toast = format!("Select up to {SELECT_LIMIT} items.");
+                        break;
+                    }
+                    if let Some(next) = self.item_at(at) {
+                        if !self
+                            .selected
+                            .iter()
+                            .any(|chosen| chosen.cache_key() == next.cache_key())
+                        {
+                            self.selected.push(next);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(pos) = self
+            .selected
+            .iter()
+            .position(|chosen| chosen.cache_key() == item.cache_key())
+        {
+            self.selected.remove(pos);
+        } else if self.selected.len() >= SELECT_LIMIT {
+            self.toast = format!("Select up to {SELECT_LIMIT} items.");
+            return;
+        } else {
+            self.selected.push(item);
+        }
+        self.select_anchor = Some(index);
+    }
+
+    fn select_all_visible(&mut self) {
+        let Some(scope) = self.grid_scope() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        match session
+            .catalog()
+            .query_library(scope, &self.current_filter(), SELECT_LIMIT as i64, 0)
+        {
+            Ok(rows) => {
+                self.selected = rows.into_iter().map(|row| row.item).collect();
+                self.select_anchor = self.selected.first().map(|_| 0);
+                self.toast = if self.selected.len() == SELECT_LIMIT {
+                    format!("Selected the first {SELECT_LIMIT} items.")
+                } else {
+                    format!("Selected {} items.", self.selected.len())
+                };
+            }
+            Err(error) => self.toast = format!("Could not select items: {error}"),
+        }
+    }
+
+    fn download_selected(&mut self) {
+        let items = self.selected.clone();
+        if items.is_empty() {
+            return;
+        }
+        for item in items {
+            self.enqueue_offline(item);
+        }
+        self.toast = format!(
+            "Queued {} item(s) for offline download.",
+            self.selected.len()
+        );
+        self.clear_selection();
+        self.refresh_counts();
+        self.refresh_download_rows();
+    }
+
+    fn mark_selected_viewed(&mut self) {
+        let items = self.selected.clone();
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        for item in &items {
+            let _ = session.catalog().mark_opened(item);
+            if item.is_video() {
+                let _ = session.catalog().mark_viewed(item, true);
+            }
+        }
+        self.grid = None;
+        self.toast = format!("Marked {} item(s) as viewed.", items.len());
+    }
+
+    fn favorite_selected(&mut self) {
+        let items = self.selected.clone();
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        for item in &items {
+            let _ = session.catalog().set_favorite(item, true);
+        }
+        self.grid = None;
+        self.refresh_counts();
+        self.toast = format!("Saved {} item(s).", items.len());
+    }
+
+    fn archive_selected(&mut self) {
+        let items = self.selected.clone();
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        for item in &items {
+            let _ = session.catalog().set_archived(item, true);
+        }
+        self.clear_selection();
+        self.grid = None;
+        self.refresh_counts();
+        self.toast = format!("Archived {} item(s).", items.len());
+    }
+
+    fn selection_bar(&mut self, ui: &mut egui::Ui) {
+        if self.selected.is_empty() {
+            return;
+        }
+        ui.add_space(8.);
+        Frame::none()
+            .fill(color(theme::SURFACE_RAISED))
+            .inner_margin(Margin::symmetric(12., 8.))
+            .rounding(12.)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} selected", self.selected.len()))
+                            .size(15.)
+                            .color(color(theme::TEXT)),
+                    );
+                    if accent_button(ui, "Download", egui::vec2(110., TOUCH)).clicked() {
+                        self.download_selected();
+                    }
+                    if quiet_button(ui, "Favorite").clicked() {
+                        self.favorite_selected();
+                    }
+                    if quiet_button(ui, "Mark viewed").clicked() {
+                        self.mark_selected_viewed();
+                    }
+                    if quiet_button(ui, "Archive").clicked() {
+                        self.archive_selected();
+                    }
+                    if quiet_button(ui, "Select all").clicked() {
+                        self.select_all_visible();
+                    }
+                    if quiet_button(ui, "Clear").clicked() {
+                        self.clear_selection();
+                    }
+                });
+            });
+    }
+
+    fn handle_grid_keys(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let total = self.grid.as_ref().map(|grid| grid.total).unwrap_or(0);
+        if total == 0 {
+            return;
+        }
+        let cols = self.last_grid_cols.max(1);
+        if ctx.input(|i| i.modifiers.command || i.modifiers.ctrl)
+            && ctx.input(|i| i.key_pressed(egui::Key::A))
+        {
+            self.select_all_visible();
+            return;
+        }
+        let mut focus = self.focus_index.unwrap_or(0).min(total - 1);
+        let mut moved = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            focus = (focus + 1).min(total - 1);
+            moved = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            focus = focus.saturating_sub(1);
+            moved = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            focus = (focus + cols).min(total - 1);
+            moved = true;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            focus = focus.saturating_sub(cols);
+            moved = true;
+        }
+        if moved {
+            self.focus_index = Some(focus);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            if let Some(item) = self.item_at(self.focus_index.unwrap_or(focus)) {
+                self.apply_select_click(self.focus_index.unwrap_or(focus), item, false);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some(item) = self.item_at(self.focus_index.unwrap_or(focus)) {
+                self.open_viewer(ctx, item);
+            }
+        }
+    }
+
     fn run_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Browse => self.switch_destination(ctx, Destination::Library),
@@ -2830,6 +3373,7 @@ impl GalleryApp {
             Action::ClearSearch => {
                 let view = self.viewports.view_mut(self.source, Destination::Library);
                 view.videos_only = false;
+                view.filter = LibraryFilter::default();
                 view.reset_position();
                 view.search.clear();
             }
@@ -3175,6 +3719,53 @@ fn accent_button(ui: &mut egui::Ui, label: &str, min: Vec2) -> egui::Response {
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn filter_combo(ui: &mut egui::Ui, label: &str, value: &mut i32, options: &[(i32, &str)]) {
+    let selected = options
+        .iter()
+        .find(|(choice, _)| *choice == *value)
+        .map(|(_, name)| *name)
+        .unwrap_or("Any");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(14.).color(color(theme::MUTED)));
+        egui::ComboBox::from_id_salt(label)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for (choice, name) in options {
+                    ui.selectable_value(value, *choice, *name);
+                }
+            });
+    });
+    ui.add_space(6.);
+}
+
+fn apply_date_preset(filter: &mut LibraryFilter, preset: i32) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let day = now - now.rem_euclid(86_400);
+    match preset {
+        0 => {
+            filter.from = 0;
+            filter.until = 0;
+        }
+        1 => {
+            filter.from = day.saturating_sub(6 * 86_400);
+            filter.until = day + 86_400;
+        }
+        2 => {
+            filter.from = day.saturating_sub(29 * 86_400);
+            filter.until = day + 86_400;
+        }
+        3 => {
+            // Approximate year start as 365-day window ending tomorrow; close enough for comfort filters.
+            filter.from = day.saturating_sub(364 * 86_400);
+            filter.until = day + 86_400;
+        }
+        _ => {}
+    }
+}
+
 fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(label).size(14.0).color(color(theme::MUTED)))
@@ -3431,6 +4022,17 @@ mod presentation_tests {
         let grid = app.grid.as_mut().unwrap();
         grid.tile_pitch = 100.;
         grid.items.push(item.clone());
+        grid.rows.push(LibraryRow {
+            item: item.clone(),
+            viewed: false,
+            favorite: false,
+            later: false,
+            archived: false,
+            opened: false,
+            position_ms: 0,
+            duration_ms: 0,
+            completed: false,
+        });
         item.id = 2;
         item.date = 2;
         app.session

@@ -1386,6 +1386,7 @@ dependencies = [
  "egui",
  "gallery-core",
  "gallery-ipc",
+ "serde_json",
 ]
 
 [[package]]

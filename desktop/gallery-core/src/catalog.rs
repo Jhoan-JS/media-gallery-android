@@ -15,9 +15,11 @@ use rusqlite::{
 use crate::crypto::MasterKey;
 use crate::download::{enqueue_now_ms, DownloadRow, DownloadStatus};
 use crate::error::{Result, VaultError};
+use crate::library_filter::{playback_resume, LibraryFilter, LibraryRow};
 use crate::media::{local_mime, MediaItem};
 use crate::source::SourceKind;
 use crate::viewport::{desktop_key, Viewport};
+use rusqlite::types::Value;
 
 /// Open SQLCipher database holding channels / media / downloads / viewport state.
 pub struct Catalog {
@@ -238,6 +240,9 @@ impl Catalog {
         self.ensure_column("channels", "scan_cursor", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("channels", "scan_floor", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("channels", "scan_top", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("media_state", "viewed", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("media_state", "opened_at", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("media_state", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
@@ -392,32 +397,111 @@ impl Catalog {
         self.count_scope(MediaScope::Offline)
     }
 
-    fn collection_filter(scope: MediaScope) -> String {
+    fn library_from(scope: MediaScope) -> String {
         format!(
-            "{} AND {}
-             AND (m.mime LIKE 'video/%' OR (NOT ?2 AND m.mime LIKE 'image/%'))
-             AND (?3='' OR gallery_contains(m.name, ?3))",
+            " FROM media m
+             LEFT JOIN media_state s ON s.channel=m.channel AND s.id=m.id AND s.revision=m.revision
+             WHERE {} AND {}",
             Self::tato_media_filter(),
             Self::scope_filter(scope),
         )
     }
 
+    fn push_library_filter(sql: &mut String, args: &mut Vec<Value>, filter: &LibraryFilter) {
+        sql.push_str(" AND (m.mime LIKE 'video/%' OR m.mime LIKE 'image/%')");
+        match filter.type_filter {
+            1 => sql.push_str(" AND m.mime LIKE 'image/%'"),
+            2 => sql.push_str(" AND m.mime LIKE 'video/%'"),
+            _ => {}
+        }
+        match filter.availability {
+            1 => sql.push_str(" AND m.offline=1"),
+            2 => sql.push_str(" AND m.offline=0"),
+            _ => {}
+        }
+        if filter.archive < 2 {
+            if filter.archive == 0 {
+                sql.push_str(" AND COALESCE(s.archived,0)=0");
+            } else {
+                sql.push_str(" AND COALESCE(s.archived,0)=1");
+            }
+        }
+        if filter.from > 0 {
+            sql.push_str(" AND m.date>=?");
+            args.push(Value::Integer(filter.from));
+        }
+        if filter.until > 0 {
+            sql.push_str(" AND m.date<?");
+            args.push(Value::Integer(filter.until));
+        }
+        if filter.min_bytes > 0 {
+            sql.push_str(" AND m.size>=?");
+            args.push(Value::Integer(filter.min_bytes));
+        }
+        if filter.max_bytes > 0 {
+            sql.push_str(" AND m.size<=?");
+            args.push(Value::Integer(filter.max_bytes));
+        }
+        if filter.min_seconds > 0 {
+            sql.push_str(" AND m.duration>=?");
+            args.push(Value::Integer(filter.min_seconds));
+        }
+        if filter.max_seconds > 0 {
+            sql.push_str(" AND m.mime LIKE 'video/%' AND m.duration<=?");
+            args.push(Value::Integer(filter.max_seconds));
+        }
+        if filter.watched > 0 {
+            sql.push_str(" AND m.mime LIKE 'video/%' AND ");
+            if filter.watched == 1 {
+                sql.push_str("COALESCE(s.viewed,0)=0");
+            } else {
+                sql.push_str("COALESCE(s.viewed,0)=1");
+            }
+        }
+        match filter.shape {
+            1 => sql.push_str(" AND m.width>0 AND m.height>0 AND m.width>m.height"),
+            2 => sql.push_str(" AND m.width>0 AND m.height>0 AND m.width<m.height"),
+            3 => sql.push_str(" AND m.width>0 AND m.height>0 AND m.width=m.height"),
+            _ => {}
+        }
+        if filter.format > 0 {
+            sql.push_str(" AND m.mime=?");
+            args.push(Value::Text(filter.mime().into()));
+        }
+        if filter.duplicates {
+            sql.push_str(
+                " AND m.content_key<>'' AND m.content_key IN (
+                    SELECT content_key FROM media WHERE content_key<>''
+                    GROUP BY content_key HAVING count(*)>1)",
+            );
+        }
+        let query = filter.query.trim().to_lowercase();
+        if !query.is_empty() {
+            sql.push_str(" AND gallery_contains(m.name, ?)");
+            args.push(Value::Text(query));
+        }
+    }
+
+    fn library_args(&self, filter: &LibraryFilter) -> Result<(String, Vec<Value>)> {
+        filter.check()?;
+        let mut sql = String::new();
+        let mut args = vec![Value::Integer(i64::from(
+            self.source == Some(SourceKind::Tato),
+        ))];
+        Self::push_library_filter(&mut sql, &mut args, filter);
+        Ok((sql, args))
+    }
+
     pub fn count_media(&self, scope: MediaScope, query: &str, videos_only: bool) -> Result<i64> {
+        self.count_library(scope, &LibraryFilter::from_legacy(query, videos_only))
+    }
+
+    pub fn count_library(&self, scope: MediaScope, filter: &LibraryFilter) -> Result<i64> {
         self.check_unlocked()?;
-        let sql = format!(
-            "SELECT count(*) FROM media m WHERE {}",
-            Self::collection_filter(scope)
-        );
+        let (predicate, args) = self.library_args(filter)?;
+        let sql = format!("SELECT count(*){}{}", Self::library_from(scope), predicate);
         self.conn
-            .query_row(
-                &sql,
-                params![
-                    self.source == Some(SourceKind::Tato),
-                    videos_only,
-                    query.trim().to_lowercase()
-                ],
-                |row| row.get(0),
-            )
+            .query_row(&sql, rusqlite::params_from_iter(args), |row| row.get(0))
             .map_err(VaultError::catalog)
     }
 
@@ -429,25 +513,38 @@ impl Catalog {
         channel: i64,
         id: i64,
     ) -> Result<Option<i64>> {
+        self.library_position(
+            scope,
+            &LibraryFilter::from_legacy(query, videos_only),
+            channel,
+            id,
+        )
+    }
+
+    pub fn library_position(
+        &self,
+        scope: MediaScope,
+        filter: &LibraryFilter,
+        channel: i64,
+        id: i64,
+    ) -> Result<Option<i64>> {
         self.check_unlocked()?;
+        let (predicate, mut args) = self.library_args(filter)?;
         let sql = format!(
-            "WITH matching AS (SELECT m.date,m.id,m.channel FROM media m WHERE {})
-             SELECT (SELECT count(*) FROM matching WHERE (date,id,channel) > (target.date,target.id,target.channel))
-             FROM matching target WHERE target.channel=?4 AND target.id=?5",
-            Self::collection_filter(scope),
+            "WITH matching AS (
+                SELECT m.channel, m.id,
+                       ROW_NUMBER() OVER (ORDER BY {}) - 1 AS pos
+                {}{}
+             )
+             SELECT pos FROM matching WHERE channel=? AND id=?",
+            filter.order_sql(),
+            Self::library_from(scope),
+            predicate,
         );
+        args.push(Value::Integer(channel));
+        args.push(Value::Integer(id));
         self.conn
-            .query_row(
-                &sql,
-                params![
-                    self.source == Some(SourceKind::Tato),
-                    videos_only,
-                    query.trim().to_lowercase(),
-                    channel,
-                    id
-                ],
-                |row| row.get(0),
-            )
+            .query_row(&sql, rusqlite::params_from_iter(args), |row| row.get(0))
             .optional()
             .map_err(VaultError::catalog)
     }
@@ -461,32 +558,49 @@ impl Catalog {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<MediaItem>> {
+        Ok(self
+            .query_library(
+                scope,
+                &LibraryFilter::from_legacy(query, videos_only),
+                limit,
+                offset,
+            )?
+            .into_iter()
+            .map(|row| row.item)
+            .collect())
+    }
+
+    pub fn query_library(
+        &self,
+        scope: MediaScope,
+        filter: &LibraryFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<LibraryRow>> {
         self.check_unlocked()?;
         if limit <= 0 || offset < 0 {
             return Ok(Vec::new());
         }
+        let (predicate, mut args) = self.library_args(filter)?;
         let sql = format!(
-            "SELECT m.id,m.channel,m.name,m.mime,m.size,m.date,m.width,m.height,m.duration,m.revision,m.content_key
-             FROM media m
-             WHERE {}
-             ORDER BY m.date DESC, m.id DESC, m.channel DESC LIMIT ?4 OFFSET ?5",
-            Self::collection_filter(scope),
+            "SELECT m.id,m.channel,m.name,m.mime,m.size,m.date,m.width,m.height,m.duration,m.revision,m.content_key,
+                    COALESCE(s.viewed,0), COALESCE(s.favorite,0), COALESCE(s.later,0),
+                    COALESCE(s.archived,0), COALESCE(s.opened_at,0),
+                    COALESCE(s.position_ms,0), COALESCE(s.duration_ms,0), COALESCE(s.completed,0)
+             {}{}
+             ORDER BY {} LIMIT ? OFFSET ?",
+            Self::library_from(scope),
+            predicate,
+            filter.order_sql(),
         );
+        args.push(Value::Integer(limit));
+        args.push(Value::Integer(offset));
         let mut stmt = self
             .conn
             .prepare_cached(&sql)
             .map_err(VaultError::catalog)?;
         let rows = stmt
-            .query_map(
-                params![
-                    self.source == Some(SourceKind::Tato),
-                    videos_only,
-                    query.trim().to_lowercase(),
-                    limit,
-                    offset
-                ],
-                map_media_row,
-            )
+            .query_map(rusqlite::params_from_iter(args), map_library_row)
             .map_err(VaultError::catalog)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(VaultError::catalog)
@@ -520,10 +634,37 @@ impl Catalog {
 
     pub fn playback_position(&self, item: &MediaItem) -> Result<Option<u64>> {
         self.check_unlocked()?;
-        self.conn.query_row(
-            "SELECT position_ms FROM media_state WHERE channel=?1 AND id=?2 AND revision=?3 AND position_ms>0",
-            params![item.channel, item.id, item.revision], |row| row.get::<_, u64>(0)
-        ).optional().map_err(VaultError::catalog)
+        let row = self
+            .conn
+            .query_row(
+                "SELECT position_ms, duration_ms, completed FROM media_state
+                 WHERE channel=?1 AND id=?2 AND revision=?3",
+                params![item.channel, item.id, item.revision],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u64,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(VaultError::catalog)?;
+        Ok(row.and_then(|(position, duration, completed)| {
+            let duration = if duration > 0 {
+                duration
+            } else {
+                u64::from(item.duration).saturating_mul(1000)
+            };
+            let resume = if duration > 0 {
+                playback_resume(position, duration, completed)
+            } else if completed {
+                0
+            } else {
+                position
+            };
+            (resume > 0).then_some(resume)
+        }))
     }
 
     pub fn save_playback_position(&self, item: &MediaItem, position: Option<u64>) -> Result<()> {
@@ -537,6 +678,135 @@ impl Catalog {
             params![item.channel, item.id, item.revision, position.unwrap_or(0).min(i64::MAX as u64) as i64, now_ms()],
         ).map_err(VaultError::catalog)?;
         Ok(())
+    }
+
+    pub fn save_playback(
+        &self,
+        item: &MediaItem,
+        position_ms: u64,
+        duration_ms: u64,
+        completed: bool,
+    ) -> Result<()> {
+        self.check_unlocked()?;
+        let stored = if completed {
+            0
+        } else {
+            crate::library_filter::playback_checkpoint(position_ms, duration_ms)
+        };
+        self.conn
+            .execute(
+                "INSERT INTO media_state(channel,id,revision,position_ms,duration_ms,completed,updated)
+                 SELECT channel,id,revision,?4,?5,?6,?7 FROM media WHERE channel=?1 AND id=?2 AND revision=?3
+                 ON CONFLICT(channel,id) DO UPDATE SET revision=excluded.revision,
+                     position_ms=excluded.position_ms, duration_ms=excluded.duration_ms,
+                     completed=excluded.completed,
+                     favorite=CASE WHEN media_state.revision=excluded.revision THEN media_state.favorite ELSE 0 END,
+                     viewed=CASE WHEN media_state.revision=excluded.revision THEN media_state.viewed ELSE 0 END,
+                     opened_at=CASE WHEN media_state.revision=excluded.revision THEN media_state.opened_at ELSE 0 END,
+                     archived=CASE WHEN media_state.revision=excluded.revision THEN media_state.archived ELSE 0 END,
+                     later=CASE WHEN media_state.revision=excluded.revision THEN media_state.later ELSE 0 END,
+                     updated=excluded.updated",
+                params![
+                    item.channel,
+                    item.id,
+                    item.revision,
+                    stored.min(i64::MAX as u64) as i64,
+                    duration_ms.min(i64::MAX as u64) as i64,
+                    completed as i64,
+                    now_ms()
+                ],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn mark_opened(&self, item: &MediaItem) -> Result<()> {
+        self.check_unlocked()?;
+        self.conn
+            .execute(
+                "INSERT INTO media_state(channel,id,revision,opened_at,updated)
+                 SELECT channel,id,revision,?4,?4 FROM media WHERE channel=?1 AND id=?2 AND revision=?3
+                 ON CONFLICT(channel,id) DO UPDATE SET revision=excluded.revision,
+                     opened_at=excluded.opened_at,
+                     viewed=CASE WHEN media_state.revision=excluded.revision THEN media_state.viewed ELSE 0 END,
+                     favorite=CASE WHEN media_state.revision=excluded.revision THEN media_state.favorite ELSE 0 END,
+                     updated=excluded.updated",
+                params![item.channel, item.id, item.revision, now_ms()],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn mark_viewed(&self, item: &MediaItem, viewed: bool) -> Result<()> {
+        self.check_unlocked()?;
+        if viewed && !item.is_video() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO media_state(channel,id,revision,viewed,updated)
+                 SELECT channel,id,revision,?4,?5 FROM media WHERE channel=?1 AND id=?2 AND revision=?3
+                 ON CONFLICT(channel,id) DO UPDATE SET revision=excluded.revision, viewed=excluded.viewed,
+                     favorite=CASE WHEN media_state.revision=excluded.revision THEN media_state.favorite ELSE 0 END,
+                     updated=excluded.updated",
+                params![item.channel, item.id, item.revision, viewed as i64, now_ms()],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn set_archived(&self, item: &MediaItem, archived: bool) -> Result<()> {
+        self.check_unlocked()?;
+        self.conn
+            .execute(
+                "INSERT INTO media_state(channel,id,revision,archived,updated)
+                 SELECT channel,id,revision,?4,?5 FROM media WHERE channel=?1 AND id=?2 AND revision=?3
+                 ON CONFLICT(channel,id) DO UPDATE SET revision=excluded.revision, archived=excluded.archived,
+                     favorite=CASE WHEN media_state.revision=excluded.revision THEN media_state.favorite ELSE 0 END,
+                     updated=excluded.updated",
+                params![
+                    item.channel,
+                    item.id,
+                    item.revision,
+                    archived as i64,
+                    now_ms()
+                ],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn set_later(&self, item: &MediaItem, later: bool) -> Result<()> {
+        self.check_unlocked()?;
+        self.conn
+            .execute(
+                "INSERT INTO media_state(channel,id,revision,later,updated)
+                 SELECT channel,id,revision,?4,?5 FROM media WHERE channel=?1 AND id=?2 AND revision=?3
+                 ON CONFLICT(channel,id) DO UPDATE SET revision=excluded.revision, later=excluded.later,
+                     favorite=CASE WHEN media_state.revision=excluded.revision THEN media_state.favorite ELSE 0 END,
+                     updated=excluded.updated",
+                params![item.channel, item.id, item.revision, later as i64, now_ms()],
+            )
+            .map_err(VaultError::catalog)?;
+        Ok(())
+    }
+
+    pub fn library_row(&self, item: &MediaItem) -> Result<Option<LibraryRow>> {
+        self.check_unlocked()?;
+        self.conn
+            .query_row(
+                "SELECT m.id,m.channel,m.name,m.mime,m.size,m.date,m.width,m.height,m.duration,m.revision,m.content_key,
+                        COALESCE(s.viewed,0), COALESCE(s.favorite,0), COALESCE(s.later,0),
+                        COALESCE(s.archived,0), COALESCE(s.opened_at,0),
+                        COALESCE(s.position_ms,0), COALESCE(s.duration_ms,0), COALESCE(s.completed,0)
+                 FROM media m
+                 LEFT JOIN media_state s ON s.channel=m.channel AND s.id=m.id AND s.revision=m.revision
+                 WHERE m.channel=?1 AND m.id=?2 AND m.revision=?3",
+                params![item.channel, item.id, item.revision],
+                map_library_row,
+            )
+            .optional()
+            .map_err(VaultError::catalog)
     }
 
     /// The display identity is stored locally and checked before using an existing library.
@@ -1334,6 +1604,27 @@ impl Catalog {
     }
 }
 
+fn map_library_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRow> {
+    let item = map_media_row(row)?;
+    let duration_ms = row.get::<_, i64>(17)?.max(0) as u64;
+    let duration_ms = if duration_ms > 0 {
+        duration_ms
+    } else {
+        u64::from(item.duration).saturating_mul(1000)
+    };
+    Ok(LibraryRow {
+        viewed: row.get::<_, i64>(11)? != 0,
+        favorite: row.get::<_, i64>(12)? != 0,
+        later: row.get::<_, i64>(13)? != 0,
+        archived: row.get::<_, i64>(14)? != 0,
+        opened: row.get::<_, i64>(15)? > 0,
+        position_ms: row.get::<_, i64>(16)?.max(0) as u64,
+        duration_ms,
+        completed: row.get::<_, i64>(18)? != 0,
+        item,
+    })
+}
+
 fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
     Ok(MediaItem {
         id: row.get(0)?,
@@ -1475,7 +1766,10 @@ mod parity_tests {
                 .unwrap(),
             vec![sought.clone()]
         );
-        assert_eq!(catalog.playback_position(&sought).unwrap(), Some(1500));
+        // Resume starts only after 3 s, matching Android PlaybackProgress.
+        assert_eq!(catalog.playback_position(&sought).unwrap(), None);
+        catalog.save_playback_position(&sought, Some(4000)).unwrap();
+        assert_eq!(catalog.playback_position(&sought).unwrap(), Some(4000));
         let stale = sought.clone();
         sought.revision = "revision-2".into();
         catalog.upsert_media(&sought).unwrap();
@@ -1485,6 +1779,101 @@ mod parity_tests {
         assert_eq!(catalog.playback_position(&sought).unwrap(), None);
         assert_eq!(catalog.offline_count().unwrap(), 0);
         assert_eq!(catalog.favorite_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn library_filters_viewed_and_progress_use_synthetic_rows() {
+        let catalog = temporary_catalog();
+        catalog.bind_tato_account("account-a").unwrap();
+        let channel = catalog.ensure_channel("tato9", "Channel 9").unwrap();
+        let video = MediaItem {
+            id: 1,
+            channel,
+            name: "clip.mp4".into(),
+            mime: "video/mp4".into(),
+            size: 2_000_000,
+            date: 1_700_000_000,
+            width: 1920,
+            height: 1080,
+            duration: 60,
+            revision: "r1".into(),
+            content_key: "aa".into(),
+        };
+        let image = MediaItem {
+            id: 2,
+            name: "still.jpg".into(),
+            mime: "image/jpeg".into(),
+            size: 40_000,
+            date: 1_700_000_100,
+            width: 800,
+            height: 1200,
+            duration: 0,
+            content_key: "bb".into(),
+            ..video.clone()
+        };
+        let twin = MediaItem {
+            id: 3,
+            name: "twin.jpg".into(),
+            content_key: "bb".into(),
+            date: 1_700_000_200,
+            ..image.clone()
+        };
+        catalog.upsert_media(&video).unwrap();
+        catalog.upsert_media(&image).unwrap();
+        catalog.upsert_media(&twin).unwrap();
+
+        let mut images = LibraryFilter::default();
+        images.type_filter = 1;
+        assert_eq!(
+            catalog.count_library(MediaScope::Library, &images).unwrap(),
+            2
+        );
+
+        catalog.mark_opened(&image).unwrap();
+        catalog.mark_viewed(&video, true).unwrap();
+        catalog
+            .save_playback(&video, 15_000, 60_000, false)
+            .unwrap();
+        let mut watched = LibraryFilter::default();
+        watched.watched = 2;
+        let rows = catalog
+            .query_library(MediaScope::Library, &watched, 10, 0)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].viewed);
+        assert!(rows[0].in_progress());
+        assert_eq!(rows[0].progress_percent(), 25);
+
+        let mut dupes = LibraryFilter::default();
+        dupes.duplicates = true;
+        assert_eq!(
+            catalog.count_library(MediaScope::Library, &dupes).unwrap(),
+            2
+        );
+
+        catalog.set_archived(&twin, true).unwrap();
+        assert_eq!(
+            catalog
+                .count_library(MediaScope::Library, &LibraryFilter::default())
+                .unwrap(),
+            2
+        );
+
+        let mut by_name = LibraryFilter::default();
+        by_name.sort = 5;
+        let names: Vec<_> = catalog
+            .query_library(MediaScope::Library, &by_name, 10, 0)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.item.name)
+            .collect();
+        assert_eq!(names, vec!["clip.mp4".to_string(), "still.jpg".to_string()]);
+        assert_eq!(
+            catalog
+                .library_position(MediaScope::Library, &by_name, channel, 2)
+                .unwrap(),
+            Some(1)
+        );
     }
 
     #[test]
