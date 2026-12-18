@@ -7,94 +7,171 @@ use types::{DialogItem, EntityName};
 
 type Dialogs = (Vec<DialogItem>, Vec<EntityName>);
 
+enum DialogError {
+    Boundary(&'static str),
+    Invalid(&'static str),
+}
+
 pub fn decode_dialogs(raw: &[u8], account: &str) -> Result<Dialogs, String> {
-    if let Some(dialogs) = read_dialog_tables(raw, account) {
-        return dialogs;
-    }
+    let stage = match read_dialog_tables(raw, account) {
+        Ok(dialogs) => return Ok(dialogs),
+        Err(DialogError::Invalid(error)) => return Err(error.into()),
+        Err(DialogError::Boundary(stage)) => stage,
+    };
     match types::parse_dialogs_full(raw) {
+        Ok((dialogs, entities)) => {
+            let routes = routes_for_dialogs(&dialogs, entities, account)
+                .map_err(|error| format!("{error} [{stage}]"))?;
+            Ok((dialogs, routes))
+        }
         Err(error) if error.starts_with("failed to locate chats vector") => Err(format!(
-            "{error}; could not verify the dialog entity tables"
+            "{error}; could not verify the dialog entity tables [{stage}]"
         )),
-        result => result,
+        Err(error) => Err(error),
     }
 }
 
-fn read_dialog_tables(raw: &[u8], account: &str) -> Option<Result<Dialogs, String>> {
+fn read_dialog_tables(raw: &[u8], account: &str) -> Result<Dialogs, DialogError> {
+    const HEADER: DialogError = DialogError::Boundary("dialog-envelope");
     let mut r = TLReader::new(raw);
-    match r.ctor().ok()? {
+    match r.ctor().map_err(|_| HEADER)? {
         types::C_MESSAGES_DIALOGS => {}
         types::C_MESSAGES_DIALOGS_SLICE => {
-            r.uint().ok()?;
+            r.uint().map_err(|_| HEADER)?;
         }
-        _ => return None,
+        _ => return Err(HEADER),
     }
-    if r.ctor().ok()? != types::C_VECTOR || raw.len() % 4 != 0 {
-        return None;
+    if r.ctor().map_err(|_| HEADER)? != types::C_VECTOR || raw.len() % 4 != 0 {
+        return Err(HEADER);
     }
-    let count = r.uint().ok()? as usize;
-    let (dialogs, messages_start) = read_dialog_headers(raw, r.pos, count)?;
+    let count = r.uint().map_err(|_| HEADER)? as usize;
+    let (dialogs, end_of_headers) =
+        read_dialog_headers(raw, r.pos, count).ok_or(DialogError::Boundary("dialog-headers"))?;
 
-    // The trailing vectors carry their own lengths. Never look for access
-    // hashes in the messages: their bodies can contain the same constructors.
-    let tail = &raw[messages_start + 8..];
-    let (users_start, users) = tail_vector(tail, is_user)?;
-    let (chats_start, chats) = tail_vector(&tail[..users_start], is_chat)?;
-    if word(raw, messages_start + 4)? == 0 && chats_start != 0 {
-        return None;
+    // A Message subtype does not affect the trailing entity tables. Check for
+    // a plausible message vector boundary and keep message bodies opaque.
+    let tail = &raw[end_of_headers..];
+    let users = tail_vectors(tail, is_user)?;
+    if users.is_empty() {
+        return Err(DialogError::Boundary("users-vector"));
     }
-
-    Some(resolve_dialogs(
-        dialogs,
-        account,
-        [
-            (&tail[chats_start..users_start], chats),
-            (&tail[users_start..], users),
-        ],
-    ))
-}
-
-fn resolve_dialogs(
-    dialogs: Vec<DialogItem>,
-    account: &str,
-    tables: [(&[u8], Vec<usize>); 2],
-) -> Result<Dialogs, String> {
-    let mut entities = HashMap::new();
-    for (body, offsets) in tables {
-        let mut end = body.len();
-        for start in offsets {
-            let record = &body[start..end];
-            end = start;
-            let entity = read_entity(record).ok_or("invalid entry in the dialog entity tables")?;
-            if entities.insert((entity.ptype, entity.id), entity).is_some() {
-                return Err("duplicate peer in the dialog entity tables".into());
+    let mut found: Option<Vec<EntityName>> = None;
+    let mut failure = DialogError::Boundary("chats-vector");
+    for users in users {
+        let chat_region = &tail[..users.start];
+        for chats in tail_vectors(chat_region, is_chat)? {
+            if !has_message_vector(&chat_region[..chats.start]) {
+                if matches!(failure, DialogError::Boundary(_)) {
+                    failure = DialogError::Boundary("messages-vector");
+                }
+                continue;
+            }
+            let tables = [
+                (&chat_region[chats.start..], &chats),
+                (&tail[users.start..], &users),
+            ];
+            match resolve_dialogs(&dialogs, account, tables) {
+                Ok(entities) => {
+                    if let Some(first) = &found {
+                        if !same_entities(first, &entities) {
+                            return Err(DialogError::Invalid("ambiguous dialog entity tables"));
+                        }
+                    } else {
+                        found = Some(entities);
+                    }
+                }
+                Err(error) => failure = DialogError::Invalid(error),
             }
         }
     }
+    found.map(|entities| (dialogs, entities)).ok_or(failure)
+}
 
+fn same_entities(a: &[EntityName], b: &[EntityName]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            (left.ptype, left.id, left.access_hash, &left.name)
+                == (right.ptype, right.id, right.access_hash, &right.name)
+        })
+}
+
+fn has_message_vector(raw: &[u8]) -> bool {
+    (0..raw.len()).step_by(4).any(|start| {
+        let Some(count) = word(raw, start + 4) else {
+            return false;
+        };
+        if word(raw, start) != Some(types::C_VECTOR) {
+            return false;
+        }
+        let remaining = raw.len() - start - 8;
+        if count == 0 {
+            return remaining == 0;
+        }
+        count as usize <= remaining / 4 && word(raw, start + 8).is_some_and(is_message)
+    })
+}
+
+fn resolve_dialogs(
+    dialogs: &[DialogItem],
+    account: &str,
+    tables: [(&[u8], &EntityVector); 2],
+) -> Result<Vec<EntityName>, &'static str> {
+    let mut entities = Vec::new();
+    for (body, table) in tables {
+        let mut end = body.len();
+        for &start in &table.offsets {
+            let record = &body[start..end];
+            end = start;
+            entities.push(read_entity(record).ok_or("invalid entry in the dialog entity tables")?);
+        }
+    }
+
+    routes_for_dialogs(dialogs, entities, account)
+}
+
+fn routes_for_dialogs(
+    dialogs: &[DialogItem],
+    entities: Vec<EntityName>,
+    account: &str,
+) -> Result<Vec<EntityName>, &'static str> {
+    let mut by_peer = HashMap::new();
+    for entity in entities {
+        if by_peer.insert((entity.ptype, entity.id), entity).is_some() {
+            return Err("duplicate peer in the dialog entity tables");
+        }
+    }
     let self_id = account
         .strip_prefix("tato:user_")
         .and_then(|id| id.parse::<u32>().ok());
     let mut relevant = Vec::with_capacity(dialogs.len());
-    for dialog in &dialogs {
+    let mut peers = HashSet::new();
+    for dialog in dialogs {
+        if dialog.peer_id == 0
+            || !matches!(dialog.ptype, "chat" | "channel" | "user")
+            || !peers.insert((dialog.ptype, dialog.peer_id))
+        {
+            return Err("invalid or duplicate dialog peer");
+        }
         let is_self = dialog.ptype == "user" && self_id == Some(dialog.peer_id);
-        let entity = match entities.remove(&(dialog.ptype, dialog.peer_id)) {
+        let entity = match by_peer.remove(&(dialog.ptype, dialog.peer_id)) {
             Some(entity) => entity,
             None if is_self => continue, // inputPeerSelf needs no entity entry or hash.
-            None => return Err("dialog has no matching peer in the entity tables".into()),
+            None => return Err("dialog has no matching peer in the entity tables"),
         };
         if entity.access_hash == 0 && dialog.ptype != "chat" && !is_self {
-            return Err("dialog peer has no routing hash".into());
+            return Err("dialog peer has no routing hash");
         }
         relevant.push(entity);
     }
-    Ok((dialogs, relevant))
+    Ok(relevant)
 }
 
 fn read_dialog_headers(raw: &[u8], start: usize, count: usize) -> Option<(Vec<DialogItem>, usize)> {
     let mut items = Vec::new();
     let mut peers = HashSet::new();
     let mut pos = start;
-    while let Some(ctor) = word(raw, pos) {
+    while items.len() < count {
+        let ctor = word(raw, pos)?;
         if matches!(ctor, types::C_DIALOG | types::C_DIALOG_V2) {
             let mut r = TLReader::new(&raw[pos..]);
             r.ctor().ok()?;
@@ -111,7 +188,7 @@ fn read_dialog_headers(raw: &[u8], start: usize, count: usize) -> Option<(Vec<Di
             r.uint().ok()?; // read outbox max ID
             let unread = r.uint().ok()?;
             let mentions = r.uint().ok()?;
-            if items.len() == count || peer_id == 0 || !peers.insert((ptype, peer_id)) {
+            if peer_id == 0 || !peers.insert((ptype, peer_id)) {
                 return None;
             }
             items.push(DialogItem {
@@ -124,53 +201,63 @@ fn read_dialog_headers(raw: &[u8], start: usize, count: usize) -> Option<(Vec<Di
             pos += r.pos;
             continue;
         }
-        if ctor == types::C_VECTOR {
-            let messages = word(raw, pos + 4)?;
-            let next = word(raw, pos + 8)?;
-            let looks_like_messages = if messages == 0 {
-                next == types::C_VECTOR
-            } else {
-                matches!(
-                    next,
-                    types::C_MESSAGE | types::C_MESSAGE_V2 | types::C_MESSAGE_EMPTY
-                )
-            };
-            if looks_like_messages {
-                return (items.len() == count).then_some((items, pos));
-            }
-        }
-        if pos == start && count != 0 {
+        if pos == start {
             return None;
+        }
+        // If the declared dialog count hasn't been satisfied at an identifiable
+        // messages vector, never scan into its message bodies for more dialogs.
+        if ctor == types::C_VECTOR {
+            let size = word(raw, pos + 4)?;
+            let first = word(raw, pos + 8)?;
+            if (size == 0 && first == types::C_VECTOR) || (size != 0 && is_message(first)) {
+                return None;
+            }
         }
         pos += 4;
     }
-    None
+    Some((items, pos))
 }
 
-/// Find a vector ending at `raw.len()` by matching its declared count to the
-/// recognized record starts in that suffix. Variable entity tails are opaque.
-/// Ambiguous candidates and unrecognized record layouts fail closed.
-fn tail_vector(raw: &[u8], is_record: fn(u32) -> bool) -> Option<(usize, Vec<usize>)> {
+fn is_message(ctor: u32) -> bool {
+    // The pinned schema lists this separately from the legacy C_MESSAGE_V2.
+    const MESSAGE_SERVICE: u32 = 0x9E19A1F6;
+    matches!(
+        ctor,
+        types::C_MESSAGE | types::C_MESSAGE_V2 | types::C_MESSAGE_EMPTY | MESSAGE_SERVICE
+    )
+}
+
+struct EntityVector {
+    start: usize,
+    offsets: Vec<usize>,
+}
+
+/// Match suffix vectors to their own declared counts. A nested marker can
+/// produce multiple candidates; only verified, agreeing routes are accepted.
+fn tail_vectors(raw: &[u8], is_record: fn(u32) -> bool) -> Result<Vec<EntityVector>, DialogError> {
+    const MAX_CANDIDATES: usize = 8;
     let mut offsets = Vec::new();
-    let mut found = None;
+    let mut found = Vec::new();
     for offset in (0..raw.len()).step_by(4).rev() {
-        let ctor = word(raw, offset)?;
+        let Some(ctor) = word(raw, offset) else {
+            break;
+        };
         if is_record(ctor) {
             offsets.push(offset);
         } else if ctor == types::C_VECTOR && word(raw, offset + 4) == Some(offsets.len() as u32) {
             let first = offsets.last().copied().unwrap_or(raw.len());
             if first == offset + 8 {
-                if found.is_some() {
-                    return None;
+                if found.len() == MAX_CANDIDATES {
+                    return Err(DialogError::Invalid("ambiguous dialog entity tables"));
                 }
-                found = Some((offset, offsets.clone()));
+                found.push(EntityVector {
+                    start: offset,
+                    offsets: offsets.iter().map(|start| start - offset).collect(),
+                });
             }
         }
     }
-    found.map(|(start, offsets)| {
-        let relative = offsets.into_iter().map(|offset| offset - start).collect();
-        (start, relative)
-    })
+    Ok(found)
 }
 
 fn is_chat(ctor: u32) -> bool {
@@ -300,6 +387,81 @@ mod tests {
             assert_eq!(entity.id, n as u32 + 1);
             assert_eq!(entity.access_hash, n as u64 + 1001);
         }
+    }
+
+    #[test]
+    fn service_message_does_not_hide_the_trailing_dialog_tables() {
+        let peers: Vec<_> = (1..=10).map(|id| (types::C_PEER_CHANNEL, id)).collect();
+        let mut w = envelope(types::C_MESSAGES_DIALOGS, &peers);
+        let service = tatotalk_cli::schema::find_ctor("messageService").unwrap();
+        assert_eq!(service, 0x9E19A1F6);
+        w.ctor(types::C_VECTOR).int(1).ctor(service).int(0);
+        w.ctor(types::C_VECTOR).int(11);
+        for id in 1..=11 {
+            chat(
+                &mut w,
+                types::C_CHANNEL,
+                id,
+                1000 + u64::from(id),
+                "Synthetic channel",
+            );
+        }
+        w.ctor(types::C_VECTOR).int(0);
+        let raw = w.build();
+        assert!(matches!(types::parse_dialogs_full(&raw), Err(error)
+            if error == "failed to locate chats vector (expected 10 chat/channel)"));
+        let (items, entities) = decode_dialogs(&raw, "tato:user_99").unwrap();
+        assert_eq!(items.len(), 10);
+        assert_eq!(entities.len(), 10);
+        assert_eq!(entities.last().unwrap().access_hash, 1010);
+
+        let issue = decode_dialogs(&raw[..raw.len() - 8], "tato:user_99").unwrap_err();
+        assert!(issue.ends_with("[users-vector]"));
+    }
+
+    #[test]
+    fn nested_entity_vector_is_rejected_as_a_candidate_when_it_lacks_a_dialog_route() {
+        let mut w = envelope(
+            types::C_MESSAGES_DIALOGS,
+            &[
+                (types::C_PEER_CHANNEL, 7),
+                (types::C_PEER_USER, 8),
+                (types::C_PEER_USER, 9),
+            ],
+        );
+        w.ctor(types::C_VECTOR).int(0);
+        w.ctor(types::C_VECTOR).int(2);
+        chat(&mut w, types::C_CHANNEL, 7, 1234, "Synthetic channel");
+        chat(&mut w, types::C_CHANNEL, 99, 4321, "Extra channel");
+        w.ctor(types::C_VECTOR).int(2);
+        w.ctor(types::C_USER).int(1).uint(8).ulong(5678);
+        // A vector-shaped sequence in the opaque tail of the first user.
+        w.ctor(types::C_VECTOR).int(1);
+        w.ctor(types::C_USER).int(1).uint(9).ulong(8765);
+        let (_, entities) = decode_dialogs(&w.build(), "tato:user_99").unwrap();
+        let keys: Vec<_> = entities
+            .iter()
+            .map(|e| (e.ptype, e.id, e.access_hash))
+            .collect();
+        assert_eq!(
+            keys,
+            [("channel", 7, 1234), ("user", 8, 5678), ("user", 9, 8765)]
+        );
+    }
+
+    #[test]
+    fn legacy_parser_success_cannot_hide_an_unroutable_dialog() {
+        let mut w = envelope(types::C_MESSAGES_DIALOGS, &[(types::C_PEER_CHANNEL, 7)]);
+        w.ctor(types::C_VECTOR).int(0);
+        w.ctor(types::C_VECTOR).int(1);
+        chat(&mut w, types::C_CHANNEL, 8, 1234, "Unrelated channel");
+        // No terminal users vector, so only the pinned parser finds a table.
+        let raw = w.build();
+        assert!(types::parse_dialogs_full(&raw).is_ok());
+        assert_eq!(
+            decode_dialogs(&raw, "tato:user_99").unwrap_err(),
+            "dialog has no matching peer in the entity tables [users-vector]"
+        );
     }
 
     #[test]
