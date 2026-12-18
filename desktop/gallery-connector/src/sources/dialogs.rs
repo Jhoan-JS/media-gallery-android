@@ -12,9 +12,37 @@ enum DialogError {
     Invalid(&'static str),
 }
 
+enum DialogTables {
+    Verified(Dialogs),
+    OpaqueMessages(Dialogs),
+}
+
+enum MessageVector {
+    Known,
+    Opaque,
+    Invalid,
+}
+
 pub fn decode_dialogs(raw: &[u8], account: &str) -> Result<Dialogs, String> {
     let stage = match read_dialog_tables(raw, account) {
-        Ok(dialogs) => return Ok(dialogs),
+        Ok(DialogTables::Verified(dialogs)) => return Ok(dialogs),
+        Ok(DialogTables::OpaqueMessages((dialogs, mut routes))) => {
+            let (legacy_dialogs, legacy_entities) = types::parse_dialogs_full(raw)
+                .map_err(|_| "could not corroborate dialog headers [messages-vector]")?;
+            if !same_dialog_headers(&dialogs, &legacy_dialogs) {
+                return Err("disagreeing dialog headers [messages-vector]".into());
+            }
+            // A bounded terminal table and the legacy reader must agree on
+            // each individual route. Titles come from the terminal table.
+            let legacy_routes = routes_for_dialogs(&dialogs, legacy_entities, account)
+                .map_err(|error| format!("{error} [messages-vector]"))?;
+            let legacy: HashMap<_, _> = legacy_routes
+                .into_iter()
+                .map(|e| ((e.ptype, e.id), e.access_hash))
+                .collect();
+            routes.retain(|route| legacy.get(&(route.ptype, route.id)) == Some(&route.access_hash));
+            return Ok((dialogs, routes));
+        }
         Err(DialogError::Invalid(error)) => return Err(error.into()),
         Err(DialogError::Boundary(stage)) => stage,
     };
@@ -37,7 +65,14 @@ pub fn decode_dialogs(raw: &[u8], account: &str) -> Result<Dialogs, String> {
     }
 }
 
-fn read_dialog_tables(raw: &[u8], account: &str) -> Result<Dialogs, DialogError> {
+fn same_dialog_headers(primary: &[DialogItem], alternate: &[DialogItem]) -> bool {
+    primary.len() == alternate.len()
+        && primary.iter().zip(alternate).all(|(a, b)| {
+            (a.ptype, a.peer_id, a.top_message) == (b.ptype, b.peer_id, b.top_message)
+        })
+}
+
+fn read_dialog_tables(raw: &[u8], account: &str) -> Result<DialogTables, DialogError> {
     const HEADER: DialogError = DialogError::Boundary("dialog-envelope");
     let mut r = TLReader::new(raw);
     match r.ctor().map_err(|_| HEADER)? {
@@ -51,7 +86,7 @@ fn read_dialog_tables(raw: &[u8], account: &str) -> Result<Dialogs, DialogError>
         return Err(HEADER);
     }
     let count = r.uint().map_err(|_| HEADER)? as usize;
-    let (dialogs, end_of_headers) =
+    let (dialogs, end_of_headers, early_vector) =
         read_dialog_headers(raw, r.pos, count).ok_or(DialogError::Boundary("dialog-headers"))?;
 
     // A Message subtype does not affect the trailing entity tables. Check for
@@ -62,25 +97,54 @@ fn read_dialog_tables(raw: &[u8], account: &str) -> Result<Dialogs, DialogError>
         return Err(DialogError::Boundary("users-vector"));
     }
     let mut candidates = Vec::new();
+    let mut opaque_pairs = 0;
+    let mut opaque_routes = Vec::new();
     let mut failure = DialogError::Boundary("chats-vector");
     for users in users {
         let chat_region = &tail[..users.start];
         for chats in tail_vectors(chat_region, is_chat)? {
-            if !has_message_vector(&chat_region[..chats.start]) {
-                if matches!(failure, DialogError::Boundary(_)) {
-                    failure = DialogError::Boundary("messages-vector");
-                }
-                continue;
-            }
             let tables = [
                 (&chat_region[chats.start..], &chats),
                 (&tail[users.start..], &users),
             ];
+            let prefix = &chat_region[..chats.start];
+            let messages = message_vector(prefix);
+            if !matches!(messages, MessageVector::Known) {
+                if matches!(failure, DialogError::Boundary(_)) {
+                    failure = DialogError::Boundary("messages-vector");
+                }
+                if matches!(messages, MessageVector::Opaque) {
+                    opaque_pairs += 1;
+                    if opaque_pairs == 1 {
+                        opaque_routes =
+                            resolve_dialogs(&dialogs, account, tables).unwrap_or_default();
+                    }
+                }
+                continue;
+            }
             match resolve_dialogs(&dialogs, account, tables) {
                 Ok(entities) => candidates.push(entities),
                 Err(error) => failure = DialogError::Invalid(error),
             }
         }
+    }
+    if candidates.is_empty() && matches!(failure, DialogError::Boundary("messages-vector")) {
+        if early_vector {
+            return Err(DialogError::Invalid(
+                "ambiguous dialog headers [messages-vector]",
+            ));
+        }
+        if opaque_pairs == 0 {
+            return Err(DialogError::Invalid(
+                "could not validate the messages vector [messages-vector]",
+            ));
+        }
+        if opaque_pairs > 1 {
+            // Competing table candidates can't supply hashes.
+            // Basic chats and verified self can still use their declared IDs.
+            opaque_routes.clear();
+        }
+        return Ok(DialogTables::OpaqueMessages((dialogs, opaque_routes)));
     }
     let best = candidates
         .iter()
@@ -95,7 +159,7 @@ fn read_dialog_tables(raw: &[u8], account: &str) -> Result<Dialogs, DialogError>
     {
         return Err(DialogError::Invalid("ambiguous dialog entity tables"));
     }
-    Ok((dialogs, routes))
+    Ok(DialogTables::Verified((dialogs, routes)))
 }
 
 fn contains_routes(full: &[EntityName], subset: &[EntityName]) -> bool {
@@ -123,20 +187,49 @@ fn needs_hash(dialog: &DialogItem, account: &str) -> bool {
                 != Some(dialog.peer_id))
 }
 
-fn has_message_vector(raw: &[u8]) -> bool {
-    (0..raw.len()).step_by(4).any(|start| {
-        let Some(count) = word(raw, start + 4) else {
-            return false;
+fn message_vector(raw: &[u8]) -> MessageVector {
+    // A vector-shaped object inside an opaque message body must never upgrade
+    // an unknown outer message vector to the known-message path.
+    let Some(start) = (0..raw.len())
+        .step_by(4)
+        .find(|&offset| word(raw, offset) == Some(types::C_VECTOR))
+    else {
+        return MessageVector::Invalid;
+    };
+    let vector = &raw[start..];
+    let Some(count) = word(vector, 4) else {
+        return MessageVector::Invalid;
+    };
+    if count == 0 {
+        return if vector.len() == 8 {
+            MessageVector::Known
+        } else {
+            MessageVector::Invalid
         };
-        if word(raw, start) != Some(types::C_VECTOR) {
-            return false;
-        }
-        let remaining = raw.len() - start - 8;
-        if count == 0 {
-            return remaining == 0;
-        }
-        count as usize <= remaining / 4 && word(raw, start + 8).is_some_and(is_message)
-    })
+    }
+    if count as usize > (vector.len() - 8) / 4 {
+        return MessageVector::Invalid;
+    }
+    if word(vector, 8).is_some_and(is_message) {
+        MessageVector::Known
+    } else if opaque_vector_at(vector) {
+        MessageVector::Opaque
+    } else {
+        MessageVector::Invalid
+    }
+}
+
+fn opaque_vector_at(raw: &[u8]) -> bool {
+    let (Some(count), Some(first)) = (word(raw, 4), word(raw, 8)) else {
+        return false;
+    };
+    count > 0
+        && count as usize <= (raw.len() - 8) / 4
+        && first != 0
+        && first != types::C_VECTOR
+        && !matches!(first, types::C_DIALOG | types::C_DIALOG_V2)
+        && !is_chat(first)
+        && !is_user(first)
 }
 
 fn resolve_dialogs(
@@ -186,10 +279,15 @@ fn routes_for_dialogs(
     Ok(relevant)
 }
 
-fn read_dialog_headers(raw: &[u8], start: usize, count: usize) -> Option<(Vec<DialogItem>, usize)> {
+fn read_dialog_headers(
+    raw: &[u8],
+    start: usize,
+    count: usize,
+) -> Option<(Vec<DialogItem>, usize, bool)> {
     let mut items = Vec::new();
     let mut peers = HashSet::new();
     let mut pos = start;
+    let mut early_vector = false;
     while items.len() < count {
         let ctor = word(raw, pos)?;
         if matches!(ctor, types::C_DIALOG | types::C_DIALOG_V2) {
@@ -232,10 +330,11 @@ fn read_dialog_headers(raw: &[u8], start: usize, count: usize) -> Option<(Vec<Di
             if (size == 0 && first == types::C_VECTOR) || (size != 0 && is_message(first)) {
                 return None;
             }
+            early_vector |= opaque_vector_at(&raw[pos..]);
         }
         pos += 4;
     }
-    Some((items, pos))
+    Some((items, pos, early_vector))
 }
 
 fn is_message(ctor: u32) -> bool {
@@ -464,11 +563,101 @@ mod tests {
     }
 
     #[test]
-    fn unknown_message_constructor_does_not_enable_unverified_partial_routes() {
+    fn opaque_message_keeps_a_corroborated_partial_route() {
         let raw = reply_with_unlisted_user(0xABCD1234);
+        let (dialogs, routes) = decode_dialogs(&raw, "tato:user_99").unwrap();
+        assert_eq!(dialogs.len(), 2);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(
+            (routes[0].ptype, routes[0].id, routes[0].access_hash),
+            ("channel", 7, 1234)
+        );
+    }
+
+    #[test]
+    fn a_false_chat_table_inside_an_opaque_message_cannot_supply_a_route() {
+        let mut w = envelope(
+            types::C_MESSAGES_DIALOGS,
+            &[
+                (types::C_PEER_CHANNEL, 7),
+                (types::C_PEER_CHAT, 7),
+                (types::C_PEER_USER, 99),
+            ],
+        );
+        w.ctor(types::C_VECTOR).int(1).ctor(0xABCD1234).int(42);
+        w.ctor(types::C_VECTOR).int(1);
+        chat(&mut w, types::C_CHANNEL, 7, 9999, "Message contents");
+        w.ctor(types::C_VECTOR).int(1);
+        chat(&mut w, types::C_CHANNEL, 7, 1234, "Synthetic channel");
+        w.ctor(types::C_VECTOR).int(0);
+        let raw = w.build();
+        let (_, legacy) = types::parse_dialogs_full(&raw).unwrap();
+        assert!(legacy.iter().any(|entry| entry.access_hash == 9999));
+        let (dialogs, routes) = decode_dialogs(&raw, "tato:user_99").unwrap();
+        assert_eq!(dialogs.len(), 3);
+        assert!(routes.is_empty());
+    }
+
+    #[test]
+    fn competing_terminal_tables_do_not_supply_hashes_even_if_legacy_agrees() {
+        let mut w = envelope(
+            types::C_MESSAGES_DIALOGS,
+            &[
+                (types::C_PEER_CHANNEL, 7),
+                (types::C_PEER_CHANNEL, 8),
+                (types::C_PEER_USER, 99),
+            ],
+        );
+        w.ctor(types::C_VECTOR).int(1).ctor(0xABCD1234).int(42);
+        // A known-looking vector within the opaque payload is not the outer vector.
+        w.ctor(types::C_VECTOR)
+            .int(1)
+            .ctor(types::C_MESSAGE_V2)
+            .int(42);
+        w.ctor(types::C_VECTOR).int(2);
+        chat(&mut w, types::C_CHANNEL, 7, 9999, "Message contents");
+        w.ctor(types::C_VECTOR).int(1);
+        chat(&mut w, types::C_CHANNEL, 8, 1234, "Synthetic channel");
+        w.ctor(types::C_VECTOR).int(0);
+        let raw = w.build();
+        let (_, legacy) = types::parse_dialogs_full(&raw).unwrap();
+        assert!(legacy.iter().any(|entry| entry.access_hash == 9999));
+        let (dialogs, routes) = decode_dialogs(&raw, "tato:user_99").unwrap();
+        assert_eq!(dialogs.len(), 3);
+        assert!(routes.is_empty());
+    }
+
+    #[test]
+    fn an_impossible_message_count_or_truncated_tables_do_not_supply_hashes() {
+        let mut raw = reply_with_unlisted_user(0xABCD1234);
+        let messages_count = 4 + 8 + 2 * 36 + 4;
+        raw[messages_count..messages_count + 4].copy_from_slice(&1000_u32.to_le_bytes());
         assert_eq!(
             decode_dialogs(&raw, "tato:user_99").unwrap_err(),
-            "could not verify all dialog routes [messages-vector]"
+            "could not validate the messages vector [messages-vector]"
+        );
+        assert!(decode_dialogs(&raw[..raw.len() - 8], "tato:user_99").is_err());
+    }
+
+    #[test]
+    fn an_inflated_dialog_count_cannot_promote_an_embedded_dialog_header() {
+        let mut w = envelope(types::C_MESSAGES_DIALOGS, &[(types::C_PEER_CHANNEL, 7)]);
+        w.ctor(types::C_VECTOR).int(1).ctor(0xABCD1234).int(42);
+        w.ctor(types::C_DIALOG_V2)
+            .int(0)
+            .ctor(types::C_PEER_CHAT)
+            .uint(7);
+        w.int(42).int(0).int(0).int(0).int(0);
+        w.ctor(types::C_VECTOR).int(1).ctor(0xABCD1234).int(42);
+        w.ctor(types::C_VECTOR).int(1);
+        chat(&mut w, types::C_CHANNEL, 7, 1234, "Synthetic channel");
+        w.ctor(types::C_VECTOR).int(0);
+        let mut raw = w.build();
+        raw[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(types::parse_dialogs_full(&raw).unwrap().0.len(), 2);
+        assert_eq!(
+            decode_dialogs(&raw, "tato:user_99").unwrap_err(),
+            "ambiguous dialog headers [messages-vector]"
         );
     }
 
