@@ -22,6 +22,12 @@ pub fn decode_dialogs(raw: &[u8], account: &str) -> Result<Dialogs, String> {
         Ok((dialogs, entities)) => {
             let routes = routes_for_dialogs(&dialogs, entities, account)
                 .map_err(|error| format!("{error} [{stage}]"))?;
+            if dialogs.iter().any(|dialog| {
+                needs_hash(dialog, account)
+                    && !routes.iter().any(|entity| same_peer(dialog, entity))
+            }) {
+                return Err(format!("could not verify all dialog routes [{stage}]"));
+            }
             Ok((dialogs, routes))
         }
         Err(error) if error.starts_with("failed to locate chats vector") => Err(format!(
@@ -55,7 +61,7 @@ fn read_dialog_tables(raw: &[u8], account: &str) -> Result<Dialogs, DialogError>
     if users.is_empty() {
         return Err(DialogError::Boundary("users-vector"));
     }
-    let mut found: Option<Vec<EntityName>> = None;
+    let mut candidates = Vec::new();
     let mut failure = DialogError::Boundary("chats-vector");
     for users in users {
         let chat_region = &tail[..users.start];
@@ -71,28 +77,50 @@ fn read_dialog_tables(raw: &[u8], account: &str) -> Result<Dialogs, DialogError>
                 (&tail[users.start..], &users),
             ];
             match resolve_dialogs(&dialogs, account, tables) {
-                Ok(entities) => {
-                    if let Some(first) = &found {
-                        if !same_entities(first, &entities) {
-                            return Err(DialogError::Invalid("ambiguous dialog entity tables"));
-                        }
-                    } else {
-                        found = Some(entities);
-                    }
-                }
+                Ok(entities) => candidates.push(entities),
                 Err(error) => failure = DialogError::Invalid(error),
             }
         }
     }
-    found.map(|entities| (dialogs, entities)).ok_or(failure)
+    let best = candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, routes)| routes.len())
+        .map(|(index, _)| index)
+        .ok_or(failure)?;
+    let routes = candidates.swap_remove(best);
+    if candidates
+        .iter()
+        .any(|other| !contains_routes(&routes, other))
+    {
+        return Err(DialogError::Invalid("ambiguous dialog entity tables"));
+    }
+    Ok((dialogs, routes))
 }
 
-fn same_entities(a: &[EntityName], b: &[EntityName]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(left, right)| {
-            (left.ptype, left.id, left.access_hash, &left.name)
-                == (right.ptype, right.id, right.access_hash, &right.name)
+fn contains_routes(full: &[EntityName], subset: &[EntityName]) -> bool {
+    // Both candidates list routes in dialog order. Only prefer a superset that
+    // agrees on every route in the smaller candidate; never combine tables.
+    let mut routes = full.iter();
+    subset.iter().all(|entity| {
+        routes.by_ref().any(|route| {
+            (route.ptype, route.id, route.access_hash, &route.name)
+                == (entity.ptype, entity.id, entity.access_hash, &entity.name)
         })
+    })
+}
+
+fn same_peer(dialog: &DialogItem, entity: &EntityName) -> bool {
+    (dialog.ptype, dialog.peer_id) == (entity.ptype, entity.id)
+}
+
+fn needs_hash(dialog: &DialogItem, account: &str) -> bool {
+    dialog.ptype == "channel"
+        || (dialog.ptype == "user"
+            && account
+                .strip_prefix("tato:user_")
+                .and_then(|id| id.parse().ok())
+                != Some(dialog.peer_id))
 }
 
 fn has_message_vector(raw: &[u8]) -> bool {
@@ -140,9 +168,6 @@ fn routes_for_dialogs(
             return Err("duplicate peer in the dialog entity tables");
         }
     }
-    let self_id = account
-        .strip_prefix("tato:user_")
-        .and_then(|id| id.parse::<u32>().ok());
     let mut relevant = Vec::with_capacity(dialogs.len());
     let mut peers = HashSet::new();
     for dialog in dialogs {
@@ -152,16 +177,11 @@ fn routes_for_dialogs(
         {
             return Err("invalid or duplicate dialog peer");
         }
-        let is_self = dialog.ptype == "user" && self_id == Some(dialog.peer_id);
-        let entity = match by_peer.remove(&(dialog.ptype, dialog.peer_id)) {
-            Some(entity) => entity,
-            None if is_self => continue, // inputPeerSelf needs no entity entry or hash.
-            None => return Err("dialog has no matching peer in the entity tables"),
-        };
-        if entity.access_hash == 0 && dialog.ptype != "chat" && !is_self {
-            return Err("dialog peer has no routing hash");
+        if let Some(entity) = by_peer.remove(&(dialog.ptype, dialog.peer_id)) {
+            if entity.access_hash != 0 || !needs_hash(dialog, account) {
+                relevant.push(entity);
+            }
         }
-        relevant.push(entity);
     }
     Ok(relevant)
 }
@@ -460,7 +480,7 @@ mod tests {
         assert!(types::parse_dialogs_full(&raw).is_ok());
         assert_eq!(
             decode_dialogs(&raw, "tato:user_99").unwrap_err(),
-            "dialog has no matching peer in the entity tables [users-vector]"
+            "could not verify all dialog routes [users-vector]"
         );
     }
 
@@ -503,21 +523,50 @@ mod tests {
         );
         assert_eq!(entities[0].name, "Synthetic chat");
         assert!(entities[2].name.is_empty());
-        assert!(decode_dialogs(&raw, "tato:user_100").is_err());
+        let (other_dialogs, other_entities) = decode_dialogs(&raw, "tato:user_100").unwrap();
+        assert_eq!(other_dialogs.len(), items.len());
+        assert!(!other_entities
+            .iter()
+            .any(|e| e.ptype == "user" && e.id == 99));
         assert!(decode_dialogs(&raw[..raw.len() - 8], "tato:user_99").is_err());
     }
 
     #[test]
-    fn rejects_missing_or_duplicate_channel_routes() {
-        for [first, second] in [[7, 7], [8, 9], [7, 8]] {
-            let mut w = envelope(types::C_MESSAGES_DIALOGS, &[(types::C_PEER_CHANNEL, 7)]);
-            w.ctor(types::C_VECTOR).int(0);
-            w.ctor(types::C_VECTOR).int(2);
-            chat(&mut w, types::C_CHANNEL, first, 0, "Unroutable channel");
-            chat(&mut w, types::C_CHANNEL, second, 42, "Synthetic channel");
-            w.ctor(types::C_VECTOR).int(0);
-            assert!(decode_dialogs(&w.build(), "tato:user_99").is_err());
-        }
+    fn keeps_missing_dialogs_without_inventing_routes() {
+        let mut w = envelope(
+            types::C_MESSAGES_DIALOGS,
+            &[
+                (types::C_PEER_CHANNEL, 7),
+                (types::C_PEER_CHANNEL, 8),
+                (types::C_PEER_CHANNEL, 9),
+                (types::C_PEER_CHAT, 7),
+                (types::C_PEER_USER, 99),
+                (types::C_PEER_USER, 6),
+            ],
+        );
+        w.ctor(types::C_VECTOR).int(0);
+        w.ctor(types::C_VECTOR).int(2);
+        chat(&mut w, types::C_CHANNEL, 7, 42, "Routable channel");
+        chat(&mut w, types::C_CHANNEL, 8, 0, "Unroutable channel");
+        w.ctor(types::C_VECTOR).int(0);
+        let (items, entities) = decode_dialogs(&w.build(), "tato:user_99").unwrap();
+        assert_eq!(items.len(), 6);
+        assert_eq!(entities.len(), 1);
+        assert_eq!(
+            (entities[0].ptype, entities[0].id, entities[0].access_hash),
+            ("channel", 7, 42)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_channel_routes() {
+        let mut w = envelope(types::C_MESSAGES_DIALOGS, &[(types::C_PEER_CHANNEL, 7)]);
+        w.ctor(types::C_VECTOR).int(0);
+        w.ctor(types::C_VECTOR).int(2);
+        chat(&mut w, types::C_CHANNEL, 7, 11, "Synthetic channel");
+        chat(&mut w, types::C_CHANNEL, 7, 42, "Duplicate channel");
+        w.ctor(types::C_VECTOR).int(0);
+        assert!(decode_dialogs(&w.build(), "tato:user_99").is_err());
     }
 
     #[test]

@@ -59,11 +59,13 @@ impl SmokeHandler {
                     id: "ch-demo-1".into(),
                     title: "Demo Channel".into(),
                     peer_key: Some("peer:demo".into()),
+                    unavailable: false,
                 },
                 ChannelInfo {
                     id: "ch-demo-2".into(),
                     title: "Second Channel".into(),
                     peer_key: None,
+                    unavailable: false,
                 },
             ],
             caps: Capabilities::default(),

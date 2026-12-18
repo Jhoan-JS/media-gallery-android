@@ -19,7 +19,7 @@ use gallery_core::{
     ERROR_CHANGED, ERROR_NO_SPACE, STRICT_PASSPHRASE_MIN_LEN,
 };
 
-use crate::ipc_bridge::IpcRemote;
+use crate::ipc_bridge::{IpcRemote, SyncSummary};
 use crate::media_jobs::{
     DownloadCommand, MediaJobs, ThumbFetchMode, ThumbOutcome, ViewerOutcome, ViewerResult,
 };
@@ -35,7 +35,7 @@ enum ConnectEvent {
     },
     Done {
         requested_from: SourceKind,
-        result: gallery_core::Result<(usize, usize)>,
+        result: gallery_core::Result<SyncSummary>,
     },
 }
 
@@ -2155,7 +2155,7 @@ impl GalleryApp {
             return;
         };
         let mut last_progress = None;
-        let mut done: Option<(SourceKind, gallery_core::Result<(usize, usize)>)> = None;
+        let mut done = None;
         for event in rx.try_iter() {
             match event {
                 ConnectEvent::Progress { channels, media } => {
@@ -2186,7 +2186,11 @@ impl GalleryApp {
             }
             self.refresh_library_after_sync_progress();
             match result {
-                Ok((channels, media)) => {
+                Ok(SyncSummary {
+                    channels,
+                    media,
+                    unavailable,
+                }) => {
                     if requested_from == self.source
                         && self.source != SourceKind::Tato
                         && !matches!(self.overlay, Overlay::Viewer)
@@ -2194,8 +2198,11 @@ impl GalleryApp {
                         self.select_source(SourceKind::Tato);
                         self.destination = Destination::Library;
                     }
-                    self.toast =
-                        format!("Synced {media} photos/videos across {channels} channels.");
+                    self.toast = if unavailable == 0 {
+                        format!("Synced {media} photos/videos across {channels} channels.")
+                    } else {
+                        format!("Sync incomplete. Updated {media} photos/videos. {channels} channels completed. {unavailable} dialogs unavailable.")
+                    };
                 }
                 Err(error) => self.toast = format!("Sync failed: {error}"),
             }
@@ -3378,7 +3385,11 @@ mod presentation_tests {
 
         tx.send(ConnectEvent::Done {
             requested_from: SourceKind::Tato,
-            result: Ok((1, 1)),
+            result: Ok(SyncSummary {
+                channels: 1,
+                media: 1,
+                unavailable: 0,
+            }),
         })
         .unwrap();
         app.poll_connect_job(&ctx);

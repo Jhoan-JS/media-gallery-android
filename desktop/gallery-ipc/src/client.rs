@@ -188,6 +188,10 @@ impl GalleryClient {
         self.next_id += 1;
         let expected_id = req.id;
         let is_thumbnail = matches!(req.op, ConnectorOp::Thumb);
+        let is_media = matches!(
+            req.op,
+            ConnectorOp::Page | ConnectorOp::Thumb | ConnectorOp::Range
+        );
         send_envelope(&mut stream, &Envelope::Request(req))?;
         match recv_envelope(&mut stream)? {
             Envelope::Response(resp) => {
@@ -203,6 +207,8 @@ impl GalleryClient {
                     return Err(
                         if is_thumbnail && message == IpcError::ThumbnailUnavailable.to_string() {
                             IpcError::ThumbnailUnavailable
+                        } else if is_media && message == IpcError::DialogUnavailable.to_string() {
+                            IpcError::DialogUnavailable
                         } else if message == IpcError::SourceUnavailable.to_string() {
                             IpcError::SourceUnavailable
                         } else {

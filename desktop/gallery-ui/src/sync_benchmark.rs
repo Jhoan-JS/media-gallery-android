@@ -1,6 +1,8 @@
-use super::{connector_error, IpcRemote, SyncProgress};
+use super::{connector_error, IpcRemote, SyncProgress, SyncSummary};
 use crate::media_jobs::{fetch_remote_thumb_rgba, ThumbFetchMode};
-use gallery_core::{catalog::MediaScope, MediaCache, Result as CoreResult, VaultSession};
+use gallery_core::{
+    catalog::MediaScope, MediaCache, MediaItem, Result as CoreResult, VaultSession,
+};
 use gallery_ipc::{
     fresh_challenge, Capabilities, ChannelInfo, ConnectorHandler, ConnectorServer, GalleryClient,
     Identity, InstallSecret, IpcError, MediaRow, PageResult, Request, Response, SmokeHandler,
@@ -29,6 +31,7 @@ struct SyntheticSource {
     fixture: SmokeHandler,
     total: usize,
     busy_replies: usize,
+    unavailable_page: Option<&'static str>,
     traffic: Arc<Traffic>,
 }
 
@@ -47,6 +50,9 @@ impl ConnectorHandler for SyntheticSource {
 
     fn page(&mut self, req: &Request) -> gallery_ipc::Result<Response> {
         self.traffic.pages.fetch_add(1, Ordering::Relaxed);
+        if self.unavailable_page.is_some() && self.unavailable_page == req.channel.as_deref() {
+            return Err(IpcError::DialogUnavailable);
+        }
         if self.busy_replies > 0 {
             assert!(req.cursor.is_none(), "retry changed the uncommitted cursor");
             self.busy_replies -= 1;
@@ -116,6 +122,20 @@ impl Drop for TestDirectory {
     }
 }
 
+fn temporary_endpoint() -> (TestDirectory, String) {
+    let random = fresh_challenge();
+    let nonce = u64::from_le_bytes(random[..8].try_into().unwrap());
+    let label = format!("gallery-sync-{nonce:016x}");
+    let root = std::env::temp_dir().join(&label);
+    // Create exclusively before constructing the cleanup guard.
+    std::fs::create_dir(&root).unwrap();
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\{label}");
+    #[cfg(unix)]
+    let endpoint = root.join("ipc.sock").to_str().unwrap().to_owned();
+    (TestDirectory(root), endpoint)
+}
+
 fn connect(endpoint: &str, secret: &InstallSecret) -> CoreResult<IpcRemote> {
     let mut client = GalleryClient::connect(Some(endpoint), secret).map_err(connector_error)?;
     let account = client.identity().map_err(connector_error)?.account;
@@ -128,17 +148,7 @@ fn connect(endpoint: &str, secret: &InstallSecret) -> CoreResult<IpcRemote> {
 }
 
 fn run_sync(total: usize, busy_replies: usize) {
-    let random = fresh_challenge();
-    let nonce = u64::from_le_bytes(random[..8].try_into().unwrap());
-    let label = format!("gallery-sync-{nonce:016x}");
-    let root = std::env::temp_dir().join(&label);
-    // Create exclusively before constructing the cleanup guard.
-    std::fs::create_dir(&root).unwrap();
-    let root = TestDirectory(root);
-    #[cfg(windows)]
-    let endpoint = format!(r"\\.\pipe\{label}");
-    #[cfg(unix)]
-    let endpoint = root.0.join("ipc.sock").to_str().unwrap().to_owned();
+    let (root, endpoint) = temporary_endpoint();
     let vault = VaultSession::create(root.0.join("vault"), b"4242", None).unwrap();
 
     let traffic = Arc::new(Traffic::default());
@@ -155,6 +165,7 @@ fn run_sync(total: usize, busy_replies: usize) {
         fixture,
         total,
         busy_replies,
+        unavailable_page: None,
         traffic: Arc::clone(&traffic),
     };
     // The production server listens for the life of its process. This unique
@@ -218,7 +229,7 @@ fn run_sync(total: usize, busy_replies: usize) {
     let mut coordination_wait = Duration::ZERO;
     let mut reconnects = 0;
     let started = Instant::now();
-    let (channels, media) = catalogue
+    let summary = catalogue
         .sync_catalog(
             &vault,
             &cancel,
@@ -254,7 +265,14 @@ fn run_sync(total: usize, busy_replies: usize) {
     drop(view_tx);
     let ready = worker.join().unwrap();
 
-    assert_eq!((channels, media), (1, total));
+    assert_eq!(
+        summary,
+        SyncSummary {
+            channels: 1,
+            media: total,
+            unavailable: 0
+        }
+    );
     assert_eq!(
         reconnects, 0,
         "framed busy replies must keep the IPC session"
@@ -305,6 +323,106 @@ fn run_sync(total: usize, busy_replies: usize) {
 #[test]
 fn synthetic_catalogue_pages_and_visible_thumbs_progress_after_busy_replies() {
     run_sync(150, 4);
+}
+
+#[test]
+fn unavailable_dialogs_preserve_cached_rows_and_do_not_stop_other_channels() {
+    let (root, endpoint) = temporary_endpoint();
+    let vault = VaultSession::create(root.0.join("vault"), b"4242", None).unwrap();
+    let catalog = vault.catalog();
+    let mut fixture = SmokeHandler::demo();
+    fixture.channels = [
+        ("fixture-first", "First channel", false),
+        ("fixture-skipped", "Unavailable channel", true),
+        ("fixture-late", "Late channel", false),
+        ("fixture-last", "Last channel", false),
+    ]
+    .into_iter()
+    .map(|(id, title, unavailable)| ChannelInfo {
+        id: id.into(),
+        title: title.into(),
+        peer_key: None,
+        unavailable,
+    })
+    .collect();
+    fixture.page_items.clear();
+    catalog.bind_tato_account(&fixture.account).unwrap();
+    let preexisting: Vec<_> = ["fixture-skipped", "fixture-late"]
+        .into_iter()
+        .map(|id| {
+            let channel = catalog.ensure_channel(id, "Saved title").unwrap();
+            let item = MediaItem {
+                id: 80,
+                channel,
+                name: "Cached fixture".into(),
+                mime: "image/jpeg".into(),
+                size: 150,
+                date: 80,
+                width: 1,
+                height: 1,
+                duration: 0,
+                revision: "fixture-r1".into(),
+                content_key: String::new(),
+            };
+            let mut scan = catalog.begin_sync(channel).unwrap();
+            assert!(!catalog
+                .commit_page(channel, &mut scan, &[item], Some(70), 80)
+                .unwrap());
+            channel
+        })
+        .collect();
+    let traffic = Arc::new(Traffic::default());
+    let source = SyntheticSource {
+        fixture,
+        total: 1,
+        busy_replies: 0,
+        unavailable_page: Some("fixture-late"),
+        traffic: Arc::clone(&traffic),
+    };
+    let secret = InstallSecret::generate();
+    let mut server = ConnectorServer::bind(
+        Some(&endpoint),
+        InstallSecret::from_bytes(*secret.as_bytes()),
+    )
+    .unwrap();
+    thread::spawn(move || server.serve(source).unwrap());
+    let mut remote = connect(&endpoint, &secret).unwrap();
+    let summary = remote
+        .sync_catalog(
+            &vault,
+            &AtomicBool::new(false),
+            |_| {},
+            || panic!("an unavailable dialog must not reconnect"),
+        )
+        .unwrap();
+    assert_eq!(
+        summary,
+        SyncSummary {
+            channels: 2,
+            media: 2,
+            unavailable: 2
+        }
+    );
+    assert_eq!(traffic.pages.load(Ordering::Relaxed), 5);
+    assert_eq!(traffic.thumbs.load(Ordering::Relaxed), 0);
+    assert_eq!(traffic.ranges.load(Ordering::Relaxed), 0);
+    for channel in preexisting {
+        assert_eq!(catalog.begin_sync(channel).unwrap().cursor, 70);
+        let saved = catalog.list_media(Some(channel), 10).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, 80);
+        assert_eq!(saved[0].name, "Cached fixture");
+    }
+    let channels = catalog.list_channels().unwrap();
+    let skipped = channels
+        .iter()
+        .find(|ch| ch.remote_key == "fixture-skipped")
+        .unwrap();
+    assert_eq!(skipped.title, "Saved title");
+    for id in ["fixture-first", "fixture-last"] {
+        let channel = channels.iter().find(|ch| ch.remote_key == id).unwrap();
+        assert!(catalog.get_media(channel.id, 1).unwrap().is_some());
+    }
 }
 
 #[test]

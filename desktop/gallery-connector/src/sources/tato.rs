@@ -9,7 +9,7 @@ use gallery_ipc::{
     ConnectorHandler, Identity, IpcError, MediaRow, PageResult, Request, Response, Result,
 };
 use std::time::{Duration, Instant};
-use tatotalk_cli::commands::{build_get_dialogs_req, resolve_or_name, write_input_peer};
+use tatotalk_cli::commands::{build_get_dialogs_req, write_input_peer};
 use tatotalk_cli::schema;
 use tatotalk_cli::tl::TLWriter;
 use tatotalk_cli::transport::PotatoConnection;
@@ -22,7 +22,7 @@ pub struct TatoHandler {
     use_large_ranges: bool,
     caps: Capabilities,
     file_locs: FileLocations,
-    peer_hashes: std::collections::HashMap<String, u64>,
+    peer_hashes: Option<std::collections::HashMap<String, u64>>,
     window: Option<(MediaKey, u64, Vec<u8>)>,
     last_read: Option<(MediaKey, u64)>,
 }
@@ -44,7 +44,7 @@ impl TatoHandler {
             use_large_ranges: true,
             caps: Capabilities::default(),
             file_locs: FileLocations::default(),
-            peer_hashes: Default::default(),
+            peer_hashes: None,
             window: None,
             last_read: None,
         })
@@ -87,13 +87,17 @@ impl TatoHandler {
     }
 
     fn peer(&mut self, channel: &str) -> Result<(String, u64)> {
-        if self.account.strip_prefix("tato:") == Some(channel) && channel.starts_with("user_") {
-            return Ok(("self".into(), 0));
+        if let Some(spec) = direct_peer(&self.account, channel) {
+            return Ok((spec.to_owned(), 0));
         }
-        if let Some(&access_hash) = self.peer_hashes.get(channel) {
-            return Ok((channel.to_owned(), access_hash));
+        if self.peer_hashes.is_none() {
+            self.channels(&self.account.clone())?;
         }
-        self.remote(|conn| resolve_or_name(conn, channel))
+        self.peer_hashes
+            .as_ref()
+            .and_then(|hashes| hashes.get(channel))
+            .map(|&hash| (channel.to_owned(), hash))
+            .ok_or(IpcError::DialogUnavailable)
     }
 
     fn media(&mut self, key: &MediaKey) -> Result<MediaFile> {
@@ -239,9 +243,9 @@ impl ConnectorHandler for TatoHandler {
         self.check_account(Some(account))?;
         let raw = self.remote(|conn| conn.invoke(&build_get_dialogs_req(200)))?;
         let (items, entities) = decode_dialogs(&raw, &self.account).map_err(IpcError::Other)?;
-        self.peer_hashes = entities
+        let peer_hashes: std::collections::HashMap<_, _> = entities
             .iter()
-            .filter(|entity| entity.access_hash != 0 || entity.ptype == "chat")
+            .filter(|entity| entity.access_hash != 0)
             .map(|entity| {
                 (
                     format!("{}_{}", entity.ptype, entity.id),
@@ -268,9 +272,12 @@ impl ConnectorHandler for TatoHandler {
             out.push(ChannelInfo {
                 id: id.clone(),
                 title: if title.is_empty() { id.clone() } else { title },
+                unavailable: direct_peer(&self.account, &id).is_none()
+                    && !peer_hashes.contains_key(&id),
                 peer_key: Some(id),
             });
         }
+        self.peer_hashes = Some(peer_hashes);
         Ok(out)
     }
 
@@ -344,6 +351,14 @@ impl ConnectorHandler for TatoHandler {
             .ok_or_else(|| IpcError::Other("length required".into()))?;
         media_response(req.id, self.range_bytes(&key, offset, length)?)
     }
+}
+
+fn direct_peer<'a>(account: &str, channel: &'a str) -> Option<&'a str> {
+    if account.strip_prefix("tato:") == Some(channel) && channel.starts_with("user_") {
+        return Some("self");
+    }
+    let id = channel.strip_prefix("chat_")?.parse::<u32>().ok()?;
+    (id != 0).then_some(channel)
 }
 
 fn decode_catalogue_page(
@@ -572,8 +587,8 @@ fn resolve_account(conn: &mut PotatoConnection) -> std::result::Result<String, S
 #[cfg(test)]
 mod tests {
     use super::{
-        aligned_window_len, decode_catalogue_page, types, FileLocations, MediaFile, Preview,
-        TLWriter, BLOCK, LOCATION_LIFETIME, MAX_WINDOW,
+        aligned_window_len, decode_catalogue_page, direct_peer, types, FileLocations, MediaFile,
+        Preview, TLWriter, BLOCK, LOCATION_LIFETIME, MAX_WINDOW,
     };
     use std::time::Instant;
 
@@ -582,6 +597,16 @@ mod tests {
             location: tag.to_vec(),
             preview: None,
             size: 1,
+        }
+    }
+
+    #[test]
+    fn only_basic_chats_and_the_signed_in_user_have_hashless_routes() {
+        let account = "tato:user_7";
+        assert_eq!(direct_peer(account, "chat_8"), Some("chat_8"));
+        assert_eq!(direct_peer(account, "user_7"), Some("self"));
+        for channel in ["channel_8", "user_8", "chat_0", "chat_invalid"] {
+            assert!(direct_peer(account, channel).is_none());
         }
     }
 

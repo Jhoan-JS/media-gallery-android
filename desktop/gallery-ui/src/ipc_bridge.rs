@@ -113,7 +113,7 @@ impl IpcRemote {
             })
     }
 
-    /// Pull **all** Tato dialogs/channels and page each until the Android Lite
+    /// Pull the available Tato dialogs/channels and page each until the Android Lite
     /// checkpoint (history complete, or incremental scan reaches `floor`).
     ///
     /// Only `image/*` and `video/*` rows are upserted (Lite gallery catalogue).
@@ -126,25 +126,30 @@ impl IpcRemote {
         cancel: &AtomicBool,
         mut on_progress: impl FnMut(SyncProgress),
         mut reconnect: impl FnMut() -> CoreResult<Self>,
-    ) -> CoreResult<(usize, usize)> {
+    ) -> CoreResult<SyncSummary> {
         check_cancel(cancel)?;
         let catalog = vault.catalog();
         catalog.bind_tato_account(&self.account)?;
         let account = self.account.clone();
         let channels =
             self.catalog_rpc(cancel, &mut reconnect, |client| client.channels(&account))?;
-        let mut media_count = 0usize;
-        let mut channel_count = 0usize;
+        let mut summary = SyncSummary::default();
         on_progress(SyncProgress {
-            channels: channels.len(),
+            channels: channels
+                .iter()
+                .filter(|channel| !channel.unavailable)
+                .count(),
             media: 0,
         });
 
         for ch in channels {
             check_cancel(cancel)?;
+            if ch.unavailable {
+                summary.unavailable += 1;
+                continue;
+            }
             let catalog_id = catalog.ensure_channel(&ch.id, &ch.title)?;
             self.register_channel(catalog_id, ch.id.clone());
-            channel_count += 1;
 
             let mut scan = catalog.begin_sync(catalog_id)?;
             loop {
@@ -155,23 +160,31 @@ impl IpcRemote {
                     None
                 };
                 let page = self.catalog_rpc(cancel, &mut reconnect, |client| {
-                    client.page(&account, &ch.id, cursor.as_deref(), Some(50))
+                    match client.page(&account, &ch.id, cursor.as_deref(), Some(50)) {
+                        Err(IpcError::DialogUnavailable) => Ok(None),
+                        result => result.map(Some),
+                    }
                 })?;
                 check_cancel(cancel)?;
+                let Some(page) = page else {
+                    summary.unavailable += 1;
+                    break;
+                };
                 let (items, page_newest, next) =
                     ingest_page(catalog_id, &page).map_err(VaultError::Catalog)?;
-                media_count += items.len();
                 let done = catalog.commit_page(catalog_id, &mut scan, &items, next, page_newest)?;
+                summary.media += items.len();
                 on_progress(SyncProgress {
-                    channels: channel_count,
-                    media: media_count,
+                    channels: summary.channels + 1,
+                    media: summary.media,
                 });
                 if done {
+                    summary.channels += 1;
                     break;
                 }
             }
         }
-        Ok((channel_count, media_count))
+        Ok(summary)
     }
 
     fn catalog_rpc<T>(
@@ -214,6 +227,14 @@ impl IpcRemote {
 pub struct SyncProgress {
     pub channels: usize,
     pub media: usize,
+}
+
+/// Completed history scans, committed media rows, and dialogs left pending.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub channels: usize,
+    pub media: usize,
+    pub unavailable: usize,
 }
 
 impl RemoteBytes for IpcRemote {

@@ -39,6 +39,9 @@ pub enum IpcError {
     #[error("thumbnail unavailable")]
     ThumbnailUnavailable,
 
+    #[error("dialog has no verified route")]
+    DialogUnavailable,
+
     #[error("connector source unavailable")]
     SourceUnavailable,
 
